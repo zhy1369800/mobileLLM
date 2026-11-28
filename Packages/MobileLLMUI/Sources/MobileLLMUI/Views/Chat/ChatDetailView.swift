@@ -67,7 +67,9 @@ struct ChatDetailView: View {
                              // available for both local and online models.
                              thinkingCapable: chat.isOnlineActive
                                 || (chat.activeModel?.model.architecture.thinkingCapable ?? true),
-                             canAttachImages: container.models.activeSupportsImageInput,
+                             canAttachImages: container.chat.isOnlineActive
+                                ? container.chat.onlineSupportsVision
+                                : container.models.activeSupportsImageInput,
                              isLoadingModel: container.models.switching,
                              onOpenModels: onOpenModels,
                              toolEventStore: container.toolEventStore,

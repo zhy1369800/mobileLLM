@@ -20,6 +20,8 @@ public struct ResponsesAPIConfiguration: Sendable, Equatable {
     /// True to forbid implicit automatic retries (stream failures, truncation, reasoning-only,
     /// or compatibility fallbacks). Recommended for image generation and pay-per-request services.
     public let disableAutoRetry: Bool
+    /// True when this online model accepts image attachments (multimodal vision input).
+    public let supportsVision: Bool
 
     public static let defaultServiceID = "responses-api-key"
 
@@ -29,7 +31,8 @@ public struct ResponsesAPIConfiguration: Sendable, Equatable {
         apiKey: String,
         reasoningEffort: ReasoningEffort? = nil,
         maximumOutputTokens: UInt64? = nil,
-        disableAutoRetry: Bool = false
+        disableAutoRetry: Bool = false,
+        supportsVision: Bool = false
     ) {
         self.serviceID = serviceID
         self.baseURL = baseURL
@@ -37,6 +40,7 @@ public struct ResponsesAPIConfiguration: Sendable, Equatable {
         self.reasoningEffort = reasoningEffort
         self.maximumOutputTokens = maximumOutputTokens
         self.disableAutoRetry = disableAutoRetry
+        self.supportsVision = supportsVision
     }
 }
 
@@ -81,6 +85,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     /// provider never retains the key in memory beyond one request; returning nil fails closed.
     private let configurationProvider: @Sendable (AgentModelSelection) -> ResponsesAPIConfiguration?
     private let session: URLSession
+    private let artifactResolver: (any PreauthorizedArtifactResolver)?
     /// Per-run attempt timeout derived from the prepared plan (the run budget), so the URLSession
     /// deadline is never a second hardcoded guess. Keyed by request id; cleared after each generate.
     private let timeouts = ResponsesAPITimeoutStore()
@@ -121,11 +126,13 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     public convenience init(
         configuration: ResponsesAPIConfiguration,
         session: URLSession = .shared,
+        artifactResolver: (any PreauthorizedArtifactResolver)? = nil,
         capabilityVersion: SemanticVersion = SemanticVersion("1.0.0")!
     ) throws {
         try self.init(
             selectionConfigurationProvider: { _ in configuration },
             session: session,
+            artifactResolver: artifactResolver,
             capabilityVersion: capabilityVersion
         )
     }
@@ -134,11 +141,13 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     public convenience init(
         configurationProvider: @escaping @Sendable () -> ResponsesAPIConfiguration?,
         session: URLSession = .shared,
+        artifactResolver: (any PreauthorizedArtifactResolver)? = nil,
         capabilityVersion: SemanticVersion = SemanticVersion("1.0.0")!
     ) throws {
         try self.init(
             selectionConfigurationProvider: { _ in configurationProvider() },
             session: session,
+            artifactResolver: artifactResolver,
             capabilityVersion: capabilityVersion
         )
     }
@@ -148,10 +157,12 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     public init(
         selectionConfigurationProvider: @escaping @Sendable (AgentModelSelection) -> ResponsesAPIConfiguration?,
         session: URLSession = .shared,
+        artifactResolver: (any PreauthorizedArtifactResolver)? = nil,
         capabilityVersion: SemanticVersion = SemanticVersion("1.0.0")!
     ) throws {
         configurationProvider = selectionConfigurationProvider
         self.session = session
+        self.artifactResolver = artifactResolver
         descriptor = AgentModelProviderDescriptor(
             id: try AgentModelProviderID(Self.providerID),
             adapterVersion: capabilityVersion,
@@ -164,14 +175,19 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         // Per-service metadata wins when the user configured the model's real max output; otherwise
         // the provider stays permissive (up to the same ceiling it advertises for context) so auto
         // mode can never be rejected because our fallback was too small.
-        let outputCeiling = configurationProvider(selection)?.maximumOutputTokens
+        let config = configurationProvider(selection)
+        let outputCeiling = config?.maximumOutputTokens
             ?? Self.maximumContextTokens
+        var features: [AgentModelCapability] = [
+            .nativeToolCalling, .multipleToolCalls, .reasoning,
+        ]
+        if config?.supportsVision == true {
+            features.append(.vision)
+        }
         return try AgentModelCapabilities(
             maximumContextTokens: Self.maximumContextTokens,
             maximumOutputTokens: outputCeiling,
-            features: AgentModelCapabilitySet([
-                .nativeToolCalling, .multipleToolCalls, .reasoning,
-            ]),
+            features: AgentModelCapabilitySet(features),
             toolCallingMode: .nativeStructured,
             cancellationGranularity: .token,
             resourceConstraints: ModelResourceConstraints(
@@ -244,6 +260,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         else {
             throw AgentModelProviderFailure(try Self.invalidBaseURLFailure())
         }
+        let imageDataURLs = try await resolveImageDataURLs(for: request.messages)
         var activeDialect = Self.wireDialect(
             baseURL: configuration.baseURL,
             modelID: request.selection.modelID.rawValue
@@ -270,6 +287,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 return try Self.requestBody(
                     request: request,
                     baseURL: configuration.baseURL,
+                    imageDataURLs: imageDataURLs,
                     reasoningDisabled: reasoningDisabled,
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
@@ -279,6 +297,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             case .deepSeekChatCompletions:
                 return try Self.chatCompletionsRequestBody(
                     request: request,
+                    imageDataURLs: imageDataURLs,
                     reasoningDisabled: reasoningDisabled,
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
@@ -1044,8 +1063,61 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             || host.hasSuffix(".deepseek.com")
     }
 
+    private static let maximumImageBytes: UInt64 = 20 * 1024 * 1024
+    private static let maximumTotalImageBytes: UInt64 = 64 * 1024 * 1024
+
+    private func resolveImageDataURLs(
+        for messages: [AgentModelMessage]
+    ) async throws -> [AgentArtifactID: String] {
+        var resolved: [AgentArtifactID: String] = [:]
+        var totalImageBytes: UInt64 = 0
+        for message in messages {
+            for reference in message.artifacts where reference.mimeType.hasPrefix("image/") {
+                if resolved[reference.id] != nil { continue }
+                guard let artifactResolver else {
+                    throw AgentModelProviderFailure(try AgentProviderFailure(
+                        code: try AgentErrorCode("provider.online.artifact_resolver_missing"),
+                        message: "Cannot load image attachment because no artifact resolver is configured.",
+                        disposition: .nonRetryable
+                    ))
+                }
+                guard reference.integrityStatus == .verified,
+                      reference.byteCount <= Self.maximumImageBytes
+                else {
+                    throw AgentModelProviderFailure(try AgentProviderFailure(
+                        code: try AgentErrorCode("provider.online.image_invalid"),
+                        message: "Image attachment failed integrity or size validation.",
+                        disposition: .nonRetryable
+                    ))
+                }
+                let (nextTotal, overflow) = totalImageBytes.addingReportingOverflow(reference.byteCount)
+                guard !overflow, nextTotal <= Self.maximumTotalImageBytes else {
+                    throw AgentModelProviderFailure(try AgentProviderFailure(
+                        code: try AgentErrorCode("provider.online.image_limit_exceeded"),
+                        message: "Total attached image size exceeds the allowed limit.",
+                        disposition: .nonRetryable
+                    ))
+                }
+                let bytes = try await artifactResolver.preauthorizedBytes(for: reference)
+                guard UInt64(bytes.count) == reference.byteCount,
+                      StableDigest.sha256(bytes) == reference.contentDigest
+                else {
+                    throw AgentModelProviderFailure(try AgentProviderFailure(
+                        code: try AgentErrorCode("provider.online.image_digest_mismatch"),
+                        message: "Image attachment content digest mismatch.",
+                        disposition: .nonRetryable
+                    ))
+                }
+                totalImageBytes = nextTotal
+                resolved[reference.id] = "data:\(reference.mimeType);base64,\(bytes.base64EncodedString())"
+            }
+        }
+        return resolved
+    }
+
     static func chatCompletionsRequestBody(
         request: AgentModelRequest,
+        imageDataURLs: [AgentArtifactID: String] = [:],
         reasoningDisabled: Bool? = nil,
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1055,7 +1127,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         let parameters = request.generationParameters
         var fields: [String: JSONValue] = [
             "model": .string(request.selection.modelID.rawValue),
-            "messages": .array(chatMessagesPayload(request.messages)),
+            "messages": .array(chatMessagesPayload(request.messages, imageDataURLs: imageDataURLs)),
             "temperature": .number(parameters.temperature),
             "top_p": .number(parameters.topP),
         ]
@@ -1117,16 +1189,22 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     }
 
     private static func chatMessagesPayload(
-        _ messages: [AgentModelMessage]
+        _ messages: [AgentModelMessage],
+        imageDataURLs: [AgentArtifactID: String] = [:]
     ) -> [JSONValue] {
-        var merged: [(role: String, content: String)] = []
+        enum ChatMessageContent {
+            case text(String)
+            case multimodal(text: String, imageURLs: [String])
+        }
+        var merged: [(role: String, content: ChatMessageContent)] = []
         for message in messages {
             if isInternalRunStateMessage(message) {
                 if let repair = extractRepairInstruction(from: message.content) {
-                    if let last = merged.last, last.role == "system" {
-                        merged[merged.count - 1].content += "\n\n" + repair
+                    if let last = merged.last, last.role == "system",
+                       case let .text(existing) = last.content {
+                        merged[merged.count - 1].content = .text(existing + "\n\n" + repair)
                     } else {
-                        merged.append((role: "system", content: repair))
+                        merged.append((role: "system", content: .text(repair)))
                     }
                 }
                 continue
@@ -1143,16 +1221,43 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             let content = message.role == .tool
                 ? "Tool result: \(unwrappedContent)"
                 : unwrappedContent
-            if role == "system", let last = merged.last, last.role == "system" {
-                merged[merged.count - 1].content += "\n\n" + content
+            let imageURLs = message.artifacts.compactMap { imageDataURLs[$0.id] }
+            if role == "system", imageURLs.isEmpty,
+               let last = merged.last, last.role == "system",
+               case let .text(existing) = last.content {
+                merged[merged.count - 1].content = .text(existing + "\n\n" + content)
+            } else if !imageURLs.isEmpty {
+                merged.append((role: role, content: .multimodal(text: content, imageURLs: imageURLs)))
             } else {
-                merged.append((role: role, content: content))
+                merged.append((role: role, content: .text(content)))
             }
         }
         return merged.map { item in
-            .object([
+            let contentValue: JSONValue
+            switch item.content {
+            case let .text(text):
+                contentValue = .string(text)
+            case let .multimodal(text, imageURLs):
+                var parts: [JSONValue] = []
+                if !text.isEmpty {
+                    parts.append(.object([
+                        "type": .string("text"),
+                        "text": .string(text),
+                    ]))
+                }
+                for url in imageURLs {
+                    parts.append(.object([
+                        "type": .string("image_url"),
+                        "image_url": .object([
+                            "url": .string(url),
+                        ]),
+                    ]))
+                }
+                contentValue = .array(parts)
+            }
+            return .object([
                 "role": .string(item.role),
-                "content": .string(item.content),
+                "content": contentValue,
             ])
         }
     }
@@ -1175,6 +1280,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     static func requestBody(
         request: AgentModelRequest,
         baseURL: String,
+        imageDataURLs: [AgentArtifactID: String] = [:],
         reasoningDisabled: Bool? = nil,
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1182,7 +1288,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         stream: Bool = false
     ) throws -> Data {
         let parameters = request.generationParameters
-        let (instructions, input) = try messagesPayload(request.messages)
+        let (instructions, input) = try messagesPayload(request.messages, imageDataURLs: imageDataURLs)
         var fields: [String: JSONValue] = [
             "model": .string(request.selection.modelID.rawValue),
             "input": .array(input),
@@ -1246,7 +1352,10 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     /// Splits the compiled conversation into the Responses API wire shape: a top-level `instructions`
     /// string for system content and `input` items for everything else. Tool results are relayed as
     /// user-role text because the compiled message does not carry the native `call_id`.
-    static func messagesPayload(_ messages: [AgentModelMessage]) throws -> (instructions: String, input: [JSONValue]) {
+    static func messagesPayload(
+        _ messages: [AgentModelMessage],
+        imageDataURLs: [AgentArtifactID: String] = [:]
+    ) throws -> (instructions: String, input: [JSONValue]) {
         var systemBlocks: [String] = []
         for message in messages where message.role == .system {
             if isInternalRunStateMessage(message) {
@@ -1272,14 +1381,23 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     ? "Tool result: \(message.content)"
                     : message.content
                 let partType = role == "assistant" ? "output_text" : "input_text"
+                let imageURLs = message.artifacts.compactMap { imageDataURLs[$0.id] }
+                var parts: [JSONValue] = []
+                if !content.isEmpty || imageURLs.isEmpty {
+                    parts.append(.object([
+                        "type": .string(partType),
+                        "text": .string(content),
+                    ]))
+                }
+                for url in imageURLs {
+                    parts.append(.object([
+                        "type": .string("input_image"),
+                        "image_url": .string(url),
+                    ]))
+                }
                 return .object([
                     "role": .string(role),
-                    "content": .array([
-                        .object([
-                            "type": .string(partType),
-                            "text": .string(content),
-                        ]),
-                    ]),
+                    "content": .array(parts),
                 ])
             }
         return (instructions, input)

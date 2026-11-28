@@ -713,6 +713,11 @@ public final class ChatStore {
     /// Whether the next turn routes to the online provider. First-class model choice: it needs no local
     /// weights and no `activeModel`, so a device with zero installed models can still chat online.
     public var isOnlineActive: Bool { onlineModelID != nil }
+    /// True when the active online service has its `supportsVision` toggle enabled.
+    public var onlineSupportsVision: Bool {
+        guard isOnlineActive else { return false }
+        return settings.onlineActiveService?.supportsVision ?? false
+    }
     public var isShortcutsActive: Bool { settings.shortcutsModelActive }
 
     /// Reads `streamingMessageID` (changes only at start/stop) rather than the per-token `streaming`
@@ -1448,9 +1453,7 @@ public final class ChatStore {
         // and loses the user's staged image. Draft + images remain intact for a retry after switching.
         if !images.isEmpty,
            !isShortcutsActive,
-           isOnlineActive
-                || activeModel?.variant.engine != .llamaCpp
-                || activeModel?.variant.supportsVisionInput != true {
+           isOnlineActive ? !onlineSupportsVision : (activeModel?.variant.engine != .llamaCpp || activeModel?.variant.supportsVisionInput != true) {
             showToast(Toast("This model can't read images — switch to an image-capable model and try again.",
                             kind: .warning, autoDismiss: 5))
             return

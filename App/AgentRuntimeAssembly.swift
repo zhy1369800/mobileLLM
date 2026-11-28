@@ -580,6 +580,7 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
         let reasoningEffort: ReasoningEffort?
         let maximumOutputTokens: Int?
         let disableAutoRetry: Bool
+        let supportsVision: Bool
     }
 
     private let lock = NSLock()
@@ -593,6 +594,7 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
         modelID: String?,
         maximumOutputTokens: Int? = nil,
         disableAutoRetry: Bool = false,
+        supportsVision: Bool = false,
         credentials: any OpenAICredentialStoring
     ) {
         self.credentials = credentials
@@ -602,7 +604,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
                 baseURL: baseURL,
                 modelID: modelID,
                 maximumOutputTokens: maximumOutputTokens,
-                disableAutoRetry: disableAutoRetry
+                disableAutoRetry: disableAutoRetry,
+                supportsVision: supportsVision
             )
         }
     }
@@ -615,7 +618,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
         modelID: String?,
         reasoningEffort: ReasoningEffort? = nil,
         maximumOutputTokens: Int? = nil,
-        disableAutoRetry: Bool = false
+        disableAutoRetry: Bool = false,
+        supportsVision: Bool = false
     ) -> String {
         let configurationID = StableDigest.fingerprint(
             domain: "mobilellm.responses-configuration.v1",
@@ -626,6 +630,7 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
                 Data((reasoningEffort?.rawValue ?? "").utf8),
                 Data(String(maximumOutputTokens ?? 0).utf8),
                 Data([disableAutoRetry ? 1 : 0]),
+                Data([supportsVision ? 1 : 0]),
             ]
         ).rawValue
         let entry = Entry(
@@ -633,7 +638,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
             baseURL: baseURL,
             reasoningEffort: reasoningEffort,
             maximumOutputTokens: maximumOutputTokens,
-            disableAutoRetry: disableAutoRetry
+            disableAutoRetry: disableAutoRetry,
+            supportsVision: supportsVision
         )
         lock.withLock {
             if entries[configurationID] == nil { insertionOrder.append(configurationID) }
@@ -662,7 +668,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
                 reasoningEffort: entry.reasoningEffort,
                 maximumOutputTokens: entry.maximumOutputTokens
                     .flatMap { $0 > 0 ? UInt64($0) : nil },
-                disableAutoRetry: entry.disableAutoRetry
+                disableAutoRetry: entry.disableAutoRetry,
+                supportsVision: entry.supportsVision
             )
         }
     }
@@ -821,6 +828,7 @@ public final class AgentRuntimeAssembly {
         providers.append(try ResponsesAPIModelProvider(
             selectionConfigurationProvider: onlineConfiguration,
             session: session,
+            artifactResolver: attachmentResolver,
             capabilityVersion: capabilityVersion
         ))
         let providerCatalog = try StaticAgentModelProviderCatalog(providers: providers)

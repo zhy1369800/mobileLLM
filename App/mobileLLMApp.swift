@@ -1115,7 +1115,8 @@ func makeAgentSnapshot(
             modelID: onlineParts.model,
             reasoningEffort: conversation.reasoningEffort ?? .medium,
             maximumOutputTokens: onlineService.maximumOutputTokens,
-            disableAutoRetry: onlineService.disableAutoRetry
+            disableAutoRetry: onlineService.disableAutoRetry,
+            supportsVision: onlineService.supportsVision
         )
     } else {
         onlineConfigurationID = nil

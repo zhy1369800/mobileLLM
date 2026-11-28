@@ -1866,4 +1866,106 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
         XCTAssertEqual(answer.text?.count, largeContent.count)
     }
 
+    func testVisionCapabilityFollowsConfiguration() async throws {
+        let selection = try AgentModelSelection(
+            providerID: AgentModelProviderID("responses-api"),
+            modelID: AgentModelID("gpt-4o"),
+            variantID: AgentModelVariantID("responses.config.test")
+        )
+        let textOnly = try ResponsesAPIModelProvider(
+            configuration: ResponsesAPIConfiguration(
+                baseURL: "https://api.example.com/v1",
+                apiKey: "sk-test",
+                supportsVision: false
+            )
+        )
+        let textCaps = try await textOnly.capabilities(for: selection)
+        XCTAssertFalse(textCaps.features.contains(.vision))
+
+        let vision = try ResponsesAPIModelProvider(
+            configuration: ResponsesAPIConfiguration(
+                baseURL: "https://api.example.com/v1",
+                apiKey: "sk-test",
+                supportsVision: true
+            )
+        )
+        let visionCaps = try await vision.capabilities(for: selection)
+        XCTAssertTrue(visionCaps.features.contains(.vision))
+    }
+
+    func testMultimodalPayloadEncodesImagesForBothDialects() throws {
+        let artifactID = AgentArtifactID()
+        let imageBytes = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        let digest = StableDigest.sha256(imageBytes)
+        let ref = try ArtifactReference(
+            id: artifactID,
+            mimeType: "image/jpeg",
+            byteCount: UInt64(imageBytes.count),
+            contentDigest: digest,
+            semanticType: "user-image",
+            provenance: ArtifactProvenance(runID: AgentRunID(), providerID: "test"),
+            retentionPolicy: .conversation,
+            sensitivity: .personalData,
+            integrityStatus: .verified,
+            owner: .conversation(ConversationID())
+        )
+        let selection = try AgentModelSelection(
+            providerID: AgentModelProviderID("responses-api"),
+            modelID: AgentModelID("gpt-4o"),
+            variantID: AgentModelVariantID("default")
+        )
+        let request = try AgentModelRequest(
+            requestID: AgentRequestID(),
+            runID: AgentRunID(),
+            stepID: AgentStepID(),
+            selection: selection,
+            messages: [
+                try AgentModelMessage(
+                    role: .user,
+                    content: "What is in this image?",
+                    artifacts: [ref]
+                )
+            ],
+            advertisedTools: [],
+            generationParameters: AgentGenerationParameters(
+                maximumContextTokens: 8_192,
+                maximumOutputTokens: 1_024,
+                temperature: 0.7,
+                topP: 0.9,
+                thinkingMode: .disabled
+            ),
+            outputContract: .plainText
+        )
+        let dataURL = "data:image/jpeg;base64,\(imageBytes.base64EncodedString())"
+        let urls = [artifactID: dataURL]
+
+        // 1. Responses API dialect
+        let responsesData = try ResponsesAPIModelProvider.requestBody(
+            request: request,
+            baseURL: "https://api.openai.com/v1",
+            imageDataURLs: urls
+        )
+        let responsesJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: responsesData) as? [String: Any])
+        let inputItems = try XCTUnwrap(responsesJSON["input"] as? [[String: Any]])
+        let contentParts = try XCTUnwrap(inputItems.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(contentParts.count, 2)
+        XCTAssertEqual(contentParts[0]["type"] as? String, "input_text")
+        XCTAssertEqual(contentParts[1]["type"] as? String, "input_image")
+        XCTAssertEqual(contentParts[1]["image_url"] as? String, dataURL)
+
+        // 2. Chat Completions dialect
+        let chatData = try ResponsesAPIModelProvider.chatCompletionsRequestBody(
+            request: request,
+            imageDataURLs: urls
+        )
+        let chatJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: chatData) as? [String: Any])
+        let chatMessages = try XCTUnwrap(chatJSON["messages"] as? [[String: Any]])
+        let chatParts = try XCTUnwrap(chatMessages.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(chatParts.count, 2)
+        XCTAssertEqual(chatParts[0]["type"] as? String, "text")
+        XCTAssertEqual(chatParts[1]["type"] as? String, "image_url")
+        let imageObj = try XCTUnwrap(chatParts[1]["image_url"] as? [String: Any])
+        XCTAssertEqual(imageObj["url"] as? String, dataURL)
+    }
+
 }

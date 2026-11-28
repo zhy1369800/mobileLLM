@@ -25,6 +25,8 @@ public struct OnlineService: Sendable, Hashable, Codable, Identifiable {
     /// True to forbid implicit automatic retries (stream failures, truncation, reasoning-only,
     /// or compatibility fallbacks). Recommended for image generation and pay-per-request endpoints.
     public var disableAutoRetry: Bool
+    /// True when this online model accepts image attachments (multimodal vision input).
+    public var supportsVision: Bool
 
     /// The id used by the single-service era (and by the Mac-local config / test env seeding). Keeping
     /// it lets an upgraded install reuse the key already stored under this Keychain account.
@@ -38,7 +40,8 @@ public struct OnlineService: Sendable, Hashable, Codable, Identifiable {
         maximumOutputTokens: Int? = nil,
         isEnabled: Bool = false,
         supportsNativeWebSearch: Bool = false,
-        disableAutoRetry: Bool = false
+        disableAutoRetry: Bool = false,
+        supportsVision: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -48,6 +51,7 @@ public struct OnlineService: Sendable, Hashable, Codable, Identifiable {
         self.isEnabled = isEnabled
         self.supportsNativeWebSearch = supportsNativeWebSearch
         self.disableAutoRetry = disableAutoRetry
+        self.supportsVision = supportsVision
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -59,6 +63,7 @@ public struct OnlineService: Sendable, Hashable, Codable, Identifiable {
         case isEnabled
         case supportsNativeWebSearch
         case disableAutoRetry
+        case supportsVision
     }
 
     public init(from decoder: Decoder) throws {
@@ -76,6 +81,10 @@ public struct OnlineService: Sendable, Hashable, Codable, Identifiable {
         disableAutoRetry = try container.decodeIfPresent(
             Bool.self,
             forKey: .disableAutoRetry
+        ) ?? false
+        supportsVision = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .supportsVision
         ) ?? false
     }
 

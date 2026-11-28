@@ -129,6 +129,7 @@ private struct OnlineServiceEditorView: View {
     @State private var enabled = false
     @State private var supportsNativeWebSearch = false
     @State private var disableAutoRetry = false
+    @State private var supportsVision = false
     @State private var stored = false
     @State private var status = ""
 
@@ -177,6 +178,15 @@ private struct OnlineServiceEditorView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Native web search").font(.subheadline).foregroundStyle(Theme.textPrimary)
                         Text("This service searches the web server-side. Omits the app's web_search tool for this model to avoid duplicate searches.")
+                            .font(.caption).foregroundStyle(Theme.textTertiary)
+                    }
+                }
+                .tint(Theme.accent)
+
+                Toggle(isOn: $supportsVision) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Supports vision").font(.subheadline).foregroundStyle(Theme.textPrimary)
+                        Text("Allows attaching and sending images to this model.")
                             .font(.caption).foregroundStyle(Theme.textTertiary)
                     }
                 }
@@ -260,11 +270,13 @@ private struct OnlineServiceEditorView: View {
             enabled = service.isEnabled
             supportsNativeWebSearch = service.supportsNativeWebSearch
             disableAutoRetry = service.disableAutoRetry
+            supportsVision = service.supportsVision
         } else {
             baseURL = settings.openAIBaseURL
             enabled = settings.onlineServices.isEmpty
             supportsNativeWebSearch = false
             disableAutoRetry = false
+            supportsVision = false
         }
         stored = (try? store.loadAPIKey(serviceID: draftID)) != nil
     }
@@ -300,7 +312,8 @@ private struct OnlineServiceEditorView: View {
             maximumOutputTokens: parsedMaxOutput.flatMap { $0 > 0 ? $0 : nil },
             isEnabled: enabled,
             supportsNativeWebSearch: supportsNativeWebSearch,
-            disableAutoRetry: disableAutoRetry
+            disableAutoRetry: disableAutoRetry,
+            supportsVision: supportsVision
         ))
         dismiss()
     }
