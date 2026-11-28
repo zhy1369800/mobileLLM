@@ -1278,7 +1278,8 @@ func makeAgentSnapshot(
         approvalMode: conversation.approvalMode ?? .safePreset,
         onlineReasoningEffort: conversation.reasoningEffort ?? .medium,
         alwaysExposeTools: container.settings.alwaysExposeTools,
-        onlineDisableAutoRetry: onlineService?.disableAutoRetry ?? false
+        onlineDisableAutoRetry: onlineService?.disableAutoRetry ?? false,
+        onlineSupportsVision: onlineService?.supportsVision ?? false
     )
 }
 

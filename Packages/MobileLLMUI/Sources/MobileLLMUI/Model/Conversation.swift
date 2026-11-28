@@ -176,6 +176,71 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
         Self.composeModelInputText(answer: answer, files: fileAttachments ?? [])
     }
 
+    /// History text sent to the model for prior turns. Strips massive inline base64 markdown images
+    /// from assistant replies so they do not bloat text token budgets across multi-turn image edits.
+    public var modelHistoryText: String {
+        let base = modelInputText
+        guard role == .assistant else { return base }
+        return Self.strippingInlineBase64Images(base)
+    }
+
+    public enum ExtractedMarkdownImage: Sendable, Equatable {
+        case base64(data: Data, mimeType: String)
+        case remote(URL)
+    }
+
+    private static let inlineBase64ImageRegex = try! NSRegularExpression(
+        pattern: #"!\[[^\]]*\]\((data:(?:image\/[a-zA-Z0-9.+-]+|application\/octet-stream);base64,[A-Za-z0-9+/=]+)\)"#,
+        options: []
+    )
+
+    private static let markdownImageTargetRegex = try! NSRegularExpression(
+        pattern: #"!\[[^\]]*\]\((data:(image\/[a-zA-Z0-9.+-]+|application\/octet-stream);base64,([A-Za-z0-9+/=]+)|https?:\/\/[^\s\)]+)\)"#,
+        options: []
+    )
+
+    /// Replaces inline `![alt](data:image/...;base64,...)` payloads with `[Generated image]`.
+    public static func strippingInlineBase64Images(_ text: String) -> String {
+        guard text.contains("data:image/") || text.contains("data:application/octet-stream;base64,") else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return inlineBase64ImageRegex.stringByReplacingMatches(
+            in: text,
+            options: [],
+            range: range,
+            withTemplate: "[Generated image]"
+        )
+    }
+
+    /// Extracts base64 image payloads and remote image URLs from assistant markdown text.
+    public static func extractedMarkdownImages(from text: String) -> [ExtractedMarkdownImage] {
+        guard text.contains("![") else { return [] }
+        let nsText = text as NSString
+        let range = NSRange(location: 0, length: nsText.length)
+        let matches = markdownImageTargetRegex.matches(in: text, options: [], range: range)
+        var results: [ExtractedMarkdownImage] = []
+        for match in matches {
+            guard match.numberOfRanges >= 2 else { continue }
+            let target = nsText.substring(with: match.range(at: 1))
+            if target.hasPrefix("data:") {
+                let rawMime = match.range(at: 2).location != NSNotFound
+                    ? nsText.substring(with: match.range(at: 2))
+                    : "image/png"
+                let mimeType = rawMime.hasPrefix("image/") ? rawMime : "image/png"
+                let base64 = match.range(at: 3).location != NSNotFound
+                    ? nsText.substring(with: match.range(at: 3))
+                    : ""
+                if let data = Data(base64Encoded: base64), !data.isEmpty {
+                    results.append(.base64(data: data, mimeType: mimeType))
+                }
+            } else if let url = URL(string: target) {
+                results.append(.remote(url))
+            }
+        }
+        return results
+    }
+
     public static func composeModelInputText(answer: String, files: [FileAttachment]) -> String {
         guard !files.isEmpty else { return answer }
         let blocks = files.map { file in

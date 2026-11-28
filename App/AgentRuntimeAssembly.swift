@@ -76,6 +76,65 @@ struct AppAgentArtifactResolver: Sendable {
         return resolved
     }
 
+    /// Extracts images from the latest assistant message containing generated markdown images
+    /// so follow-up image editing turns automatically receive the prior output image as vision input.
+    func resolveLatestGeneratedImages(in snapshot: AgentRunRequestSnapshot) async throws -> [ArtifactReference] {
+        for message in snapshot.messages.reversed() where message.role == .assistant {
+            let extracted = Message.extractedMarkdownImages(from: message.answer)
+            guard !extracted.isEmpty else { continue }
+            var references: [ArtifactReference] = []
+            for item in extracted {
+                switch item {
+                case let .base64(data, mimeType):
+                    references.append(try await commitData(
+                        data,
+                        mimeType: mimeType,
+                        semanticType: "generated-image",
+                        conversationID: snapshot.conversationID
+                    ))
+                case let .remote(url):
+                    if let cachedURL = MarkdownImageDiskStore.localURLForRemote(url: url),
+                       let data = try? Data(contentsOf: cachedURL), !data.isEmpty {
+                        let ext = MarkdownImageDiskStore.extFor(data: data)
+                        let mime = ext == "jpg" ? "image/jpeg" : "image/\(ext)"
+                        references.append(try await commitData(
+                            data,
+                            mimeType: mime,
+                            semanticType: "generated-image",
+                            conversationID: snapshot.conversationID
+                        ))
+                    } else if let data = try? await downloadImage(url: url), !data.isEmpty {
+                        MarkdownImageDiskStore.persistRemote(url: url, data: data)
+                        let ext = MarkdownImageDiskStore.extFor(data: data)
+                        let mime = ext == "jpg" ? "image/jpeg" : "image/\(ext)"
+                        references.append(try await commitData(
+                            data,
+                            mimeType: mime,
+                            semanticType: "generated-image",
+                            conversationID: snapshot.conversationID
+                        ))
+                    }
+                }
+            }
+            if !references.isEmpty { return references }
+        }
+        return []
+    }
+
+    private func downloadImage(url: URL) async throws -> Data? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              !data.isEmpty else {
+            return nil
+        }
+        return data
+    }
+
     private func commit(
         _ image: ImageRef,
         conversationID: UUID,
@@ -83,12 +142,26 @@ struct AppAgentArtifactResolver: Sendable {
     ) async throws -> ArtifactReference {
         let url = attachmentDirectory.appending(component: image.fileName)
         let bytes = try data ?? Data(contentsOf: url)
+        return try await commitData(
+            bytes,
+            mimeType: "image/jpeg",
+            semanticType: "user-image",
+            conversationID: conversationID
+        )
+    }
+
+    private func commitData(
+        _ bytes: Data,
+        mimeType: String,
+        semanticType: String,
+        conversationID: UUID
+    ) async throws -> ArtifactReference {
         let runID = AgentRunID(rawValue: UUID())
         let committed = try await artifactStore.commit(
             ArtifactCommitRequest(
                 data: bytes,
-                mimeType: "image/jpeg",
-                semanticType: "user-image",
+                mimeType: mimeType,
+                semanticType: semanticType,
                 provenance: ArtifactProvenance(
                     runID: runID,
                     providerID: "mobilellm.app-attachments"
@@ -127,10 +200,15 @@ struct AppAgentRunRequestBuilder: AgentRunRequestBuilding {
             if !AppFrozenInputBuilder.isOnline(snapshot: snapshot) {
                 try await localModels.register(frozenBuilder.registration(snapshot: snapshot))
             }
-            let artifactReferences = try await artifacts.resolveCurrent(
+            var artifactReferences = try await artifacts.resolveCurrent(
                 imageRefs,
                 conversationID: conversationID
             )
+            if artifactReferences.isEmpty,
+               snapshot.onlineModelEnabled,
+               snapshot.onlineSupportsVision {
+                artifactReferences = try await artifacts.resolveLatestGeneratedImages(in: snapshot)
+            }
             let historyArtifacts = try await artifacts.resolveHistory(
                 in: snapshot,
                 excluding: userTurnID

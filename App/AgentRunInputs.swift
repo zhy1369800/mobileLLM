@@ -78,6 +78,8 @@ public struct AgentRunRequestSnapshot: Sendable {
     public let alwaysExposeTools: Bool
     /// True when the selected online service forbids implicit automatic retries (including structured repairs).
     public let onlineDisableAutoRetry: Bool
+    /// True when the selected online service supports multimodal vision input.
+    public let onlineSupportsVision: Bool
 
     public init(
         conversationID: UUID,
@@ -120,7 +122,8 @@ public struct AgentRunRequestSnapshot: Sendable {
         approvalMode: AgentApprovalMode,
         onlineReasoningEffort: ReasoningEffort?,
         alwaysExposeTools: Bool = false,
-        onlineDisableAutoRetry: Bool = false
+        onlineDisableAutoRetry: Bool = false,
+        onlineSupportsVision: Bool = false
     ) {
         self.conversationID = conversationID
         self.userTurnID = userTurnID
@@ -164,6 +167,7 @@ public struct AgentRunRequestSnapshot: Sendable {
         self.onlineReasoningEffort = onlineReasoningEffort
         self.alwaysExposeTools = alwaysExposeTools
         self.onlineDisableAutoRetry = onlineDisableAutoRetry
+        self.onlineSupportsVision = onlineSupportsVision
     }
 }
 
@@ -221,7 +225,8 @@ extension AgentRunRequestSnapshot {
             approvalMode: approvalMode,
             onlineReasoningEffort: onlineReasoningEffort,
             alwaysExposeTools: alwaysExposeTools,
-            onlineDisableAutoRetry: onlineDisableAutoRetry
+            onlineDisableAutoRetry: onlineDisableAutoRetry,
+            onlineSupportsVision: onlineSupportsVision
         )
     }
 }
@@ -483,7 +488,7 @@ struct AppFrozenInputBuilder: Sendable {
                         messageID: MessageID(rawValue: message.id),
                         revision: "message.v1",
                         role: .assistant,
-                        content: message.answer,
+                        content: message.modelHistoryText,
                         attachments: historyArtifacts[message.id] ?? []
                     ))
                 }
@@ -494,7 +499,7 @@ struct AppFrozenInputBuilder: Sendable {
                     messageID: MessageID(rawValue: message.id),
                     revision: "message.v1",
                     role: role,
-                    content: message.modelInputText,
+                    content: message.modelHistoryText,
                     attachments: historyArtifacts[message.id] ?? []
                 )]
             }

@@ -63,6 +63,23 @@ final class SupportLogicTests: XCTestCase {
         XCTAssertEqual(Format.context(20845, 32768), "20.85k / 32K")
     }
 
+    func testAssistantInlineBase64StrippingAndExtraction() {
+        let sampleBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let b64 = sampleBytes.base64EncodedString()
+        let markdown = "Here is your cat:\n\n![cat](data:image/png;base64,\(b64))\n\nAnd remote:\n![dog](https://example.com/dog.jpg)"
+
+        let assistant = Message(role: .assistant, answer: markdown)
+        XCTAssertEqual(
+            assistant.modelHistoryText,
+            "Here is your cat:\n\n[Generated image]\n\nAnd remote:\n![dog](https://example.com/dog.jpg)"
+        )
+
+        let extracted = Message.extractedMarkdownImages(from: markdown)
+        XCTAssertEqual(extracted.count, 2)
+        XCTAssertEqual(extracted[0], .base64(data: sampleBytes, mimeType: "image/png"))
+        XCTAssertEqual(extracted[1], .remote(URL(string: "https://example.com/dog.jpg")!))
+    }
+
     func testBytesFormatsNonEmpty() {
         XCTAssertFalse(Format.bytes(2_740_937_888).isEmpty)   // platform-formatted, just not blank
     }
