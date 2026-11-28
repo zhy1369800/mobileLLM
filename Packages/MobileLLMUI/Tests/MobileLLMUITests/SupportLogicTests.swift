@@ -49,6 +49,20 @@ final class SupportLogicTests: XCTestCase {
         XCTAssertEqual(Format.shortCount(363790), "363K")
     }
 
+    // MARK: Format.context & compactTokenCount
+
+    func testCompactTokenCountAndContextFormat() {
+        XCTAssertEqual(Format.compactTokenCount(0), "0")
+        XCTAssertEqual(Format.compactTokenCount(999), "999")
+        XCTAssertEqual(Format.compactTokenCount(1000), "1k")
+        XCTAssertEqual(Format.compactTokenCount(1200), "1.2k")
+        XCTAssertEqual(Format.compactTokenCount(1240), "1.24k")
+        XCTAssertEqual(Format.compactTokenCount(1245), "1.25k")
+        XCTAssertEqual(Format.compactTokenCount(20845), "20.85k")
+        XCTAssertEqual(Format.context(500, 8192), "500 / 8K")
+        XCTAssertEqual(Format.context(20845, 32768), "20.85k / 32K")
+    }
+
     func testBytesFormatsNonEmpty() {
         XCTAssertFalse(Format.bytes(2_740_937_888).isEmpty)   // platform-formatted, just not blank
     }

@@ -75,9 +75,22 @@ enum Format {
         ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
 
-    /// Compact context count ("1,240 / 8K").
+    /// Compact context count ("1.24k / 8K" or "500 / 8K").
     static func context(_ used: Int, _ cap: Int) -> String {
-        "\(used.formatted()) / \(shortCount(cap))"
+        "\(compactTokenCount(used)) / \(shortCount(cap))"
+    }
+
+    /// Formats a token count: below 1000 as raw number, >= 1000 with 'k' unit and up to 2 decimal places.
+    static func compactTokenCount(_ n: Int) -> String {
+        guard n >= 1000 else { return "\(n)" }
+        let value = (Double(n) / 1000.0 * 100).rounded() / 100.0
+        if value.truncatingRemainder(dividingBy: 1) == 0 {
+            return "\(Int(value))k"
+        } else if (value * 10).truncatingRemainder(dividingBy: 1) == 0 {
+            return String(format: "%.1fk", value)
+        } else {
+            return String(format: "%.2fk", value)
+        }
     }
 
     static func shortCount(_ n: Int) -> String {
