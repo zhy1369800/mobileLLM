@@ -1081,18 +1081,10 @@ public final class ChatStore {
         if let parts = OnlineModelIdentity.serviceParts(fromConversationModelID: convo.modelID) {
             // Re-arm the exact service the thread used. If the service was deleted, recreate a minimal
             // entry so the thread's model identity stays truthful and sends fail closed on the missing key.
-            if settings.onlineServices.contains(where: { $0.id == parts.serviceID }) {
-                let existing = settings.onlineServices.first { $0.id == parts.serviceID }!
-                settings.upsertOnlineService(OnlineService(
-                    id: existing.id,
-                    name: existing.name,
-                    baseURL: existing.baseURL,
-                    modelID: parts.model,
-                    maximumOutputTokens: existing.maximumOutputTokens,
-                    isEnabled: true,
-                    supportsNativeWebSearch: existing.supportsNativeWebSearch,
-                    disableAutoRetry: existing.disableAutoRetry
-                ))
+            if var existing = settings.onlineServices.first(where: { $0.id == parts.serviceID }) {
+                existing.modelID = parts.model
+                existing.isEnabled = true
+                settings.upsertOnlineService(existing)
             } else {
                 settings.upsertOnlineService(OnlineService(
                     id: parts.serviceID,
