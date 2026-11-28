@@ -85,7 +85,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     /// provider never retains the key in memory beyond one request; returning nil fails closed.
     private let configurationProvider: @Sendable (AgentModelSelection) -> ResponsesAPIConfiguration?
     private let session: URLSession
-    private let artifactResolver: (any PreauthorizedArtifactResolver)?
+    private let artifactResolver: (any LocalModelArtifactBytesResolving)?
     /// Per-run attempt timeout derived from the prepared plan (the run budget), so the URLSession
     /// deadline is never a second hardcoded guess. Keyed by request id; cleared after each generate.
     private let timeouts = ResponsesAPITimeoutStore()
@@ -126,7 +126,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     public convenience init(
         configuration: ResponsesAPIConfiguration,
         session: URLSession = .shared,
-        artifactResolver: (any PreauthorizedArtifactResolver)? = nil,
+        artifactResolver: (any LocalModelArtifactBytesResolving)? = nil,
         capabilityVersion: SemanticVersion = SemanticVersion("1.0.0")!
     ) throws {
         try self.init(
@@ -141,7 +141,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     public convenience init(
         configurationProvider: @escaping @Sendable () -> ResponsesAPIConfiguration?,
         session: URLSession = .shared,
-        artifactResolver: (any PreauthorizedArtifactResolver)? = nil,
+        artifactResolver: (any LocalModelArtifactBytesResolving)? = nil,
         capabilityVersion: SemanticVersion = SemanticVersion("1.0.0")!
     ) throws {
         try self.init(
@@ -157,7 +157,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     public init(
         selectionConfigurationProvider: @escaping @Sendable (AgentModelSelection) -> ResponsesAPIConfiguration?,
         session: URLSession = .shared,
-        artifactResolver: (any PreauthorizedArtifactResolver)? = nil,
+        artifactResolver: (any LocalModelArtifactBytesResolving)? = nil,
         capabilityVersion: SemanticVersion = SemanticVersion("1.0.0")!
     ) throws {
         configurationProvider = selectionConfigurationProvider
@@ -1066,46 +1066,54 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     private static let maximumImageBytes: UInt64 = 20 * 1024 * 1024
     private static let maximumTotalImageBytes: UInt64 = 64 * 1024 * 1024
 
+    private static func imageFailure(code: String, message: String) throws -> AgentFailure {
+        try AgentFailure(
+            code: code,
+            classification: .permanent,
+            safeMessage: message,
+            retryAdvice: .never,
+            externalEffect: .confirmedNone,
+            requiredUserAction: .none,
+            redaction: RedactionMetadata(classification: .publicMetadata, policyVersion: 1)
+        )
+    }
+
     private func resolveImageDataURLs(
         for messages: [AgentModelMessage]
-    ) async throws -> [AgentArtifactID: String] {
-        var resolved: [AgentArtifactID: String] = [:]
+    ) async throws -> [ArtifactID: String] {
+        var resolved: [ArtifactID: String] = [:]
         var totalImageBytes: UInt64 = 0
         for message in messages {
             for reference in message.artifacts where reference.mimeType.hasPrefix("image/") {
                 if resolved[reference.id] != nil { continue }
                 guard let artifactResolver else {
-                    throw AgentModelProviderFailure(try AgentProviderFailure(
-                        code: try AgentErrorCode("provider.online.artifact_resolver_missing"),
-                        message: "Cannot load image attachment because no artifact resolver is configured.",
-                        disposition: .nonRetryable
+                    throw AgentModelProviderFailure(try Self.imageFailure(
+                        code: "model.online.artifact-resolver-missing",
+                        message: "Cannot load image attachment because no artifact resolver is configured."
                     ))
                 }
                 guard reference.integrityStatus == .verified,
                       reference.byteCount <= Self.maximumImageBytes
                 else {
-                    throw AgentModelProviderFailure(try AgentProviderFailure(
-                        code: try AgentErrorCode("provider.online.image_invalid"),
-                        message: "Image attachment failed integrity or size validation.",
-                        disposition: .nonRetryable
+                    throw AgentModelProviderFailure(try Self.imageFailure(
+                        code: "model.online.image-invalid",
+                        message: "Image attachment failed integrity or size validation."
                     ))
                 }
                 let (nextTotal, overflow) = totalImageBytes.addingReportingOverflow(reference.byteCount)
                 guard !overflow, nextTotal <= Self.maximumTotalImageBytes else {
-                    throw AgentModelProviderFailure(try AgentProviderFailure(
-                        code: try AgentErrorCode("provider.online.image_limit_exceeded"),
-                        message: "Total attached image size exceeds the allowed limit.",
-                        disposition: .nonRetryable
+                    throw AgentModelProviderFailure(try Self.imageFailure(
+                        code: "model.online.image-limit-exceeded",
+                        message: "Total attached image size exceeds the allowed limit."
                     ))
                 }
                 let bytes = try await artifactResolver.preauthorizedBytes(for: reference)
                 guard UInt64(bytes.count) == reference.byteCount,
                       StableDigest.sha256(bytes) == reference.contentDigest
                 else {
-                    throw AgentModelProviderFailure(try AgentProviderFailure(
-                        code: try AgentErrorCode("provider.online.image_digest_mismatch"),
-                        message: "Image attachment content digest mismatch.",
-                        disposition: .nonRetryable
+                    throw AgentModelProviderFailure(try Self.imageFailure(
+                        code: "model.online.image-digest-mismatch",
+                        message: "Image attachment content digest mismatch."
                     ))
                 }
                 totalImageBytes = nextTotal
@@ -1117,7 +1125,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
 
     static func chatCompletionsRequestBody(
         request: AgentModelRequest,
-        imageDataURLs: [AgentArtifactID: String] = [:],
+        imageDataURLs: [ArtifactID: String] = [:],
         reasoningDisabled: Bool? = nil,
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1190,7 +1198,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
 
     private static func chatMessagesPayload(
         _ messages: [AgentModelMessage],
-        imageDataURLs: [AgentArtifactID: String] = [:]
+        imageDataURLs: [ArtifactID: String] = [:]
     ) -> [JSONValue] {
         enum ChatMessageContent {
             case text(String)
@@ -1280,7 +1288,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     static func requestBody(
         request: AgentModelRequest,
         baseURL: String,
-        imageDataURLs: [AgentArtifactID: String] = [:],
+        imageDataURLs: [ArtifactID: String] = [:],
         reasoningDisabled: Bool? = nil,
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1354,7 +1362,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     /// user-role text because the compiled message does not carry the native `call_id`.
     static func messagesPayload(
         _ messages: [AgentModelMessage],
-        imageDataURLs: [AgentArtifactID: String] = [:]
+        imageDataURLs: [ArtifactID: String] = [:]
     ) throws -> (instructions: String, input: [JSONValue]) {
         var systemBlocks: [String] = []
         for message in messages where message.role == .system {

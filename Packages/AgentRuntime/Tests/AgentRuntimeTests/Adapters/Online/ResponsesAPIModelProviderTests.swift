@@ -1894,7 +1894,7 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
     }
 
     func testMultimodalPayloadEncodesImagesForBothDialects() throws {
-        let artifactID = AgentArtifactID()
+        let artifactID = ArtifactID()
         let imageBytes = Data([0xFF, 0xD8, 0xFF, 0xE0])
         let digest = StableDigest.sha256(imageBytes)
         let ref = try ArtifactReference(
