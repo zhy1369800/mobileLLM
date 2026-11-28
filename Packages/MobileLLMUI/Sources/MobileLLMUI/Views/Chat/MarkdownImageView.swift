@@ -340,6 +340,28 @@ public extension EnvironmentValues {
     }
 }
 
+/// Shared loading placeholder for both downloading/decoding images and unterminated streaming base64 images.
+struct MarkdownImagePlaceholderView: View {
+    let alt: String?
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+            .fill(Theme.surface2)
+            .frame(height: 180)
+            .frame(maxWidth: .infinity)
+            .overlay(
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.textSecondary)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 1)
+            )
+            .accessibilityLabel(alt ?? "Loading image")
+    }
+}
+
 /// Renders a responsive, downscaled image within assistant markdown responses.
 struct MarkdownImageView: View {
     let source: MarkdownImageSource
@@ -371,20 +393,7 @@ struct MarkdownImageView: View {
     }
 
     private var placeholderView: some View {
-        RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
-            .fill(Theme.surface2)
-            .frame(height: 180)
-            .frame(maxWidth: .infinity)
-            .overlay(
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(Theme.textSecondary)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
-                    .strokeBorder(Theme.hairline, lineWidth: 1)
-            )
-            .accessibilityLabel(alt ?? "Loading image")
+        MarkdownImagePlaceholderView(alt: alt)
     }
 
     private func successView(image: PlatformImage, rawData: Data) -> some View {

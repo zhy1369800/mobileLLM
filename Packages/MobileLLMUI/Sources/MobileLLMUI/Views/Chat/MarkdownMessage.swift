@@ -26,6 +26,7 @@ struct MarkdownBlock: Identifiable, Equatable {
         case html(String)
         case diagram(type: String, code: String)
         case image(source: MarkdownImageSource, alt: String?)
+        case loadingImage(alt: String?)
         case divider
     }
 
@@ -265,7 +266,8 @@ struct MarkdownBlock: Identifiable, Equatable {
         let matches = regex.matches(in: text, options: [], range: fullRange)
 
         if matches.isEmpty {
-            return [MarkdownBlock(id: startIndex, kind: .prose(text))]
+            let tailBlocks = splitTrailingIncompleteBase64Image(text, startIndex: startIndex)
+            return tailBlocks.isEmpty ? [MarkdownBlock(id: startIndex, kind: .prose(text))] : tailBlocks
         }
 
         var result: [MarkdownBlock] = []
@@ -312,11 +314,7 @@ struct MarkdownBlock: Identifiable, Equatable {
 
         if lastIndex < nsString.length {
             let postText = nsString.substring(with: NSRange(location: lastIndex, length: nsString.length - lastIndex))
-            let trimmedPost = postText.trimmingCharacters(in: .newlines)
-            if !trimmedPost.isEmpty {
-                result.append(MarkdownBlock(id: currentId, kind: .prose(trimmedPost)))
-                currentId += 1
-            }
+            result.append(contentsOf: splitTrailingIncompleteBase64Image(postText, startIndex: currentId))
         }
 
         if result.isEmpty {
@@ -324,6 +322,42 @@ struct MarkdownBlock: Identifiable, Equatable {
         }
 
         return result
+    }
+
+    /// Replaces an unterminated inline base64 markdown image (`![alt](data:image/...;base64,...`)
+    /// with a `.loadingImage` block so millions of raw base64 characters never inflate layout height
+    /// or stall SwiftUI text layout while streaming.
+    private static func splitTrailingIncompleteBase64Image(
+        _ tail: String,
+        startIndex: Int
+    ) -> [MarkdownBlock] {
+        let trimmedTail = tail.trimmingCharacters(in: .newlines)
+        guard !trimmedTail.isEmpty else { return [] }
+        guard let bangRange = tail.range(of: "![", options: .backwards) else {
+            return [MarkdownBlock(id: startIndex, kind: .prose(trimmedTail))]
+        }
+        let candidate = tail[bangRange.lowerBound...]
+        guard let closeBracket = candidate.range(of: "]("),
+              !candidate[closeBracket.upperBound...].contains(")")
+        else {
+            return [MarkdownBlock(id: startIndex, kind: .prose(trimmedTail))]
+        }
+        let target = candidate[closeBracket.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard target.hasPrefix("data:image/") || target.hasPrefix("data:application/octet-stream;base64,") else {
+            return [MarkdownBlock(id: startIndex, kind: .prose(trimmedTail))]
+        }
+
+        var blocks: [MarkdownBlock] = []
+        var nextId = startIndex
+        let prefix = String(tail[..<bangRange.lowerBound]).trimmingCharacters(in: .newlines)
+        if !prefix.isEmpty {
+            blocks.append(MarkdownBlock(id: nextId, kind: .prose(prefix)))
+            nextId += 1
+        }
+        let alt = String(candidate[candidate.index(candidate.startIndex, offsetBy: 2)..<closeBracket.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        blocks.append(MarkdownBlock(id: nextId, kind: .loadingImage(alt: alt.isEmpty ? nil : alt)))
+        return blocks
     }
 }
 
@@ -521,6 +555,7 @@ private struct MarkdownBlockRow: View, Equatable {
         case let .html(code): HTMLCardView(code: code)
         case let .diagram(type, code): DiagramCardView(type: type, code: code)
         case let .image(source, alt): MarkdownImageView(source: source, alt: alt)
+        case let .loadingImage(alt): MarkdownImagePlaceholderView(alt: alt)
         case .divider: MarkdownDivider()
         }
     }
