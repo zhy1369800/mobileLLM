@@ -276,6 +276,10 @@ public struct Conversation: Identifiable, Codable, Sendable, Equatable {
     /// model. Set together with the summary; if this message disappears (edit / regenerate) the summary is
     /// stale and ignored. Optional → old records decode as nil.
     public var compactionCutoffMessageID: UUID?
+    /// The last message before a `/clear` context divider. Messages up to and including this ID stay
+    /// visible in the thread for reading, but are excluded from model context, compaction, and token
+    /// accounting. Optional → old records decode as nil.
+    public var contextCutoffMessageID: UUID?
 
     public init(id: UUID = UUID(), title: String = "New Chat", createdAt: Date = Date(),
                 updatedAt: Date = Date(), systemPromptID: String? = nil, modelID: String,
@@ -287,7 +291,8 @@ public struct Conversation: Identifiable, Codable, Sendable, Equatable {
                 reasoningEffort: ReasoningEffort? = nil,
                 projectTags: [String]? = nil,
                 compactionSummary: String? = nil,
-                compactionCutoffMessageID: UUID? = nil) {
+                compactionCutoffMessageID: UUID? = nil,
+                contextCutoffMessageID: UUID? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -308,6 +313,17 @@ public struct Conversation: Identifiable, Codable, Sendable, Equatable {
         self.projectTags = projectTags
         self.compactionSummary = compactionSummary
         self.compactionCutoffMessageID = compactionCutoffMessageID
+        self.contextCutoffMessageID = contextCutoffMessageID
+    }
+
+    /// Messages after `contextCutoffMessageID` (the `/clear` context divider), or all messages
+    /// when no context divider is active or its anchor message no longer exists.
+    public var messagesAfterContextClear: [Message] {
+        guard let cutoffID = contextCutoffMessageID,
+              let index = messages.firstIndex(where: { $0.id == cutoffID }) else {
+            return messages
+        }
+        return Array(messages[(index + 1)...])
     }
 
     /// The conversation's project tags (empty when none are stored).

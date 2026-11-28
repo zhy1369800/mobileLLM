@@ -900,17 +900,25 @@ public final class ChatStore {
         return convo
     }
 
-    /// Clears all messages and compaction state in the active conversation in place.
+    /// Marks a context-clear divider after the latest message in the active conversation so visible
+    /// history stays on screen while subsequent turns only see messages after the divider.
     @discardableResult
     public func clearActiveConversation() -> Bool {
         guard !isStreaming, !isCompacting else {
-            showToast(Toast("Stop generating before clearing the conversation.", kind: .warning, autoDismiss: 3))
+            showToast(Toast("Stop generating before clearing context.", kind: .warning, autoDismiss: 3))
             return false
         }
         guard let i = activeIndex else { return false }
+        guard let lastMessageID = conversations[i].messages.last?.id else {
+            showToast(Toast("No context to clear.", autoDismiss: 2))
+            return false
+        }
+        if conversations[i].contextCutoffMessageID == lastMessageID {
+            showToast(Toast("Context already cleared.", autoDismiss: 2))
+            return false
+        }
         let id = conversations[i].id
-        purgeAttachments(of: conversations[i].messages)
-        conversations[i].messages.removeAll()
+        conversations[i].contextCutoffMessageID = lastMessageID
         conversations[i].compactionSummary = nil
         conversations[i].compactionCutoffMessageID = nil
         conversations[i].updatedAt = Date()
@@ -918,10 +926,24 @@ public final class ChatStore {
         lastShortcutsConfigFingerprint.removeValue(forKey: id)
         contextHistoryCache = nil
         contextOverheadCache = nil
-        clearPendingImages()
         persist(conversations[i])
-        showToast(Toast("Conversation cleared.", autoDismiss: 2))
+        showToast(Toast("Context cleared.", autoDismiss: 2))
         return true
+    }
+
+    /// Removes the active context-clear divider so prior messages rejoin the model context.
+    public func restoreClearedContext() {
+        guard !isStreaming, !isCompacting else {
+            showToast(Toast("Wait for the current operation to finish.", kind: .warning, autoDismiss: 3))
+            return
+        }
+        guard let i = activeIndex, conversations[i].contextCutoffMessageID != nil else { return }
+        conversations[i].contextCutoffMessageID = nil
+        conversations[i].updatedAt = Date()
+        contextHistoryCache = nil
+        contextOverheadCache = nil
+        persist(conversations[i])
+        showToast(Toast("Context restored.", autoDismiss: 2))
     }
 
     /// Manually compacts the active conversation regardless of the auto-compaction threshold.
@@ -932,13 +954,14 @@ public final class ChatStore {
         }
         guard let ci = activeIndex else { return }
         let conversationID = conversations[ci].id
+        let activeHistory = conversations[ci].messagesAfterContextClear
         if let cutoff = conversations[ci].compactionCutoffMessageID,
-           !conversations[ci].messages.contains(where: { $0.id == cutoff }) {
+           !activeHistory.contains(where: { $0.id == cutoff }) {
             conversations[ci].compactionSummary = nil
             conversations[ci].compactionCutoffMessageID = nil
         }
         guard let plan = ContextCompactor.manualPlan(
-            history: conversations[ci].messages,
+            history: activeHistory,
             cutoffID: conversations[ci].compactionCutoffMessageID
         ) else {
             showToast(Toast("Nothing to compact in this conversation.", kind: .warning, autoDismiss: 3))
@@ -1696,15 +1719,16 @@ public final class ChatStore {
 
         let cap = effectiveContextTokenCap
 
+        let activeHistory = conversations[ci].messagesAfterContextClear
         // Edit / regenerate replace message ids. A cutoff that no longer exists means the summary describes
         // history that is gone, so drop it before planning.
         if let cutoff = conversations[ci].compactionCutoffMessageID,
-           !conversations[ci].messages.contains(where: { $0.id == cutoff }) {
+           !activeHistory.contains(where: { $0.id == cutoff }) {
             conversations[ci].compactionSummary = nil
             conversations[ci].compactionCutoffMessageID = nil
             persist(conversations[ci])
         }
-        let history = conversations[ci].messages.filter { !turnIDs.contains($0.id) }
+        let history = activeHistory.filter { !turnIDs.contains($0.id) }
         // Composed prompt (base + active skill + memory), exactly what the run will carry.
         let fixedTokens = fixedPromptOverhead(
             systemPrompt: composedSystemPrompt(query: currentText),
@@ -2220,6 +2244,10 @@ public final class ChatStore {
         conversations[ci].messages[ui] = user
         purgeAttachments(of: Array(conversations[ci].messages[mi...]))
         conversations[ci].messages.removeSubrange(mi...)
+        if let contextCutoff = conversations[ci].contextCutoffMessageID,
+           !conversations[ci].messages.contains(where: { $0.id == contextCutoff }) {
+            conversations[ci].contextCutoffMessageID = nil
+        }
         let fresh = Message(role: .assistant, answer: "", parentID: user.id)
         conversations[ci].messages.append(fresh)
         conversations[ci].updatedAt = Date()
@@ -2280,6 +2308,10 @@ public final class ChatStore {
               conversations[ci].messages[mi].role == .user else { return }
         purgeAttachments(of: Array(conversations[ci].messages[(mi + 1)...]))
         conversations[ci].messages.removeSubrange((mi + 1)...)
+        if let contextCutoff = conversations[ci].contextCutoffMessageID,
+           !conversations[ci].messages.contains(where: { $0.id == contextCutoff }) {
+            conversations[ci].contextCutoffMessageID = nil
+        }
         let oldUser = conversations[ci].messages[mi]
         // Clone the user message with a fresh UUID so that re-submitting to the durable
         // executor never hits a UNIQUE constraint on the messages table (the original UUID
@@ -2353,7 +2385,7 @@ public final class ChatStore {
         streamingMessageID = assistantID
         speech?.resetForNewTurn(messageID: assistantID)
 
-        let history = convo.messages.filter { $0.id != assistantID }
+        let history = convo.messagesAfterContextClear.filter { $0.id != assistantID }
         // What this turn asks about — the query the memory block is searched with, below.
         let memoryQuery = Self.memoryQuery(history: history)
         let engine = self.engine
@@ -2935,6 +2967,7 @@ public final class ChatStore {
         let conversationID: UUID
         let messages: [Message]
         let compactionEnabled: Bool
+        let contextCutoffID: UUID?
         let compactionCutoffID: UUID?
         let compactionSummary: String?
         let historyTokens: Int
@@ -2973,22 +3006,24 @@ public final class ChatStore {
         if let cache = contextHistoryCache,
            cache.conversationID == convo.id,
            cache.compactionEnabled == compactionEnabled,
+           cache.contextCutoffID == convo.contextCutoffMessageID,
            cache.compactionCutoffID == convo.compactionCutoffMessageID,
            cache.compactionSummary == convo.compactionSummary,
            cache.messages == convo.messages {
             historyTokens = cache.historyTokens
             recentUserTurns = cache.recentUserTurns
         } else {
+            let visibleContextMessages = convo.messagesAfterContextClear
             let messagesToCount: [Message]
             var summaryTokens = 0
             if compactionEnabled,
                let summary = convo.compactionSummary, !summary.isEmpty,
                let cutoff = convo.compactionCutoffMessageID,
-               let active = ContextCompactor.activeMessages(convo.messages, cutoffID: cutoff) {
+               let active = ContextCompactor.activeMessages(visibleContextMessages, cutoffID: cutoff) {
                 messagesToCount = active
                 summaryTokens = ContextCompactor.tokens(in: ContextCompactor.summaryBlock(summary), role: .system)
             } else {
-                messagesToCount = convo.messages
+                messagesToCount = visibleContextMessages
             }
             var computedHistoryTokens = summaryTokens
             for message in messagesToCount where !message.answer.isEmpty {
@@ -3002,6 +3037,7 @@ public final class ChatStore {
                 conversationID: convo.id,
                 messages: convo.messages,
                 compactionEnabled: compactionEnabled,
+                contextCutoffID: convo.contextCutoffMessageID,
                 compactionCutoffID: convo.compactionCutoffMessageID,
                 compactionSummary: convo.compactionSummary,
                 historyTokens: computedHistoryTokens,
@@ -3183,7 +3219,7 @@ public final class ChatStore {
         streamingMessageID = assistantID
         speech?.resetForNewTurn(messageID: assistantID)
 
-        let completedTurns = convo.messages.filter { $0.id != assistantID && $0.role != .system }
+        let completedTurns = convo.messagesAfterContextClear.filter { $0.id != assistantID && $0.role != .system }
         let priorHistory = completedTurns.dropLast()
         let historyTuples: [(role: String, content: String)] = priorHistory.map { ($0.role.rawValue, $0.answer) }
         let system = composedSystemPrompt(query: currentPrompt)

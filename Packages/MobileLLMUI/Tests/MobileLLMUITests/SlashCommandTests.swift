@@ -56,7 +56,7 @@ final class SlashCommandTests: XCTestCase {
     }
 
     @MainActor
-    func testClearActiveConversationResetsMessagesAndCompactionState() async throws {
+    func testClearActiveConversationSetsContextCutoffAndPreservesMessages() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = try ConversationStore(directory: dir)
         let defaults = UserDefaults(suiteName: "SlashCommandTests-\(UUID().uuidString)")!
@@ -71,9 +71,24 @@ final class SlashCommandTests: XCTestCase {
         XCTAssertEqual(chat.activeID, convo.id)
 
         XCTAssertTrue(chat.clearActiveConversation())
-        XCTAssertTrue(chat.conversations[0].messages.isEmpty)
+        XCTAssertEqual(chat.conversations[0].messages.count, 2)
+        XCTAssertEqual(chat.conversations[0].contextCutoffMessageID, m2.id)
+        XCTAssertTrue(chat.conversations[0].messagesAfterContextClear.isEmpty)
         XCTAssertNil(chat.conversations[0].compactionSummary)
         XCTAssertNil(chat.conversations[0].compactionCutoffMessageID)
+
+        // Calling /clear again without new messages is a no-op
+        XCTAssertFalse(chat.clearActiveConversation())
+
+        // Appending a new turn only exposes messages after the divider
+        let m3 = Message(role: .user, answer: "new topic")
+        chat.conversations[0].messages.append(m3)
+        XCTAssertEqual(chat.conversations[0].messagesAfterContextClear, [m3])
+
+        // Restoring cleared context removes the divider and restores full history
+        chat.restoreClearedContext()
+        XCTAssertNil(chat.conversations[0].contextCutoffMessageID)
+        XCTAssertEqual(chat.conversations[0].messagesAfterContextClear, [m1, m2, m3])
     }
 
     @MainActor

@@ -1201,7 +1201,7 @@ func makeAgentSnapshot(
     }
     // Auto-compaction (local runs only): messages up to the persisted cutoff are replaced by their summary
     // in the system prompt. Disabled, online, or a stale cutoff leaves history exactly as it was.
-    var historyMessages = conversation.messages
+    var historyMessages = conversation.messagesAfterContextClear
     var systemPrompt = container.settings.effectiveSystemPrompt(id: conversation.systemPromptID)
     let dateLine = "Current date: \(formattedCurrentDate(now, timeZone: timeZone))"
     if systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1212,7 +1212,7 @@ func makeAgentSnapshot(
     if container.settings.autoCompactionEnabled, onlineParts == nil,
        let summary = conversation.compactionSummary, !summary.isEmpty,
        let cutoff = conversation.compactionCutoffMessageID,
-       let active = ContextCompactor.activeMessages(conversation.messages, cutoffID: cutoff)
+       let active = ContextCompactor.activeMessages(historyMessages, cutoffID: cutoff)
     {
         historyMessages = active
         systemPrompt += "\n\n" + ContextCompactor.summaryBlock(summary)

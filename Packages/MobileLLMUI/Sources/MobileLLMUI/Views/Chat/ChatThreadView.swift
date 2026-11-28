@@ -130,6 +130,12 @@ struct ChatThreadView: View {
                 LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                     ForEach(convo.messages) { message in
                         row(message).id(message.id)
+                        if convo.contextCutoffMessageID == message.id {
+                            ContextClearDivider {
+                                chat.restoreClearedContext()
+                            }
+                            .id("context-clear-\(message.id.uuidString)")
+                        }
                     }
                     if let agentRuns {
                         AgentRunPanelRow(store: agentRuns, conversationID: convo.id)
@@ -581,5 +587,41 @@ private struct MessageRowItem: View, Equatable {
                 onSpeak: onSpeak,
                 onSelectElicitation: isLastAssistant ? { query in chat.send(query) } : nil)
         }
+    }
+}
+
+/// Visual divider rendered below the message where `/clear` truncated model context,
+/// with an inline close button to undo the clear and restore prior context.
+private struct ContextClearDivider: View {
+    let onRestore: () -> Void
+
+    var body: some View {
+        HStack(spacing: Theme.Space.sm) {
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 1)
+
+            HStack(spacing: 6) {
+                Image(systemName: "eraser")
+                    .font(.caption)
+                Text("清空上下文")
+                    .font(.caption)
+                Button(action: onRestore) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .padding(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("撤销清空上下文")
+            }
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize()
+
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 1)
+        }
+        .padding(.vertical, Theme.Space.xs)
     }
 }

@@ -59,8 +59,8 @@ public struct SlashCommandItem: Identifiable, Equatable, Sendable {
             SlashCommandItem(
                 id: "builtin.clear",
                 command: "clear",
-                subtitle: "Clear messages and context in this conversation",
-                systemImage: "trash",
+                subtitle: "Clear context while keeping visible history",
+                systemImage: "eraser",
                 action: .clear
             ),
             SlashCommandItem(
