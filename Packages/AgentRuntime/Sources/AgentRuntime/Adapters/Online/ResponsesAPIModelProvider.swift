@@ -260,7 +260,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         else {
             throw AgentModelProviderFailure(try Self.invalidBaseURLFailure())
         }
-        let imageDataURLs = try await resolveImageDataURLs(for: request.messages)
+        let attachments = try await resolveAttachmentPayloads(for: request.messages)
         var activeDialect = Self.wireDialect(
             baseURL: configuration.baseURL,
             modelID: request.selection.modelID.rawValue
@@ -287,7 +287,8 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 return try Self.requestBody(
                     request: request,
                     baseURL: configuration.baseURL,
-                    imageDataURLs: imageDataURLs,
+                    imageDataURLs: attachments.images,
+                    fileDataURLs: attachments.files,
                     reasoningDisabled: reasoningDisabled,
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
@@ -297,7 +298,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             case .deepSeekChatCompletions:
                 return try Self.chatCompletionsRequestBody(
                     request: request,
-                    imageDataURLs: imageDataURLs,
+                    imageDataURLs: attachments.images,
                     reasoningDisabled: reasoningDisabled,
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
@@ -1063,10 +1064,10 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             || host.hasSuffix(".deepseek.com")
     }
 
-    private static let maximumImageBytes: UInt64 = 20 * 1024 * 1024
-    private static let maximumTotalImageBytes: UInt64 = 64 * 1024 * 1024
+    private static let maximumAttachmentBytes: UInt64 = 20 * 1024 * 1024
+    private static let maximumTotalAttachmentBytes: UInt64 = 64 * 1024 * 1024
 
-    private static func imageFailure(code: String, message: String) throws -> AgentFailure {
+    private static func attachmentFailure(code: String, message: String) throws -> AgentFailure {
         try AgentFailure(
             code: code,
             classification: .permanent,
@@ -1078,49 +1079,70 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         )
     }
 
-    private func resolveImageDataURLs(
+    private static func pdfFilename(for reference: ArtifactReference) -> String {
+        if let semantic = reference.semanticType, semantic.hasPrefix("pdf-file:") {
+            let raw = String(semantic.dropFirst("pdf-file:".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty { return raw }
+        }
+        return "document.pdf"
+    }
+
+    private func resolveAttachmentPayloads(
         for messages: [AgentModelMessage]
-    ) async throws -> [ArtifactID: String] {
-        var resolved: [ArtifactID: String] = [:]
-        var totalImageBytes: UInt64 = 0
+    ) async throws -> (
+        images: [ArtifactID: String],
+        files: [ArtifactID: (filename: String, dataURL: String)]
+    ) {
+        var images: [ArtifactID: String] = [:]
+        var files: [ArtifactID: (filename: String, dataURL: String)] = [:]
+        var totalAttachmentBytes: UInt64 = 0
         for message in messages {
-            for reference in message.artifacts where reference.mimeType.hasPrefix("image/") {
-                if resolved[reference.id] != nil { continue }
+            for reference in message.artifacts {
+                let isImage = reference.mimeType.hasPrefix("image/")
+                let isPDF = reference.mimeType == "application/pdf"
+                guard isImage || isPDF else { continue }
+                if images[reference.id] != nil || files[reference.id] != nil { continue }
                 guard let artifactResolver else {
-                    throw AgentModelProviderFailure(try Self.imageFailure(
+                    throw AgentModelProviderFailure(try Self.attachmentFailure(
                         code: "model.online.artifact-resolver-missing",
-                        message: "Cannot load image attachment because no artifact resolver is configured."
+                        message: "Cannot load attachment because no artifact resolver is configured."
                     ))
                 }
                 guard reference.integrityStatus == .verified,
-                      reference.byteCount <= Self.maximumImageBytes
+                      reference.byteCount <= Self.maximumAttachmentBytes
                 else {
-                    throw AgentModelProviderFailure(try Self.imageFailure(
-                        code: "model.online.image-invalid",
-                        message: "Image attachment failed integrity or size validation."
+                    throw AgentModelProviderFailure(try Self.attachmentFailure(
+                        code: "model.online.attachment-invalid",
+                        message: "Attachment failed integrity or size validation."
                     ))
                 }
-                let (nextTotal, overflow) = totalImageBytes.addingReportingOverflow(reference.byteCount)
-                guard !overflow, nextTotal <= Self.maximumTotalImageBytes else {
-                    throw AgentModelProviderFailure(try Self.imageFailure(
-                        code: "model.online.image-limit-exceeded",
-                        message: "Total attached image size exceeds the allowed limit."
+                let (nextTotal, overflow) = totalAttachmentBytes.addingReportingOverflow(reference.byteCount)
+                guard !overflow, nextTotal <= Self.maximumTotalAttachmentBytes else {
+                    throw AgentModelProviderFailure(try Self.attachmentFailure(
+                        code: "model.online.attachment-limit-exceeded",
+                        message: "Total attached file size exceeds the allowed limit."
                     ))
                 }
                 let bytes = try await artifactResolver.preauthorizedBytes(for: reference)
                 guard UInt64(bytes.count) == reference.byteCount,
                       StableDigest.sha256(bytes) == reference.contentDigest
                 else {
-                    throw AgentModelProviderFailure(try Self.imageFailure(
-                        code: "model.online.image-digest-mismatch",
-                        message: "Image attachment content digest mismatch."
+                    throw AgentModelProviderFailure(try Self.attachmentFailure(
+                        code: "model.online.attachment-digest-mismatch",
+                        message: "Attachment content digest mismatch."
                     ))
                 }
-                totalImageBytes = nextTotal
-                resolved[reference.id] = "data:\(reference.mimeType);base64,\(bytes.base64EncodedString())"
+                totalAttachmentBytes = nextTotal
+                let dataURL = "data:\(reference.mimeType);base64,\(bytes.base64EncodedString())"
+                if isImage {
+                    images[reference.id] = dataURL
+                } else {
+                    files[reference.id] = (filename: Self.pdfFilename(for: reference), dataURL: dataURL)
+                }
             }
         }
-        return resolved
+        return (images, files)
     }
 
     static func chatCompletionsRequestBody(
@@ -1289,6 +1311,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         request: AgentModelRequest,
         baseURL: String,
         imageDataURLs: [ArtifactID: String] = [:],
+        fileDataURLs: [ArtifactID: (filename: String, dataURL: String)] = [:],
         reasoningDisabled: Bool? = nil,
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1296,7 +1319,11 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         stream: Bool = false
     ) throws -> Data {
         let parameters = request.generationParameters
-        let (instructions, input) = try messagesPayload(request.messages, imageDataURLs: imageDataURLs)
+        let (instructions, input) = try messagesPayload(
+            request.messages,
+            imageDataURLs: imageDataURLs,
+            fileDataURLs: fileDataURLs
+        )
         var fields: [String: JSONValue] = [
             "model": .string(request.selection.modelID.rawValue),
             "input": .array(input),
@@ -1362,7 +1389,8 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     /// user-role text because the compiled message does not carry the native `call_id`.
     static func messagesPayload(
         _ messages: [AgentModelMessage],
-        imageDataURLs: [ArtifactID: String] = [:]
+        imageDataURLs: [ArtifactID: String] = [:],
+        fileDataURLs: [ArtifactID: (filename: String, dataURL: String)] = [:]
     ) throws -> (instructions: String, input: [JSONValue]) {
         var systemBlocks: [String] = []
         for message in messages where message.role == .system {
@@ -1390,8 +1418,9 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     : message.content
                 let partType = role == "assistant" ? "output_text" : "input_text"
                 let imageURLs = message.artifacts.compactMap { imageDataURLs[$0.id] }
+                let fileItems = message.artifacts.compactMap { fileDataURLs[$0.id] }
                 var parts: [JSONValue] = []
-                if !content.isEmpty || imageURLs.isEmpty {
+                if !content.isEmpty || (imageURLs.isEmpty && fileItems.isEmpty) {
                     parts.append(.object([
                         "type": .string(partType),
                         "text": .string(content),
@@ -1401,6 +1430,13 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     parts.append(.object([
                         "type": .string("input_image"),
                         "image_url": .string(url),
+                    ]))
+                }
+                for file in fileItems {
+                    parts.append(.object([
+                        "type": .string("input_file"),
+                        "filename": .string(file.filename),
+                        "file_data": .string(file.dataURL),
                     ]))
                 }
                 return .object([

@@ -122,6 +122,8 @@ public final class ChatStore {
     public private(set) var pendingImages: [PendingImage] = []
     /// Text/document files staged in the composer for the next send (TXT, MD, code, PDF text).
     public private(set) var pendingFiles: [FileAttachment] = []
+    /// Raw bytes for staged PDF attachments keyed by `FileAttachment.id`, persisted to disk on send.
+    private var pendingFileData: [UUID: Data] = [:]
     /// The durable agent runtime projection (spec §20). Nil only in tests/previews that deliberately
     /// exercise legacy chat behavior; production attaches it or fail-closes sending.
     public private(set) var agentRuns: AgentRunStore?
@@ -831,10 +833,13 @@ public final class ChatStore {
                 break
             }
             do {
-                let attachment = try DocumentTextExtractor.extract(from: url, maxCharacters: maxChars)
-                pendingFiles.append(attachment)
-                if attachment.isTruncated {
-                    addedTruncatedNames.append("\(attachment.fileName) (\(attachment.retainedPercent)%)")
+                let result = try DocumentTextExtractor.extractWithRawData(from: url, maxCharacters: maxChars)
+                pendingFiles.append(result.attachment)
+                if let rawPDFData = result.rawPDFData {
+                    pendingFileData[result.attachment.id] = rawPDFData
+                }
+                if result.attachment.isTruncated {
+                    addedTruncatedNames.append("\(result.attachment.fileName) (\(result.attachment.retainedPercent)%)")
                 }
             } catch {
                 if firstError == nil {
@@ -855,10 +860,12 @@ public final class ChatStore {
 
     public func removePendingFile(_ id: UUID) {
         pendingFiles.removeAll { $0.id == id }
+        pendingFileData.removeValue(forKey: id)
     }
 
     public func clearPendingFiles() {
         pendingFiles.removeAll()
+        pendingFileData.removeAll()
     }
 
     /// Load a persisted attachment's bytes (for thumbnail rendering in a committed user turn).
@@ -1399,14 +1406,17 @@ public final class ChatStore {
         let savedDraft = draft
         let savedImages = pendingImages
         let savedFiles = pendingFiles
+        let savedFileData = pendingFileData
         defer {
             draft = savedDraft
             pendingImages = savedImages
             pendingFiles = savedFiles
+            pendingFileData = savedFileData
         }
 
         pendingImages = []
         pendingFiles = []
+        pendingFileData = [:]
         draft = trimmed
         send()
         return streaming != nil
@@ -1419,6 +1429,7 @@ public final class ChatStore {
         let stagedImages = pendingImages
         let images = stagedImages.map(\.data)
         let stagedFiles = pendingFiles
+        let stagedFileData = pendingFileData
         if isCompacting {
             showToast(Toast("Wait for conversation compaction to finish.", kind: .warning, autoDismiss: 3))
             return
@@ -1501,6 +1512,12 @@ public final class ChatStore {
         conversations[idx].updatedAt = Date()
 
         let attachments = zip(refs, images).map { (id: $0.0.id, data: $0.1) }
+        let writeFileAttachments: [(fileName: String, data: Data)] = stagedFiles.compactMap { file in
+            guard let fileName = file.storedFileName, let data = stagedFileData[file.id] else {
+                return nil
+            }
+            return (fileName: fileName, data: data)
+        }
         let finalRollback = rollback.accepting(
             assistantID: assistant.id,
             conversation: conversations[idx]
@@ -1525,12 +1542,14 @@ public final class ChatStore {
                 assistant: assistant,
                 text: text,
                 attachments: attachments,
+                fileAttachments: writeFileAttachments,
                 attachmentRollback: finalRollback,
                 agentRuns: agentRuns
             )
         } else {
             startGeneration(assistantID: assistant.id, in: conversations[idx].id,
                             writeAttachments: attachments,
+                            writeFileAttachments: writeFileAttachments,
                             attachmentRollback: finalRollback)
         }
     }
@@ -1575,6 +1594,7 @@ public final class ChatStore {
         assistant: Message,
         text: String,
         attachments: [(id: UUID, data: Data)],
+        fileAttachments: [(fileName: String, data: Data)] = [],
         attachmentRollback: AttachmentSendRollback?,
         agentRuns: AgentRunStore
     ) {
@@ -1627,8 +1647,12 @@ public final class ChatStore {
                     for attachment in attachments {
                         try await store.writeAttachment(attachment.data, id: attachment.id)
                     }
+                    for file in fileAttachments {
+                        try await store.writeAttachmentFile(file.data, fileName: file.fileName)
+                    }
                 } catch {
                     await store.removeAttachments(imageRefs)
+                    await store.removeAttachmentFiles(fileAttachments.map(\.fileName))
                     if let attachmentRollback {
                         self?.recoverFailedAttachmentSend(attachmentRollback, error: error)
                     }
@@ -2282,9 +2306,13 @@ public final class ChatStore {
     /// with them (the same privacy promise hard-delete keeps), or regenerate/edit quietly leaks orphans.
     private func purgeAttachments(of dropped: [Message]) {
         let refs = dropped.compactMap(\.attachments).flatMap { $0 }
-        guard !refs.isEmpty else { return }
+        let fileNames = dropped.compactMap(\.fileAttachments).flatMap { $0 }.compactMap(\.storedFileName)
+        guard !refs.isEmpty || !fileNames.isEmpty else { return }
         let store = self.store
-        Task { await store.removeAttachments(refs) }
+        Task {
+            if !refs.isEmpty { await store.removeAttachments(refs) }
+            if !fileNames.isEmpty { await store.removeAttachmentFiles(fileNames) }
+        }
     }
 
     /// True when `id` is the newest assistant turn in `convo` — regenerating it discards nothing after it,
@@ -2357,6 +2385,7 @@ public final class ChatStore {
 
     private func startGeneration(assistantID: UUID, in conversationID: UUID,
                                  writeAttachments: [(id: UUID, data: Data)] = [],
+                                 writeFileAttachments: [(fileName: String, data: Data)] = [],
                                  attachmentRollback: AttachmentSendRollback? = nil) {
         guard let convo = conversations.first(where: { $0.id == conversationID }) else { return }
         var state = StreamingState(messageID: assistantID)
@@ -2404,11 +2433,15 @@ public final class ChatStore {
                     for attachment in writeAttachments {
                         try await store.writeAttachment(attachment.data, id: attachment.id)
                     }
+                    for file in writeFileAttachments {
+                        try await store.writeAttachmentFile(file.data, fileName: file.fileName)
+                    }
                 } catch {
                     // A multi-image turn may have written one file before a later write failed. Remove
                     // every ref best-effort, roll the in-memory turn back, and restore the composer payload:
                     // no conversation record is ever allowed to point at pixels that did not reach disk.
                     await store.removeAttachments(writeAttachments.map { ImageRef(id: $0.id) })
+                    await store.removeAttachmentFiles(writeFileAttachments.map(\.fileName))
                     if let attachmentRollback {
                         self?.recoverFailedAttachmentSend(attachmentRollback, error: error)
                     }

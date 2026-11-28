@@ -52,6 +52,10 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
     public var originalCharCount: Int
     public var isTruncated: Bool
     public var retainedPercent: Int
+    /// Persisted raw file name under `attachments/` (set for PDFs so Responses API can send `input_file`).
+    public var storedFileName: String?
+    /// Raw file size in bytes when `storedFileName` is persisted.
+    public var rawByteCount: Int?
 
     public init(
         id: UUID = UUID(),
@@ -60,7 +64,9 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
         extractedText: String,
         originalCharCount: Int,
         isTruncated: Bool = false,
-        retainedPercent: Int = 100
+        retainedPercent: Int = 100,
+        storedFileName: String? = nil,
+        rawByteCount: Int? = nil
     ) {
         self.id = id
         self.fileName = fileName
@@ -69,6 +75,8 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
         self.originalCharCount = originalCharCount
         self.isTruncated = isTruncated
         self.retainedPercent = retainedPercent
+        self.storedFileName = storedFileName
+        self.rawByteCount = rawByteCount
     }
 }
 
@@ -243,11 +251,16 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
 
     public static func composeModelInputText(answer: String, files: [FileAttachment]) -> String {
         guard !files.isEmpty else { return answer }
-        let blocks = files.map { file in
+        let blocks = files.compactMap { file -> String? in
+            let text = file.extractedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
             let meta = file.isTruncated ? " truncated=\"true\" retained=\"\(file.retainedPercent)%\"" : ""
             return "<file name=\"\(file.fileName)\"\(meta)>\n\(file.extractedText)\n</file>"
         }.joined(separator: "\n\n")
         let trimmedAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if blocks.isEmpty {
+            return answer
+        }
         if trimmedAnswer.isEmpty {
             return blocks
         }

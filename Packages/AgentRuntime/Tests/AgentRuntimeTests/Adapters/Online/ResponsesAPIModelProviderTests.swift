@@ -1968,4 +1968,64 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
         XCTAssertEqual(imageObj["url"] as? String, dataURL)
     }
 
+    func testResponsesPayloadEncodesPDFInputFile() throws {
+        let artifactID = ArtifactID()
+        let pdfBytes = Data("%PDF-1.4\n".utf8)
+        let digest = StableDigest.sha256(pdfBytes)
+        let ref = try ArtifactReference(
+            id: artifactID,
+            mimeType: "application/pdf",
+            byteCount: UInt64(pdfBytes.count),
+            contentDigest: digest,
+            semanticType: "pdf-file:report.pdf",
+            provenance: ArtifactProvenance(runID: AgentRunID(), providerID: "test"),
+            retentionPolicy: .conversation,
+            sensitivity: .personalData,
+            integrityStatus: .verified,
+            owner: .conversation(ConversationID())
+        )
+        let selection = try AgentModelSelection(
+            providerID: AgentModelProviderID("responses-api"),
+            modelID: AgentModelID("gpt-4o"),
+            variantID: AgentModelVariantID("default")
+        )
+        let request = try AgentModelRequest(
+            requestID: AgentRequestID(),
+            runID: AgentRunID(),
+            stepID: AgentStepID(),
+            selection: selection,
+            messages: [
+                try AgentModelMessage(
+                    role: .user,
+                    content: "Summarize this PDF.",
+                    artifacts: [ref]
+                )
+            ],
+            advertisedTools: [],
+            generationParameters: AgentGenerationParameters(
+                maximumContextTokens: 8_192,
+                maximumOutputTokens: 1_024,
+                temperature: 0.7,
+                topP: 0.9,
+                thinkingMode: .disabled
+            ),
+            outputContract: .plainText
+        )
+        let pdfDataURL = "data:application/pdf;base64,\(pdfBytes.base64EncodedString())"
+        let responsesData = try ResponsesAPIModelProvider.requestBody(
+            request: request,
+            baseURL: "https://api.openai.com/v1",
+            fileDataURLs: [artifactID: (filename: "report.pdf", dataURL: pdfDataURL)]
+        )
+        let responsesJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: responsesData) as? [String: Any])
+        let inputItems = try XCTUnwrap(responsesJSON["input"] as? [[String: Any]])
+        let contentParts = try XCTUnwrap(inputItems.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(contentParts.count, 2)
+        XCTAssertEqual(contentParts[0]["type"] as? String, "input_text")
+        XCTAssertEqual(contentParts[0]["text"] as? String, "Summarize this PDF.")
+        XCTAssertEqual(contentParts[1]["type"] as? String, "input_file")
+        XCTAssertEqual(contentParts[1]["filename"] as? String, "report.pdf")
+        XCTAssertEqual(contentParts[1]["file_data"] as? String, pdfDataURL)
+    }
+
 }

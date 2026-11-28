@@ -14,6 +14,7 @@ public enum DocumentTextExtractor {
         case unsupportedBinary(String)
         case emptyPDF(String)
         case emptyFile(String)
+        case fileTooLarge(String, maxMB: Int)
         case pdfUnsupportedOnPlatform
 
         public var errorDescription: String? {
@@ -26,11 +27,15 @@ public enum DocumentTextExtractor {
                 return "No selectable text found in \"\(name)\" (it may be a scanned image PDF)."
             case .emptyFile(let name):
                 return "\"\(name)\" is empty."
+            case .fileTooLarge(let name, let maxMB):
+                return "\"\(name)\" exceeds the \(maxMB) MB file size limit."
             case .pdfUnsupportedOnPlatform:
                 return "PDF text extraction is unavailable on this platform."
             }
         }
     }
+
+    public static let maximumRawPDFBytes: Int = 20 * 1024 * 1024
 
     /// Content types presented by the system file picker for TXT / MD / code / PDF uploads.
     public static let supportedContentTypes: [UTType] = [
@@ -53,6 +58,13 @@ public enum DocumentTextExtractor {
     }
 
     public static func extract(from url: URL, maxCharacters: Int) throws -> FileAttachment {
+        try extractWithRawData(from: url, maxCharacters: maxCharacters).attachment
+    }
+
+    public static func extractWithRawData(
+        from url: URL,
+        maxCharacters: Int
+    ) throws -> (attachment: FileAttachment, rawPDFData: Data?) {
         let fileName = url.lastPathComponent
         let ext = url.pathExtension.lowercased()
 
@@ -61,45 +73,93 @@ public enum DocumentTextExtractor {
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
 
-        let rawText: String
         if ext == "pdf" {
-            rawText = try extractPDFText(from: url, fileName: fileName)
-        } else {
-            rawText = try extractPlainText(from: url, fileName: fileName)
+            let rawData: Data
+            do {
+                rawData = try Data(contentsOf: url, options: [.mappedIfSafe])
+            } catch {
+                throw ExtractionError.unreadableFile(fileName)
+            }
+            guard !rawData.isEmpty else {
+                throw ExtractionError.emptyFile(fileName)
+            }
+            guard rawData.count <= maximumRawPDFBytes else {
+                throw ExtractionError.fileTooLarge(fileName, maxMB: maximumRawPDFBytes / (1024 * 1024))
+            }
+            let id = UUID()
+            let storedFileName = "\(id.uuidString).pdf"
+            let rawText = (try? extractPDFText(from: url, fileName: fileName)) ?? ""
+            let normalized = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let originalCount = normalized.count
+            if originalCount <= maxCharacters {
+                let attachment = FileAttachment(
+                    id: id,
+                    fileName: fileName,
+                    fileExtension: ext,
+                    extractedText: normalized,
+                    originalCharCount: originalCount,
+                    isTruncated: false,
+                    retainedPercent: 100,
+                    storedFileName: storedFileName,
+                    rawByteCount: rawData.count
+                )
+                return (attachment, rawData)
+            }
+
+            let truncated = truncateCleanly(normalized, maxCharacters: maxCharacters)
+            let retainedPercent = max(1, min(99, Int((Double(truncated.count) / Double(originalCount) * 100).rounded())))
+            let annotated = "\(truncated)\n\n[... File too long (\(originalCount) chars). Truncated to first \(retainedPercent)% ...]"
+            let attachment = FileAttachment(
+                id: id,
+                fileName: fileName,
+                fileExtension: ext,
+                extractedText: annotated,
+                originalCharCount: originalCount,
+                isTruncated: true,
+                retainedPercent: retainedPercent,
+                storedFileName: storedFileName,
+                rawByteCount: rawData.count
+            )
+            return (attachment, rawData)
         }
 
+        let rawText = try extractPlainText(from: url, fileName: fileName)
         let normalized = rawText
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !normalized.isEmpty else {
-            throw ext == "pdf" ? ExtractionError.emptyPDF(fileName) : ExtractionError.emptyFile(fileName)
+            throw ExtractionError.emptyFile(fileName)
         }
 
         let originalCount = normalized.count
         guard originalCount > maxCharacters else {
-            return FileAttachment(
+            return (FileAttachment(
                 fileName: fileName,
                 fileExtension: ext,
                 extractedText: normalized,
                 originalCharCount: originalCount,
                 isTruncated: false,
                 retainedPercent: 100
-            )
+            ), nil)
         }
 
         let truncated = truncateCleanly(normalized, maxCharacters: maxCharacters)
         let retainedPercent = max(1, min(99, Int((Double(truncated.count) / Double(originalCount) * 100).rounded())))
         let annotated = "\(truncated)\n\n[... File too long (\(originalCount) chars). Truncated to first \(retainedPercent)% ...]"
-        return FileAttachment(
+        return (FileAttachment(
             fileName: fileName,
             fileExtension: ext,
             extractedText: annotated,
             originalCharCount: originalCount,
             isTruncated: true,
             retainedPercent: retainedPercent
-        )
+        ), nil)
     }
 
     private static func extractPDFText(from url: URL, fileName: String) throws -> String {

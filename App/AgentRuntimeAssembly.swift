@@ -54,26 +54,77 @@ struct AppAgentArtifactResolver: Sendable {
         return references
     }
 
+    func resolveCurrentPDFs(
+        in snapshot: AgentRunRequestSnapshot,
+        userTurnID: UUID
+    ) async throws -> [ArtifactReference] {
+        guard AppFrozenInputBuilder.isOnline(snapshot: snapshot),
+              let userMessage = snapshot.messages.first(where: { $0.id == userTurnID }) else {
+            return []
+        }
+        return try await resolvePDFArtifacts(
+            for: userMessage.fileAttachments,
+            conversationID: snapshot.conversationID
+        )
+    }
+
     func resolveHistory(
         in snapshot: AgentRunRequestSnapshot,
         excluding userTurnID: UUID
     ) async throws -> [UUID: [ArtifactReference]] {
+        let includePDFs = AppFrozenInputBuilder.isOnline(snapshot: snapshot)
         var resolved: [UUID: [ArtifactReference]] = [:]
         for message in snapshot.messages where message.role == .user {
-            guard message.id != userTurnID, let refs = message.attachments, !refs.isEmpty else {
-                continue
-            }
+            guard message.id != userTurnID else { continue }
             var artifacts: [ArtifactReference] = []
-            for image in refs {
-                let url = attachmentDirectory.appending(component: image.fileName)
-                // A purged/deleted attachment falls back to text-only history; the conversation UI
-                // already removes the ref alongside the bytes, so this is a recovery safety net.
-                guard let data = try? Data(contentsOf: url) else { continue }
-                artifacts.append(try await commit(image, conversationID: snapshot.conversationID, data: data))
+            if let refs = message.attachments, !refs.isEmpty {
+                for image in refs {
+                    let url = attachmentDirectory.appending(component: image.fileName)
+                    // A purged/deleted attachment falls back to text-only history; the conversation UI
+                    // already removes the ref alongside the bytes, so this is a recovery safety net.
+                    guard let data = try? Data(contentsOf: url) else { continue }
+                    artifacts.append(try await commit(image, conversationID: snapshot.conversationID, data: data))
+                }
+            }
+            if includePDFs {
+                artifacts.append(contentsOf: try await resolvePDFArtifacts(
+                    for: message.fileAttachments,
+                    conversationID: snapshot.conversationID
+                ))
             }
             if !artifacts.isEmpty { resolved[message.id] = artifacts }
         }
         return resolved
+    }
+
+    private func resolvePDFArtifacts(
+        for fileAttachments: [FileAttachment]?,
+        conversationID: UUID
+    ) async throws -> [ArtifactReference] {
+        guard let fileAttachments, !fileAttachments.isEmpty else { return [] }
+        var references: [ArtifactReference] = []
+        for file in fileAttachments {
+            guard let storedFileName = file.storedFileName else { continue }
+            let url = attachmentDirectory.appending(component: storedFileName)
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
+            references.append(try await commitData(
+                data,
+                mimeType: "application/pdf",
+                semanticType: Self.pdfSemanticType(for: file.fileName),
+                conversationID: conversationID
+            ))
+        }
+        return references
+    }
+
+    private static func pdfSemanticType(for fileName: String) -> String {
+        let cleaned = String(fileName.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar)
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = cleaned.isEmpty ? "document.pdf" : cleaned
+        let prefix = "pdf-file:"
+        let maxNameLength = 128 - prefix.count
+        return prefix + String(base.prefix(maxNameLength))
     }
 
     /// Extracts images from the latest assistant message containing generated markdown images
@@ -209,6 +260,11 @@ struct AppAgentRunRequestBuilder: AgentRunRequestBuilding {
                snapshot.onlineSupportsVision {
                 artifactReferences = try await artifacts.resolveLatestGeneratedImages(in: snapshot)
             }
+            let pdfReferences = try await artifacts.resolveCurrentPDFs(
+                in: snapshot,
+                userTurnID: userTurnID
+            )
+            artifactReferences.append(contentsOf: pdfReferences)
             let historyArtifacts = try await artifacts.resolveHistory(
                 in: snapshot,
                 excluding: userTurnID

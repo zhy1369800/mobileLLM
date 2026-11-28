@@ -100,6 +100,29 @@ public actor ConversationStore {
         for ref in refs { try? FileManager.default.removeItem(at: attachmentURL(for: ref.id)) }
     }
 
+    /// Persist a raw file attachment (e.g. PDF) under `attachments/<fileName>`.
+    public func writeAttachmentFile(_ data: Data, fileName: String) async throws {
+        try ensureMutationAllowed()
+        await beginMutation()
+        defer { endMutation() }
+        try FileManager.default.createDirectory(at: attachmentsDirectory, withIntermediateDirectories: true)
+        try data.write(to: attachmentsDirectory.appending(component: fileName), options: .atomic)
+    }
+
+    /// Remove persisted raw file attachments best-effort.
+    public func removeAttachmentFiles(_ fileNames: [String]) async {
+        guard !eraseInProgress, !fileNames.isEmpty else { return }
+        await beginMutation()
+        defer { endMutation() }
+        removeAttachmentFilesLocked(fileNames)
+    }
+
+    private func removeAttachmentFilesLocked(_ fileNames: [String]) {
+        for name in fileNames {
+            try? FileManager.default.removeItem(at: attachmentsDirectory.appending(component: name))
+        }
+    }
+
     // MARK: - Index
 
     /// The live (non-tombstoned) index entries, newest first, pinned on top — for list rendering.
@@ -214,6 +237,9 @@ public actor ConversationStore {
         // Load the record first to find the attachment files to purge (before its JSON is removed).
         if let conversation = await load(id) {
             removeAttachmentsLocked(conversation.messages.flatMap { $0.attachments ?? [] })
+            removeAttachmentFilesLocked(conversation.messages.flatMap {
+                ($0.fileAttachments ?? []).compactMap(\.storedFileName)
+            })
         }
         var entries = await index.load()
         entries.removeAll { $0.id == id }
