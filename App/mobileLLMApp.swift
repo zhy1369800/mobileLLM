@@ -725,10 +725,10 @@ struct MobileLLMApp: App {
                                       }),
                                       let destination = try? ExternalDestination(
                                           kind: .mcpServer,
-                                          normalizedIdentity: server.id
+                                          normalizedIdentity: server.stableID.uuidString
                                       )
                                 else { return nil }
-                                let spec = container.mcpDiscovery.specs(serverStableID: server.id).first(where: {
+                                let spec = container.mcpDiscovery.specs(serverStableID: server.stableID).first(where: {
                                     $0.name == parsed.toolName
                                 })
                                 return ImageGenerationBackend(destination: destination) { args in
@@ -1362,7 +1362,7 @@ func makeAgentSnapshot(
                       }),
                       let destination = try? ExternalDestination(
                           kind: .mcpServer,
-                          normalizedIdentity: server.id
+                          normalizedIdentity: server.stableID.uuidString
                       )
                 else { return [] }
                 return [destination]
