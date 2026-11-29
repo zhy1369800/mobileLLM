@@ -702,7 +702,7 @@ struct MobileLLMApp: App {
                         }
                     },
                     imageGenerationBackend: { [weak container] in
-                        await MainActor.run {
+                        await MainActor.run { () -> ImageGenerationBackend? in
                             guard let container else { return nil }
                             let settings = container.settings
                             let formatOutput: @Sendable (OnlineCompletionClient.GeneratedImagePayload) -> String = { payload in
@@ -725,7 +725,7 @@ struct MobileLLMApp: App {
                                       }),
                                       let destination = try? ExternalDestination(
                                           kind: .mcpServer,
-                                          normalizedIdentity: server.id.uuidString
+                                          normalizedIdentity: server.id
                                       )
                                 else { return nil }
                                 let spec = container.mcpDiscovery.specs(serverStableID: server.id).first(where: {
@@ -1362,7 +1362,7 @@ func makeAgentSnapshot(
                       }),
                       let destination = try? ExternalDestination(
                           kind: .mcpServer,
-                          normalizedIdentity: server.id.uuidString
+                          normalizedIdentity: server.id
                       )
                 else { return [] }
                 return [destination]

@@ -1209,9 +1209,13 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
         else { throw ToolV2ContractError.descriptorMismatch }
 
         guard let backend = await backendProvider?() else {
-            throw AppToolV2Support.toolFailure(
-                code: "tool.generate-image.not-configured",
-                message: "Image generation backend is not configured. Configure an MCP tool or cloud model in Settings → Tools."
+            throw NSError(
+                domain: "mobileLLM.imageGeneration",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Image generation backend is not configured. Configure an MCP tool or cloud model in Settings → Tools."
+                ]
             )
         }
         guard context.capabilityGrant.authority.destinations.contains(backend.destination) else {
@@ -1301,10 +1305,7 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
                         }
                     )
                     guard let text = try AppToolV2Support.textValue(boundary.value) else {
-                        throw AppToolV2Support.toolFailure(
-                            code: "tool.generate-image.invalid-output",
-                            message: "Image generation returned an invalid response."
-                        )
+                        throw AppToolV2Support.ToolAdapterError.invalidBoundaryResult
                     }
                     try Task.checkCancellation()
                     let results = try ToolResultCollection([
