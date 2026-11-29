@@ -102,6 +102,7 @@ public final class StreamingSpeechCoordinator {
     @ObservationIgnored private var activeDrainContext: ActiveDrainContext?
     @ObservationIgnored private var isCurrentBatchComplete: Bool = false
     @ObservationIgnored private var allowFallbackForActiveBatch: Bool = true
+    @ObservationIgnored private var preferSystemVoiceForActiveTurn: Bool = false
 
     private let voiceCallBatchCharacterLimit = 100
     private let streamingPrefetchMinCharacters = 80
@@ -143,6 +144,9 @@ public final class StreamingSpeechCoordinator {
             }
             return allowFallback ? (engine, .appleSystem) : nil
         case .localMLX:
+            if preferSystemVoiceForActiveTurn {
+                return (engine, .appleSystem)
+            }
             if let localMLXEngine, localMLXEngine.isReady {
                 return (localMLXEngine, .localMLX)
             }
@@ -194,9 +198,9 @@ public final class StreamingSpeechCoordinator {
     }
 
     /// Prewarms the underlying TTS backend ahead of a voice call without touching `AVAudioSession`.
-    public func prewarmForVoiceCall() {
+    public func prewarmForVoiceCall(preferSystemVoice: Bool = false) {
         engine.prewarm()
-        if settings.ttsEngineKind == .localMLX {
+        if settings.ttsEngineKind == .localMLX && !preferSystemVoice {
             localMLXEngine?.prewarm()
         }
         cloudEngine?.prewarm()
@@ -205,9 +209,10 @@ public final class StreamingSpeechCoordinator {
     // MARK: - Streaming Turn Lifecycle
 
     /// Prepares the coordinator for a brand-new assistant response turn.
-    public func resetForNewTurn(messageID: UUID?) {
+    public func resetForNewTurn(messageID: UUID?, preferSystemVoice: Bool = false) {
         haltPlayback(suppressCurrentTurn: false)
         isSuppressedForCurrentTurn = false
+        preferSystemVoiceForActiveTurn = preferSystemVoice
         activeTurnMessageID = messageID
         hasFedStreamingText = false
         applySegmenterThresholds(forLocalMLX: isLocalMLXActive)
@@ -277,6 +282,7 @@ public final class StreamingSpeechCoordinator {
     /// Speaks a full message on demand, segmented sentence by sentence.
     public func speakMessage(text: String, messageID: UUID?, allowFallback: Bool = true) {
         haltPlayback(suppressCurrentTurn: false)
+        preferSystemVoiceForActiveTurn = false
         let resolved = selectedEngine(allowFallback: allowFallback)
         if !allowFallback && resolved == nil {
             lastPlaybackError = selectedEngineUnavailableMessage()

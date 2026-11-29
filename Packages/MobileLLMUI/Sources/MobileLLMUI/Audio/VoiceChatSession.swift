@@ -229,7 +229,7 @@ public final class VoiceChatSession {
         // Notify the host app BEFORE configuring AVAudioSession so PiPCoordinator releases its
         // audio session claim first instead of deactivating the newly started voice session.
         onSessionActivated?()
-        speech.prewarmForVoiceCall()
+        speech.prewarmForVoiceCall(preferSystemVoice: !chat.isOnlineActive)
 
         guard let engine = setupAudioSessionAndEngine() else {
             cleanupOnFailure(to: .unavailable)

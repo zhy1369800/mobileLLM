@@ -1789,7 +1789,7 @@ public final class ChatStore {
         }
         streamingMessageID = assistant.id
         streaming = StreamingState(messageID: assistant.id)
-        speech?.resetForNewTurn(messageID: assistant.id)
+        speech?.resetForNewTurn(messageID: assistant.id, preferSystemVoice: !isOnlineActive)
         genTask = Task { @MainActor [weak self] in
             do {
                 do {
@@ -2626,7 +2626,7 @@ public final class ChatStore {
         }
         streaming = state
         streamingMessageID = assistantID
-        speech?.resetForNewTurn(messageID: assistantID)
+        speech?.resetForNewTurn(messageID: assistantID, preferSystemVoice: !isOnlineActive)
 
         let history = convo.messagesAfterContextClear.filter { $0.id != assistantID }
         // What this turn asks about — the query the memory block is searched with, below.
@@ -3463,7 +3463,7 @@ public final class ChatStore {
         state.warmingNote = "正在调用快捷指令..."
         streaming = state
         streamingMessageID = assistantID
-        speech?.resetForNewTurn(messageID: assistantID)
+        speech?.resetForNewTurn(messageID: assistantID, preferSystemVoice: !isOnlineActive)
 
         let completedTurns = convo.messagesAfterContextClear.filter { $0.id != assistantID && $0.role != .system }
         let priorHistory = completedTurns.dropLast()
