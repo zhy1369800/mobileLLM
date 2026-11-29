@@ -731,6 +731,7 @@ struct MobileLLMApp: App {
                                 let spec = container.mcpDiscovery.specs(serverStableID: server.stableID).first(where: {
                                     $0.name == parsed.toolName
                                 })
+                                let resolvedServer = container.mcpDiscovery.server(serverStableID: server.stableID) ?? server
                                 return ImageGenerationBackend(destination: destination) { args in
                                     let resolvedArgs = ImageGenerationArguments(
                                         prompt: args.prompt,
@@ -747,7 +748,7 @@ struct MobileLLMApp: App {
                                     )
                                     let data = try JSONSerialization.data(withJSONObject: payloadDict)
                                     let argsJSON = String(data: data, encoding: .utf8) ?? "{}"
-                                    let raw = try await MCPClient(server: server).call(
+                                    let raw = try await MCPClient(server: resolvedServer).call(
                                         name: parsed.toolName,
                                         argumentsJSON: argsJSON
                                     )

@@ -1222,7 +1222,12 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
             throw AgentContractError.capabilityEscalation([])
         }
         let args = ImageGenerationArguments.parse(from: request.sanitizedArguments.string)
-        let previewPrompt = args?.prompt.prefix(80) ?? ""
+        let cleanedScalars = (args?.prompt ?? "").unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0) ? UnicodeScalar(32) : $0
+        }
+        let cleanedPreview = String(String.UnicodeScalarView(cleanedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let previewPrompt = cleanedPreview.prefix(80)
         let plan = try ExternalOperationPlan(
             kind: .tool,
             subjectID: descriptor.id.logicalID.description,
