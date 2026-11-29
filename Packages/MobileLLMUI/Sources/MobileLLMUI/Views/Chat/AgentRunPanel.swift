@@ -56,6 +56,7 @@ struct AgentRunBadge: View {
 struct AgentRunPanel: View {
     let store: AgentRunStore
     let conversationID: UUID
+    var onRetry: (() -> Void)? = nil
     @State private var expanded = false
 
     private var run: AgentRunPresentation? { store.presentation(for: conversationID) }
@@ -93,7 +94,7 @@ struct AgentRunPanel: View {
                         Text(activityTitle(run))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
+                            .lineLimit(expanded ? nil : 1)
                         let subtitle = activitySubtitle(run)
                         if !subtitle.isEmpty {
                             let formatted = subtitle.hasPrefix("(") && subtitle.hasSuffix(")")
@@ -127,6 +128,16 @@ struct AgentRunPanel: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Resume run")
+            } else if run.state == .failed, let onRetry {
+                Button {
+                    onRetry()
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Retry")
             }
 
             Button {
@@ -208,8 +219,13 @@ struct AgentRunPanel: View {
         case .foreground: return "Return to the app to resume"
         case .modelResource: return "Waiting for the model"
         case nil:
-            if run.isTerminal, !run.steps.isEmpty {
-                return "\(run.steps.count) action\(run.steps.count == 1 ? "" : "s")"
+            if run.isTerminal {
+                let toolSteps = run.steps.filter { $0.kind == .toolCall }
+                if toolSteps.count == 1 {
+                    return AgentRunStore.readableToolName(toolSteps[0].title)
+                } else if toolSteps.count > 1 {
+                    return "\(toolSteps.count) tools"
+                }
             }
             return ""
         }
@@ -224,7 +240,17 @@ struct AgentRunPanel: View {
     // MARK: Steps
 
     private func stepsList(_ run: AgentRunPresentation) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
+            if let failure = run.failureMessage,
+               !failure.isEmpty,
+               run.state == .failed || run.terminalReason == .completedWithFailures
+            {
+                Text(failure)
+                    .font(.caption)
+                    .foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 2)
+            }
             ForEach(run.steps) { step in
                 AgentRunStepRow(step: step, terminal: run.isTerminal)
             }

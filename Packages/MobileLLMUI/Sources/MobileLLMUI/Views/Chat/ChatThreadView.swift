@@ -138,7 +138,12 @@ struct ChatThreadView: View {
                         }
                     }
                     if let agentRuns {
-                        AgentRunPanelRow(store: agentRuns, conversationID: convo.id)
+                        let lastFailed = convo.messages.last(where: { $0.role == .assistant && $0.emptyOutcome == .failed })
+                        AgentRunPanelRow(
+                            store: agentRuns,
+                            conversationID: convo.id,
+                            onRetry: lastFailed.map { msg in { requestRegenerate(msg) } }
+                        )
                     }
                     Color.clear
                         .frame(height: Theme.Space.md)
@@ -487,12 +492,13 @@ private struct StreamingRow: View {
 private struct AgentRunPanelRow: View {
     let store: AgentRunStore
     let conversationID: UUID
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
         let isVisible = store.presentation(for: conversationID)?.needsBannerPanel == true
         Group {
             if let run = store.presentation(for: conversationID), run.needsBannerPanel {
-                AgentRunPanel(store: store, conversationID: conversationID)
+                AgentRunPanel(store: store, conversationID: conversationID, onRetry: onRetry)
                     .id("agent-run-\(run.runID.description)")
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)),
@@ -570,6 +576,17 @@ private struct MessageRowItem: View, Equatable {
                 }
                 return true
             }()
+            let suppressFailedRow: Bool = {
+                guard isLastAssistant,
+                      message.emptyOutcome == .failed,
+                      let convoID = activeID,
+                      let run = agentRuns?.presentation(for: convoID),
+                      run.state == .failed,
+                      agentRuns?.assistantMessageID(for: convoID) == message.id else {
+                    return false
+                }
+                return true
+            }()
             AssistantView(
                 reasoning: message.reasoning ?? "",
                 answer: message.answer,
@@ -579,7 +596,7 @@ private struct MessageRowItem: View, Equatable {
                 stats: message.stats,
                 modelName: message.generatedBy?.displayName ?? "Model",
                 toolRuns: message.toolRuns ?? [],
-                emptyOutcome: message.emptyOutcome,
+                emptyOutcome: suppressFailedRow ? nil : message.emptyOutcome,
                 onCopy: onCopy,
                 onRegenerate: onRegenerate,
                 onShowRunTrace: showTrace ? onShowRunTrace : nil,

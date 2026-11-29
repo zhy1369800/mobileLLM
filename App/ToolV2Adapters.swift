@@ -1215,7 +1215,7 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
         else { throw ToolV2ContractError.descriptorMismatch }
 
         guard let backend = await backendProvider?() else {
-            throw AgentExecutionError.toolUnavailable
+            throw AgentExecutionError.toolUnavailable(descriptor.id)
         }
         guard context.capabilityGrant.authority.destinations.contains(backend.destination) else {
             throw AgentContractError.capabilityEscalation([])
