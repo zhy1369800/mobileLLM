@@ -2,8 +2,14 @@
 
 import Foundation
 import UniformTypeIdentifiers
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 #if canImport(PDFKit)
 import PDFKit
+#endif
+#if canImport(Vision)
+import Vision
 #endif
 
 /// Extracts plain text on-device from TXT, Markdown, source code, and PDF files so both local
@@ -36,6 +42,8 @@ public enum DocumentTextExtractor {
     }
 
     public static let maximumRawPDFBytes: Int = 20 * 1024 * 1024
+    public static let maxPDFOCRPages: Int = 5
+    private static let maxOCRPageLongEdge: CGFloat = 1536
 
     /// Content types presented by the system file picker for TXT / MD / code / PDF / audio / video uploads.
     public static let supportedContentTypes: [UTType] = [
@@ -58,10 +66,15 @@ public enum DocumentTextExtractor {
 
     /// Conservative character cap derived from the active model's context window so a single file
     /// leaves room for conversation history, system prompt, and the model's reply.
-    public static func recommendedMaxCharacters(contextTokenCap: Int) -> Int {
+    /// Online models allow a substantially higher ceiling (up to 200,000 chars) than local on-device models.
+    public static func recommendedMaxCharacters(
+        contextTokenCap: Int,
+        isOnline: Bool = false
+    ) -> Int {
         let safeTokenBudget = max(2_000, Int(Double(contextTokenCap) * 0.55))
         let estimatedChars = safeTokenBudget * 3
-        return min(32_000, max(6_000, estimatedChars))
+        let ceiling = isOnline ? 200_000 : 32_000
+        return min(ceiling, max(6_000, estimatedChars))
     }
 
     public static func extract(from url: URL, maxCharacters: Int) throws -> FileAttachment {
@@ -81,55 +94,18 @@ public enum DocumentTextExtractor {
         }
 
         if ext == "pdf" {
-            let rawData: Data
-            do {
-                rawData = try Data(contentsOf: url, options: [.mappedIfSafe])
-            } catch {
-                throw ExtractionError.unreadableFile(fileName)
-            }
-            guard !rawData.isEmpty else {
-                throw ExtractionError.emptyFile(fileName)
-            }
-            guard rawData.count <= maximumRawPDFBytes else {
-                throw ExtractionError.fileTooLarge(fileName, maxMB: maximumRawPDFBytes / (1024 * 1024))
-            }
+            let rawData = try readBoundedData(from: url, fileName: fileName)
             let id = UUID()
             let storedFileName = "\(id.uuidString).pdf"
             let rawText = (try? extractPDFText(from: url, fileName: fileName)) ?? ""
-            let normalized = rawText
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-
-            let originalCount = normalized.count
-            if originalCount <= maxCharacters {
-                let attachment = FileAttachment(
-                    id: id,
-                    fileName: fileName,
-                    fileExtension: ext,
-                    extractedText: normalized,
-                    originalCharCount: originalCount,
-                    isTruncated: false,
-                    retainedPercent: 100,
-                    storedFileName: storedFileName,
-                    rawByteCount: rawData.count
-                )
-                return (attachment, rawData)
-            }
-
-            let truncated = truncateCleanly(normalized, maxCharacters: maxCharacters)
-            let retainedPercent = max(1, min(99, Int((Double(truncated.count) / Double(originalCount) * 100).rounded())))
-            let annotated = "\(truncated)\n\n[... File too long (\(originalCount) chars). Truncated to first \(retainedPercent)% ...]"
-            let attachment = FileAttachment(
+            let attachment = buildPDFFileAttachment(
                 id: id,
                 fileName: fileName,
-                fileExtension: ext,
-                extractedText: annotated,
-                originalCharCount: originalCount,
-                isTruncated: true,
-                retainedPercent: retainedPercent,
+                ext: ext,
+                rawText: rawText,
                 storedFileName: storedFileName,
-                rawByteCount: rawData.count
+                rawByteCount: rawData.count,
+                maxCharacters: maxCharacters
             )
             return (attachment, rawData)
         }
@@ -169,6 +145,159 @@ public enum DocumentTextExtractor {
         ), nil)
     }
 
+    /// Runs on-device Vision OCR on the leading pages of a scanned (textless) PDF without blocking
+    /// the main actor, releasing each rendered page bitmap immediately via `autoreleasepool`.
+    public static func applyPDFOCRFallback(
+        to attachment: FileAttachment,
+        rawPDFData: Data,
+        maxCharacters: Int
+    ) async -> FileAttachment {
+        let ocrText = await Task.detached(priority: .userInitiated) {
+            performPDFOCR(from: rawPDFData)
+        }.value
+        guard let ocrText, !ocrText.isEmpty else {
+            return attachment
+        }
+        return buildPDFFileAttachment(
+            id: attachment.id,
+            fileName: attachment.fileName,
+            ext: attachment.fileExtension,
+            rawText: ocrText,
+            storedFileName: attachment.storedFileName,
+            rawByteCount: attachment.rawByteCount ?? rawPDFData.count,
+            maxCharacters: maxCharacters
+        )
+    }
+
+    private static func buildPDFFileAttachment(
+        id: UUID,
+        fileName: String,
+        ext: String,
+        rawText: String,
+        storedFileName: String?,
+        rawByteCount: Int,
+        maxCharacters: Int
+    ) -> FileAttachment {
+        let normalized = rawText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let originalCount = normalized.count
+        if originalCount <= maxCharacters {
+            return FileAttachment(
+                id: id,
+                fileName: fileName,
+                fileExtension: ext,
+                extractedText: normalized,
+                originalCharCount: originalCount,
+                isTruncated: false,
+                retainedPercent: 100,
+                storedFileName: storedFileName,
+                rawByteCount: rawByteCount
+            )
+        }
+
+        let truncated = truncateCleanly(normalized, maxCharacters: maxCharacters)
+        let retainedPercent = max(1, min(99, Int((Double(truncated.count) / Double(originalCount) * 100).rounded())))
+        let annotated = "\(truncated)\n\n[... File too long (\(originalCount) chars). Truncated to first \(retainedPercent)% ...]"
+        return FileAttachment(
+            id: id,
+            fileName: fileName,
+            fileExtension: ext,
+            extractedText: annotated,
+            originalCharCount: originalCount,
+            isTruncated: true,
+            retainedPercent: retainedPercent,
+            storedFileName: storedFileName,
+            rawByteCount: rawByteCount
+        )
+    }
+
+    private static func performPDFOCR(from data: Data) -> String? {
+        #if canImport(PDFKit) && canImport(Vision) && canImport(CoreGraphics)
+        guard let document = PDFDocument(data: data), document.pageCount > 0 else {
+            return nil
+        }
+        let totalPages = document.pageCount
+        let pageLimit = min(totalPages, maxPDFOCRPages)
+        var pageTexts: [String] = []
+
+        for index in 0..<pageLimit {
+            if Task.isCancelled { break }
+            guard let page = document.page(at: index) else { continue }
+            let recognized: String? = autoreleasepool {
+                guard let cgImage = renderPDFPage(page, maxLongEdge: maxOCRPageLongEdge) else {
+                    return nil
+                }
+                return recognizeText(in: cgImage)
+            }
+            if let recognized, !recognized.isEmpty {
+                pageTexts.append("[Page \(index + 1)]\n\(recognized)")
+            }
+        }
+
+        guard !pageTexts.isEmpty else { return nil }
+        var joined = pageTexts.joined(separator: "\n\n")
+        if totalPages > pageLimit {
+            joined += "\n\n[... Scanned PDF: OCR applied to first \(pageLimit) of \(totalPages) pages ...]"
+        }
+        return joined
+        #else
+        return nil
+        #endif
+    }
+
+    #if canImport(PDFKit) && canImport(CoreGraphics)
+    private static func renderPDFPage(_ page: PDFPage, maxLongEdge: CGFloat) -> CGImage? {
+        let bounds = page.bounds(for: .mediaBox)
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let longEdge = max(bounds.width, bounds.height)
+        let scale = min(2.0, maxLongEdge / longEdge)
+        let pixelWidth = max(1, Int((bounds.width * scale).rounded()))
+        let pixelHeight = max(1, Int((bounds.height * scale).rounded()))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+        page.draw(with: .mediaBox, to: context)
+        return context.makeImage()
+    }
+    #endif
+
+    #if canImport(Vision) && canImport(CoreGraphics)
+    private static func recognizeText(in image: CGImage) -> String? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return nil
+        }
+        let lines = (request.results ?? []).compactMap { observation in
+            observation.topCandidates(1).first?.string
+        }
+        let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+    #endif
+
     private static func extractPDFText(from url: URL, fileName: String) throws -> String {
         #if canImport(PDFKit)
         guard let document = PDFDocument(url: url) else {
@@ -194,7 +323,15 @@ public enum DocumentTextExtractor {
         #endif
     }
 
-    private static func extractPlainText(from url: URL, fileName: String) throws -> String {
+    private static func readBoundedData(from url: URL, fileName: String) throws -> Data {
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+            guard size > 0 else {
+                throw ExtractionError.emptyFile(fileName)
+            }
+            guard size <= maximumRawPDFBytes else {
+                throw ExtractionError.fileTooLarge(fileName, maxMB: maximumRawPDFBytes / (1024 * 1024))
+            }
+        }
         let data: Data
         do {
             data = try Data(contentsOf: url, options: [.mappedIfSafe])
@@ -204,6 +341,14 @@ public enum DocumentTextExtractor {
         guard !data.isEmpty else {
             throw ExtractionError.emptyFile(fileName)
         }
+        guard data.count <= maximumRawPDFBytes else {
+            throw ExtractionError.fileTooLarge(fileName, maxMB: maximumRawPDFBytes / (1024 * 1024))
+        }
+        return data
+    }
+
+    private static func extractPlainText(from url: URL, fileName: String) throws -> String {
+        let data = try readBoundedData(from: url, fileName: fileName)
         // Reject obvious binary files (e.g. executables, archives, images) by checking for NUL bytes
         // in the leading prefix unless it looks like UTF-16 BOM.
         let hasUTF16BOM = data.starts(with: [0xFE, 0xFF]) || data.starts(with: [0xFF, 0xFE])

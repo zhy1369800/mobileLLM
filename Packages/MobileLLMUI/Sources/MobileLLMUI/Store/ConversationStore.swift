@@ -109,6 +109,20 @@ public actor ConversationStore {
         try data.write(to: attachmentsDirectory.appending(component: fileName), options: .atomic)
     }
 
+    /// Persist a raw file attachment from a staged temporary URL under `attachments/<fileName>` without
+    /// loading the entire file into memory.
+    public func writeAttachmentFile(from sourceURL: URL, fileName: String) async throws {
+        try ensureMutationAllowed()
+        await beginMutation()
+        defer { endMutation() }
+        try FileManager.default.createDirectory(at: attachmentsDirectory, withIntermediateDirectories: true)
+        let dest = attachmentsDirectory.appending(component: fileName)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.copyItem(at: sourceURL, to: dest)
+    }
+
     /// Remove persisted raw file attachments best-effort.
     public func removeAttachmentFiles(_ fileNames: [String]) async {
         guard !eraseInProgress, !fileNames.isEmpty else { return }

@@ -54,4 +54,44 @@ final class MessageAttachmentCodableTests: XCTestCase {
         XCTAssertEqual(decoded.generatedBy, attribution)
         XCTAssertEqual(decoded, message)
     }
+
+    func testFileAttachmentBackCompatAndMediaFieldsRoundTrip() throws {
+        let legacyJSON = Data("""
+        {
+          "id":"\(UUID().uuidString)",
+          "fileName":"voice.mp3",
+          "fileExtension":"mp3",
+          "extractedText":"[Audio file: voice.mp3]",
+          "originalCharCount":24,
+          "isTruncated":false,
+          "retainedPercent":100,
+          "storedFileName":"voice.mp3",
+          "rawByteCount":1024
+        }
+        """.utf8)
+        let legacy = try JSONDecoder().decode(FileAttachment.self, from: legacyJSON)
+        XCTAssertNil(legacy.mimeType)
+        XCTAssertNil(legacy.mediaKind)
+        XCTAssertNil(legacy.derivedImageRefs)
+        XCTAssertEqual(legacy.resolvedMediaKind, .audio)
+        XCTAssertEqual(legacy.symbolName, "waveform")
+
+        let frameRef = ImageRef()
+        let video = FileAttachment(
+            fileName: "clip.mp4",
+            fileExtension: "mp4",
+            extractedText: "[Video file: clip.mp4]\nKeyframes attached at: 0:02",
+            originalCharCount: 48,
+            storedFileName: "clip.mp4",
+            rawByteCount: 2048,
+            mimeType: "video/mp4",
+            mediaKind: .video,
+            derivedImageRefs: [frameRef]
+        )
+        let decoded = try JSONDecoder().decode(FileAttachment.self, from: JSONEncoder().encode(video))
+        XCTAssertEqual(decoded, video)
+        XCTAssertEqual(decoded.resolvedMediaKind, .video)
+        XCTAssertEqual(decoded.symbolName, "film")
+        XCTAssertEqual(decoded.derivedImageRefs, [frameRef])
+    }
 }

@@ -96,4 +96,20 @@ final class AttachmentStoreTests: XCTestCase {
         let afterBytes = await store.storageBytes()
         XCTAssertGreaterThan(afterBytes, beforeBytes, "the storage total includes attachment files")
     }
+
+    func testWriteAttachmentFileFromURLCopiesBytes() async throws {
+        let (store, dir) = tempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tempSource = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test-media-\(UUID().uuidString).mp4")
+        let expected = Data("MP4-PAYLOAD".utf8)
+        try expected.write(to: tempSource)
+        defer { try? FileManager.default.removeItem(at: tempSource) }
+
+        let fileName = "\(UUID().uuidString).mp4"
+        try await store.writeAttachmentFile(from: tempSource, fileName: fileName)
+        let persisted = try Data(contentsOf: dir.appendingPathComponent("attachments").appendingPathComponent(fileName))
+        XCTAssertEqual(persisted, expected)
+    }
 }

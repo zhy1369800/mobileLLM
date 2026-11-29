@@ -74,34 +74,67 @@ struct AppAgentArtifactResolver: Sendable {
         )
     }
 
+    private static let maxOnlineRequestAttachmentBytes: UInt64 = 64 * 1024 * 1024
+    private static let maxHistoryHeavyFileTurns: Int = 2
+
     func resolveHistory(
         in snapshot: AgentRunRequestSnapshot,
-        excluding userTurnID: UUID
+        excluding userTurnID: UUID,
+        currentAttachmentBytes: UInt64 = 0
     ) async throws -> [UUID: [ArtifactReference]] {
         let isOnline = AppFrozenInputBuilder.isOnline(snapshot: snapshot)
         let localSupportsVision = !isOnline
             && snapshot.variant.engine == .llamaCpp
             && snapshot.variant.supportsVisionInput
+        var remainingBytes: UInt64 = isOnline
+            ? (currentAttachmentBytes < Self.maxOnlineRequestAttachmentBytes
+                ? Self.maxOnlineRequestAttachmentBytes - currentAttachmentBytes
+                : 0)
+            : UInt64.max
+        var heavyFileTurnsIncluded = 0
         var resolved: [UUID: [ArtifactReference]] = [:]
-        for message in snapshot.messages where message.role == .user {
+
+        // Traverse newest-to-oldest so recent turns keep raw media while older turns gracefully
+        // decay to their extracted text/transcripts without hitting the 64 MB online ceiling.
+        for message in snapshot.messages.reversed() where message.role == .user {
             guard message.id != userTurnID else { continue }
             var artifacts: [ArtifactReference] = []
             if let refs = message.attachments, !refs.isEmpty {
                 for image in refs {
                     let url = attachmentDirectory.appending(component: image.fileName)
+                    if isOnline, let size = Self.fileSizeBytes(at: url), size > remainingBytes {
+                        continue
+                    }
                     // A purged/deleted attachment falls back to text-only history; the conversation UI
                     // already removes the ref alongside the bytes, so this is a recovery safety net.
                     guard let data = try? Data(contentsOf: url) else { continue }
-                    artifacts.append(try await commit(image, conversationID: snapshot.conversationID, data: data))
+                    let ref = try await commit(image, conversationID: snapshot.conversationID, data: data)
+                    if isOnline {
+                        remainingBytes = remainingBytes >= ref.byteCount ? remainingBytes - ref.byteCount : 0
+                    }
+                    artifacts.append(ref)
                 }
             }
-            artifacts.append(contentsOf: try await resolveFileArtifacts(
-                for: message.fileAttachments,
-                isOnline: isOnline,
-                onlineSupportsVision: snapshot.onlineSupportsVision,
-                localSupportsVision: localSupportsVision,
-                conversationID: snapshot.conversationID
-            ))
+            let allowHeavyFiles = !isOnline || heavyFileTurnsIncluded < Self.maxHistoryHeavyFileTurns
+            if allowHeavyFiles {
+                var byteBudget = remainingBytes
+                let fileRefs = try await resolveFileArtifacts(
+                    for: message.fileAttachments,
+                    isOnline: isOnline,
+                    onlineSupportsVision: snapshot.onlineSupportsVision,
+                    localSupportsVision: localSupportsVision,
+                    conversationID: snapshot.conversationID,
+                    byteBudget: isOnline ? byteBudget : nil
+                )
+                if !fileRefs.isEmpty {
+                    heavyFileTurnsIncluded += 1
+                    for ref in fileRefs {
+                        byteBudget = byteBudget >= ref.byteCount ? byteBudget - ref.byteCount : 0
+                    }
+                    if isOnline { remainingBytes = byteBudget }
+                    artifacts.append(contentsOf: fileRefs)
+                }
+            }
             if !artifacts.isEmpty { resolved[message.id] = artifacts }
         }
         return resolved
@@ -112,9 +145,11 @@ struct AppAgentArtifactResolver: Sendable {
         isOnline: Bool,
         onlineSupportsVision: Bool,
         localSupportsVision: Bool,
-        conversationID: UUID
+        conversationID: UUID,
+        byteBudget: UInt64? = nil
     ) async throws -> [ArtifactReference] {
         guard let fileAttachments, !fileAttachments.isEmpty else { return [] }
+        var remainingBudget = byteBudget
         var references: [ArtifactReference] = []
         for file in fileAttachments {
             let kind = file.resolvedMediaKind
@@ -135,7 +170,15 @@ struct AppAgentArtifactResolver: Sendable {
                     semanticType = Self.mediaSemanticType(prefix: "video-file:", fileName: file.fileName, fallback: "video.\(file.fileExtension)")
                 }
                 let url = attachmentDirectory.appending(component: storedFileName)
+                if let budget = remainingBudget, let size = Self.fileSizeBytes(at: url), size > budget {
+                    continue
+                }
                 guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
+                let byteCount = UInt64(data.count)
+                if let budget = remainingBudget {
+                    guard byteCount <= budget else { continue }
+                    remainingBudget = budget - byteCount
+                }
                 references.append(try await commitData(
                     data,
                     mimeType: mimeType,
@@ -151,6 +194,14 @@ struct AppAgentArtifactResolver: Sendable {
             }
         }
         return references
+    }
+
+    private static func fileSizeBytes(at url: URL) -> UInt64? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else {
+            return nil
+        }
+        return size.uint64Value
     }
 
     private static func mediaSemanticType(prefix: String, fileName: String, fallback: String) -> String {
@@ -312,9 +363,11 @@ struct AppAgentRunRequestBuilder: AgentRunRequestBuilding {
                 userTurnID: userTurnID
             )
             artifactReferences.append(contentsOf: fileReferences)
+            let currentAttachmentBytes = artifactReferences.reduce(UInt64(0)) { $0 + $1.byteCount }
             let historyArtifacts = try await artifacts.resolveHistory(
                 in: snapshot,
-                excluding: userTurnID
+                excluding: userTurnID,
+                currentAttachmentBytes: currentAttachmentBytes
             )
             let request = try frozenBuilder.request(
                 snapshot: snapshot,

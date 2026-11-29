@@ -10,7 +10,7 @@ import Speech
 #endif
 
 /// Extracts on-device transcripts and keyframes from user-selected audio and video files while
-/// retaining the raw bytes for multimodal online APIs.
+/// staging the raw media as an on-disk temporary file reference to minimize memory pressure.
 public enum MediaAttachmentExtractor {
     public static let maximumRawMediaBytes: Int = DocumentTextExtractor.maximumRawPDFBytes
     public static let maxVideoKeyframes: Int = 3
@@ -18,16 +18,16 @@ public enum MediaAttachmentExtractor {
 
     public struct ExtractedMedia: Sendable {
         public let attachment: FileAttachment
-        public let rawData: Data
+        public let stagedFileURL: URL
         public let derivedImages: [(id: UUID, data: Data)]
 
         public init(
             attachment: FileAttachment,
-            rawData: Data,
+            stagedFileURL: URL,
             derivedImages: [(id: UUID, data: Data)] = []
         ) {
             self.attachment = attachment
-            self.rawData = rawData
+            self.stagedFileURL = stagedFileURL
             self.derivedImages = derivedImages
         }
     }
@@ -82,83 +82,115 @@ public enum MediaAttachmentExtractor {
             throw DocumentTextExtractor.ExtractionError.unsupportedBinary(fileName)
         }
 
-        let accessed = url.startAccessingSecurityScopedResource()
-        let rawData: Data
+        let id = UUID()
+        let stagedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mobilellm-staged-\(id.uuidString).\(ext)")
+
+        let rawByteCount = try stageMediaFile(from: url, to: stagedURL, fileName: fileName)
         do {
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
+            try Task.checkCancellation()
+            let durationSeconds = await loadDurationSeconds(from: stagedURL)
+            try Task.checkCancellation()
+            let speechResult = await transcribeSpeech(from: stagedURL)
+            try Task.checkCancellation()
+
+            var derivedImages: [(id: UUID, data: Data)] = []
+            var keyframeTimestamps: [Double] = []
+            if isVideo, extractVideoKeyframes {
+                let extracted = await generateKeyframes(from: stagedURL, durationSeconds: durationSeconds)
+                derivedImages = extracted.images
+                keyframeTimestamps = extracted.timestamps
             }
-            do {
-                rawData = try Data(contentsOf: url, options: [.mappedIfSafe])
-            } catch {
-                throw DocumentTextExtractor.ExtractionError.unreadableFile(fileName)
+            try Task.checkCancellation()
+
+            let derivedRefs = derivedImages.map { ImageRef(id: $0.id) }
+            let storedFileName = "\(id.uuidString).\(ext)"
+            let mimeType = mimeType(forExtension: ext) ?? (isAudio ? "audio/mpeg" : "video/mp4")
+
+            let summaryText = buildExtractedText(
+                fileName: fileName,
+                isAudio: isAudio,
+                durationSeconds: durationSeconds,
+                keyframeTimestamps: keyframeTimestamps,
+                transcript: speechResult.text,
+                timedOut: speechResult.timedOut,
+                maxCharacters: maxCharacters
+            )
+
+            let attachment = FileAttachment(
+                id: id,
+                fileName: fileName,
+                fileExtension: ext,
+                extractedText: summaryText.text,
+                originalCharCount: summaryText.originalCount,
+                isTruncated: summaryText.isTruncated,
+                retainedPercent: summaryText.retainedPercent,
+                storedFileName: storedFileName,
+                rawByteCount: rawByteCount,
+                mimeType: mimeType,
+                mediaKind: isAudio ? .audio : .video,
+                derivedImageRefs: derivedRefs.isEmpty ? nil : derivedRefs
+            )
+
+            return ExtractedMedia(
+                attachment: attachment,
+                stagedFileURL: stagedURL,
+                derivedImages: derivedImages
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: stagedURL)
+            throw error
+        }
+    }
+
+    private static func stageMediaFile(from sourceURL: URL, to stagedURL: URL, fileName: String) throws -> Int {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { sourceURL.stopAccessingSecurityScopedResource() }
+        }
+
+        if let size = (try? sourceURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+            guard size > 0 else {
+                throw DocumentTextExtractor.ExtractionError.emptyFile(fileName)
+            }
+            guard size <= maximumRawMediaBytes else {
+                throw DocumentTextExtractor.ExtractionError.fileTooLarge(
+                    fileName,
+                    maxMB: maximumRawMediaBytes / (1024 * 1024)
+                )
             }
         }
 
-        guard !rawData.isEmpty else {
+        try? FileManager.default.removeItem(at: stagedURL)
+        do {
+            try FileManager.default.copyItem(at: sourceURL, to: stagedURL)
+        } catch {
+            throw DocumentTextExtractor.ExtractionError.unreadableFile(fileName)
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
+        let copiedSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        guard copiedSize > 0 else {
+            try? FileManager.default.removeItem(at: stagedURL)
             throw DocumentTextExtractor.ExtractionError.emptyFile(fileName)
         }
-        guard rawData.count <= maximumRawMediaBytes else {
+        guard copiedSize <= maximumRawMediaBytes else {
+            try? FileManager.default.removeItem(at: stagedURL)
             throw DocumentTextExtractor.ExtractionError.fileTooLarge(
                 fileName,
                 maxMB: maximumRawMediaBytes / (1024 * 1024)
             )
         }
-
-        let id = UUID()
-        let storedFileName = "\(id.uuidString).\(ext)"
-        let mimeType = mimeType(forExtension: ext) ?? (isAudio ? "audio/mpeg" : "video/mp4")
-
-        // Stage a temporary local copy so AVFoundation / Speech can read safely after security scope ends.
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mobilellm-media-\(id.uuidString).\(ext)")
-        try? rawData.write(to: tempURL, options: [.atomic])
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-
-        let durationSeconds = await loadDurationSeconds(from: tempURL)
-        let transcript = await transcribeSpeech(from: tempURL)
-
-        var derivedImages: [(id: UUID, data: Data)] = []
-        if isVideo, extractVideoKeyframes {
-            derivedImages = await generateKeyframes(from: tempURL, durationSeconds: durationSeconds)
-        }
-        let derivedRefs = derivedImages.map { ImageRef(id: $0.id) }
-
-        let summaryText = buildExtractedText(
-            fileName: fileName,
-            isAudio: isAudio,
-            durationSeconds: durationSeconds,
-            transcript: transcript,
-            maxCharacters: maxCharacters
-        )
-
-        let attachment = FileAttachment(
-            id: id,
-            fileName: fileName,
-            fileExtension: ext,
-            extractedText: summaryText.text,
-            originalCharCount: summaryText.originalCount,
-            isTruncated: summaryText.isTruncated,
-            retainedPercent: summaryText.retainedPercent,
-            storedFileName: storedFileName,
-            rawByteCount: rawData.count,
-            mimeType: mimeType,
-            mediaKind: isAudio ? .audio : .video,
-            derivedImageRefs: derivedRefs.isEmpty ? nil : derivedRefs
-        )
-
-        return ExtractedMedia(
-            attachment: attachment,
-            rawData: rawData,
-            derivedImages: derivedImages
-        )
+        return copiedSize
     }
 
     private static func buildExtractedText(
         fileName: String,
         isAudio: Bool,
         durationSeconds: Double?,
+        keyframeTimestamps: [Double],
         transcript: String?,
+        timedOut: Bool,
         maxCharacters: Int
     ) -> (text: String, originalCount: Int, isTruncated: Bool, retainedPercent: Int) {
         let kindLabel = isAudio ? "Audio" : "Video"
@@ -169,12 +201,23 @@ public enum MediaAttachmentExtractor {
         }
         header += "]"
 
+        var metadataLines = [header]
+        if !keyframeTimestamps.isEmpty {
+            let stamps = keyframeTimestamps.map { formatDuration($0) }.joined(separator: ", ")
+            metadataLines.append("Keyframes attached at: \(stamps)")
+        }
+        let metaBlock = metadataLines.joined(separator: "\n")
+
+        let trimmedTranscript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let body: String
-        if let transcript, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !trimmedTranscript.isEmpty {
             let sectionTitle = isAudio ? "Transcript" : "Audio track transcript"
-            body = "\(header)\n\(sectionTitle):\n\(transcript.trimmingCharacters(in: .whitespacesAndNewlines))"
+            let suffix = timedOut
+                ? "\n[... Transcript timed out at \(transcriptionTimeoutSeconds)s; partial transcript shown ...]"
+                : ""
+            body = "\(metaBlock)\n\(sectionTitle):\n\(trimmedTranscript)\(suffix)"
         } else {
-            body = "\(header)\n(No spoken transcript detected.)"
+            body = "\(metaBlock)\n(No spoken transcript detected.)"
         }
 
         let originalCount = body.count
@@ -209,17 +252,15 @@ public enum MediaAttachmentExtractor {
     private static func generateKeyframes(
         from url: URL,
         durationSeconds: Double?
-    ) async -> [(id: UUID, data: Data)] {
+    ) async -> (images: [(id: UUID, data: Data)], timestamps: [Double]) {
         #if canImport(AVFoundation)
-        guard let durationSeconds, durationSeconds > 0 else { return [] }
+        guard let durationSeconds, durationSeconds > 0 else { return ([], []) }
         let asset = AVURLAsset(url: url)
         let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
-        guard !videoTracks.isEmpty else { return [] }
+        guard !videoTracks.isEmpty else { return ([], []) }
 
         let fractions: [Double] = durationSeconds < 2.0 ? [0.5] : [0.15, 0.5, 0.85]
-        let times = fractions.prefix(maxVideoKeyframes).map { fraction in
-            NSValue(time: CMTime(seconds: durationSeconds * fraction, preferredTimescale: 600))
-        }
+        let targetSeconds = fractions.prefix(maxVideoKeyframes).map { durationSeconds * $0 }
 
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -231,16 +272,19 @@ public enum MediaAttachmentExtractor {
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
 
         var frames: [(id: UUID, data: Data)] = []
-        for value in times {
-            let cmTime = value.timeValue
+        var timestamps: [Double] = []
+        for secs in targetSeconds {
+            if Task.isCancelled { break }
+            let cmTime = CMTime(seconds: secs, preferredTimescale: 600)
             if let cgImage = try? await copyCGImage(generator: generator, at: cmTime),
                let jpegData = ImageAttachment.encodeJPEG(cgImage) {
                 frames.append((id: UUID(), data: jpegData))
+                timestamps.append(secs)
             }
         }
-        return frames
+        return (frames, timestamps)
         #else
-        return []
+        return ([], [])
         #endif
     }
 
@@ -258,33 +302,52 @@ public enum MediaAttachmentExtractor {
     }
     #endif
 
-    private static func transcribeSpeech(from url: URL) async -> String? {
+    private static func transcribeSpeech(from url: URL) async -> (text: String?, timedOut: Bool) {
         #if canImport(Speech)
         let status = await ensureSpeechAuthorization()
-        guard status == .authorized else { return nil }
-        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else { return nil }
+        guard status == .authorized else { return (nil, false) }
+        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else { return (nil, false) }
 
         let request = SFSpeechURLRecognitionRequest(url: url)
-        request.shouldReportPartialResults = false
+        request.shouldReportPartialResults = true
 
-        return await withTaskGroup(of: String?.self) { group in
+        let shared = SharedTranscript()
+        return await withTaskGroup(of: (text: String?, timedOut: Bool).self) { group in
             group.addTask {
-                await runSpeechRecognition(recognizer: recognizer, request: request)
+                let text = await runSpeechRecognition(recognizer: recognizer, request: request, shared: shared)
+                return (text, false)
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: transcriptionTimeoutSeconds * 1_000_000_000)
-                return nil
+                return (shared.current(), true)
             }
-            let first = await group.next() ?? nil
+            let first = await group.next() ?? (nil, false)
             group.cancelAll()
             return first
         }
         #else
-        return nil
+        return (nil, false)
         #endif
     }
 
     #if canImport(Speech)
+    private final class SharedTranscript: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: String?
+
+        func update(_ text: String) {
+            lock.lock()
+            value = text
+            lock.unlock()
+        }
+
+        func current() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
     private static func ensureSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
         let current = SFSpeechRecognizer.authorizationStatus()
         if current != .notDetermined {
@@ -299,7 +362,8 @@ public enum MediaAttachmentExtractor {
 
     private static func runSpeechRecognition(
         recognizer: SFSpeechRecognizer,
-        request: SFSpeechURLRecognitionRequest
+        request: SFSpeechURLRecognitionRequest,
+        shared: SharedTranscript
     ) async -> String? {
         final class ResumeOnce: @unchecked Sendable {
             private let lock = NSLock()
@@ -334,10 +398,18 @@ public enum MediaAttachmentExtractor {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let task = recognizer.recognitionTask(with: request) { result, error in
-                    if let result, result.isFinal {
-                        guardState.finish(result.bestTranscription.formattedString, continuation: continuation)
-                    } else if error != nil {
-                        guardState.finish(result?.bestTranscription.formattedString, continuation: continuation)
+                    if let result {
+                        let text = result.bestTranscription.formattedString
+                        if !text.isEmpty {
+                            shared.update(text)
+                        }
+                        if result.isFinal {
+                            guardState.finish(text, continuation: continuation)
+                            return
+                        }
+                    }
+                    if error != nil {
+                        guardState.finish(shared.current(), continuation: continuation)
                     }
                 }
                 guardState.attach(task: task)

@@ -120,14 +120,27 @@ public final class ChatStore {
     /// raw 48 MP original). Capped at `maxAttachments`; cleared when the turn is sent. Held in memory
     /// only until send stamps them onto the user turn + writes them to disk.
     public private(set) var pendingImages: [PendingImage] = []
+    private enum StagedFilePayload: Sendable {
+        case data(Data)
+        case fileURL(URL)
+
+        func deleteTempFileIfNeeded() {
+            if case let .fileURL(url) = self {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
     /// Text/document/media files staged in the composer for the next send.
     public private(set) var pendingFiles: [FileAttachment] = []
-    /// Raw bytes for staged PDF, audio, and video attachments keyed by `FileAttachment.id`, persisted to disk on send.
-    private var pendingFileData: [UUID: Data] = [:]
+    /// Raw payloads for staged PDF, audio, and video attachments keyed by `FileAttachment.id`.
+    private var pendingFileData: [UUID: StagedFilePayload] = [:]
     /// Derived video keyframe JPEGs keyed by `FileAttachment.id`, persisted alongside image attachments on send.
     private var pendingDerivedImages: [UUID: [(id: UUID, data: Data)]] = [:]
     /// True while an asynchronous media attachment extraction (audio transcription / video keyframing) is in flight.
     public private(set) var isProcessingAttachments: Bool = false
+    /// In-flight asynchronous media extraction task, cancellable on clear or conversation switch.
+    private var mediaExtractionTask: Task<Void, Never>?
     /// The durable agent runtime projection (spec §20). Nil only in tests/previews that deliberately
     /// exercise legacy chat behavior; production attaches it or fail-closes sending.
     public private(set) var agentRuns: AgentRunStore?
@@ -826,26 +839,36 @@ public final class ChatStore {
     /// audio, video) and stages them for the next turn. Truncates oversized text and notifies via toast.
     public func attach(fileURLs urls: [URL]) {
         guard !conversationEraseInProgress, streamingMessageID == nil else { return }
-        let maxChars = DocumentTextExtractor.recommendedMaxCharacters(contextTokenCap: effectiveContextTokenCap)
+        let maxChars = DocumentTextExtractor.recommendedMaxCharacters(
+            contextTokenCap: effectiveContextTokenCap,
+            isOnline: isOnlineActive
+        )
         var addedTruncatedNames: [String] = []
         var firstError: String?
         var hitLimit = false
         var mediaURLs: [URL] = []
+        var scannedPDFs: [(attachment: FileAttachment, data: Data)] = []
 
         for url in urls {
             if MediaAttachmentExtractor.isMediaExtension(url.pathExtension) {
                 mediaURLs.append(url)
                 continue
             }
-            guard pendingFiles.count < Self.maxAttachments else {
+            guard pendingFiles.count + scannedPDFs.count < Self.maxAttachments else {
                 hitLimit = true
                 break
             }
             do {
                 let result = try DocumentTextExtractor.extractWithRawData(from: url, maxCharacters: maxChars)
+                if result.attachment.fileExtension == "pdf",
+                   result.attachment.extractedText.isEmpty,
+                   let rawPDFData = result.rawPDFData {
+                    scannedPDFs.append((attachment: result.attachment, data: rawPDFData))
+                    continue
+                }
                 pendingFiles.append(result.attachment)
                 if let rawPDFData = result.rawPDFData {
-                    pendingFileData[result.attachment.id] = rawPDFData
+                    pendingFileData[result.attachment.id] = .data(rawPDFData)
                 }
                 if result.attachment.isTruncated {
                     addedTruncatedNames.append("\(result.attachment.fileName) (\(result.attachment.retainedPercent)%)")
@@ -862,25 +885,49 @@ public final class ChatStore {
         } else if !addedTruncatedNames.isEmpty {
             let list = addedTruncatedNames.joined(separator: ", ")
             showToast(Toast("File too long — truncated to fit context: \(list)", kind: .warning, autoDismiss: 5))
-        } else if hitLimit && mediaURLs.isEmpty {
+        } else if hitLimit && mediaURLs.isEmpty && scannedPDFs.isEmpty {
             showToast(Toast("You can attach up to \(Self.maxAttachments) files per message.", kind: .warning, autoDismiss: 4))
         }
 
-        guard !mediaURLs.isEmpty else { return }
+        guard !mediaURLs.isEmpty || !scannedPDFs.isEmpty else { return }
         if pendingFiles.count >= Self.maxAttachments {
             showToast(Toast("You can attach up to \(Self.maxAttachments) files per message.", kind: .warning, autoDismiss: 4))
             return
         }
 
+        mediaExtractionTask?.cancel()
         isProcessingAttachments = true
-        Task { [weak self] in
+        mediaExtractionTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isProcessingAttachments = false }
+            defer {
+                self.isProcessingAttachments = false
+                self.mediaExtractionTask = nil
+            }
             var mediaTruncatedNames: [String] = []
             var mediaFirstError: String?
             var mediaHitLimit = false
 
+            for item in scannedPDFs {
+                if Task.isCancelled { break }
+                guard self.pendingFiles.count < Self.maxAttachments else {
+                    mediaHitLimit = true
+                    break
+                }
+                let ocrAttachment = await DocumentTextExtractor.applyPDFOCRFallback(
+                    to: item.attachment,
+                    rawPDFData: item.data,
+                    maxCharacters: maxChars
+                )
+                if Task.isCancelled { break }
+                self.pendingFiles.append(ocrAttachment)
+                self.pendingFileData[ocrAttachment.id] = .data(item.data)
+                if ocrAttachment.isTruncated {
+                    mediaTruncatedNames.append("\(ocrAttachment.fileName) (\(ocrAttachment.retainedPercent)%)")
+                }
+            }
+
             for url in mediaURLs {
+                if Task.isCancelled { break }
                 guard self.pendingFiles.count < Self.maxAttachments else {
                     mediaHitLimit = true
                     break
@@ -891,14 +938,20 @@ public final class ChatStore {
                         maxCharacters: maxChars,
                         extractVideoKeyframes: true
                     )
+                    if Task.isCancelled {
+                        try? FileManager.default.removeItem(at: result.stagedFileURL)
+                        break
+                    }
                     self.pendingFiles.append(result.attachment)
-                    self.pendingFileData[result.attachment.id] = result.rawData
+                    self.pendingFileData[result.attachment.id] = .fileURL(result.stagedFileURL)
                     if !result.derivedImages.isEmpty {
                         self.pendingDerivedImages[result.attachment.id] = result.derivedImages
                     }
                     if result.attachment.isTruncated {
                         mediaTruncatedNames.append("\(result.attachment.fileName) (\(result.attachment.retainedPercent)%)")
                     }
+                } catch is CancellationError {
+                    break
                 } catch {
                     if mediaFirstError == nil {
                         mediaFirstError = error.localizedDescription
@@ -906,6 +959,7 @@ public final class ChatStore {
                 }
             }
 
+            guard !Task.isCancelled else { return }
             if let mediaFirstError {
                 self.showToast(Toast(mediaFirstError, kind: .warning, autoDismiss: 5))
             } else if !mediaTruncatedNames.isEmpty {
@@ -919,14 +973,33 @@ public final class ChatStore {
 
     public func removePendingFile(_ id: UUID) {
         pendingFiles.removeAll { $0.id == id }
-        pendingFileData.removeValue(forKey: id)
+        if let payload = pendingFileData.removeValue(forKey: id) {
+            payload.deleteTempFileIfNeeded()
+        }
         pendingDerivedImages.removeValue(forKey: id)
     }
 
     public func clearPendingFiles() {
+        cancelMediaExtraction()
+        pendingFiles.removeAll()
+        for payload in pendingFileData.values {
+            payload.deleteTempFileIfNeeded()
+        }
+        pendingFileData.removeAll()
+        pendingDerivedImages.removeAll()
+    }
+
+    private func detachPendingFilesForSend() {
+        cancelMediaExtraction()
         pendingFiles.removeAll()
         pendingFileData.removeAll()
         pendingDerivedImages.removeAll()
+    }
+
+    private func cancelMediaExtraction() {
+        mediaExtractionTask?.cancel()
+        mediaExtractionTask = nil
+        isProcessingAttachments = false
     }
 
     /// Load a persisted attachment's bytes (for thumbnail rendering in a committed user turn).
@@ -1125,6 +1198,9 @@ public final class ChatStore {
     public func select(_ id: UUID) {
         guard !conversationEraseInProgress else { return }
         guard conversations.contains(where: { $0.id == id }) else { return }
+        if activeID != id {
+            cancelMediaExtraction()
+        }
         // A list-row tap is immediately followed by ChatDetailView.onAppear on compact navigation. The
         // activeID observer cancels only when the row truly changes; the shell-level restore request then
         // makes the pair share one engine load.
@@ -1530,7 +1606,7 @@ public final class ChatStore {
 
         draft = ""
         clearPendingImages()
-        clearPendingFiles()
+        detachPendingFilesForSend()
         onGenerationStarted?()
         guard let convo = activeConversation ?? newConversation(),
               let idx = conversations.firstIndex(where: { $0.id == convo.id }) else { return }
@@ -1571,11 +1647,11 @@ public final class ChatStore {
 
         let derivedAttachments = stagedFiles.flatMap { stagedDerivedImages[$0.id] ?? [] }
         let attachments = zip(refs, images).map { (id: $0.0.id, data: $0.1) } + derivedAttachments
-        let writeFileAttachments: [(fileName: String, data: Data)] = stagedFiles.compactMap { file in
-            guard let fileName = file.storedFileName, let data = stagedFileData[file.id] else {
+        let writeFileAttachments: [(fileName: String, payload: StagedFilePayload)] = stagedFiles.compactMap { file in
+            guard let fileName = file.storedFileName, let payload = stagedFileData[file.id] else {
                 return nil
             }
-            return (fileName: fileName, data: data)
+            return (fileName: fileName, payload: payload)
         }
         let finalRollback = rollback.accepting(
             assistantID: assistant.id,
@@ -1644,6 +1720,20 @@ public final class ChatStore {
         pattern: #"(?i)(?<![\p{L}\p{N}_/])/workflow(?![\p{L}\p{N}_/-])"#
     )
 
+    private static func persistFilePayloads(
+        _ fileAttachments: [(fileName: String, payload: StagedFilePayload)],
+        in store: ConversationStore
+    ) async throws {
+        for file in fileAttachments {
+            switch file.payload {
+            case let .data(data):
+                try await store.writeAttachmentFile(data, fileName: file.fileName)
+            case let .fileURL(url):
+                try await store.writeAttachmentFile(from: url, fileName: file.fileName)
+            }
+        }
+    }
+
     /// Routes one turn through the durable agent runtime (spec §9.1 send order): attachment bytes
     /// reach disk first, then the run is submitted; the committed answer is projected back into the
     /// conversation record only after the journal terminal event arrives.
@@ -1653,7 +1743,7 @@ public final class ChatStore {
         assistant: Message,
         text: String,
         attachments: [(id: UUID, data: Data)],
-        fileAttachments: [(fileName: String, data: Data)] = [],
+        fileAttachments: [(fileName: String, payload: StagedFilePayload)] = [],
         attachmentRollback: AttachmentSendRollback?,
         agentRuns: AgentRunStore
     ) {
@@ -1706,11 +1796,10 @@ public final class ChatStore {
                     for attachment in attachments {
                         try await store.writeAttachment(attachment.data, id: attachment.id)
                     }
-                    for file in fileAttachments {
-                        try await store.writeAttachmentFile(file.data, fileName: file.fileName)
-                    }
+                    try await Self.persistFilePayloads(fileAttachments, in: store)
+                    fileAttachments.forEach { $0.payload.deleteTempFileIfNeeded() }
                 } catch {
-                    await store.removeAttachments(imageRefs)
+                    await store.removeAttachments(attachments.map { ImageRef(id: $0.id) })
                     await store.removeAttachmentFiles(fileAttachments.map(\.fileName))
                     if let attachmentRollback {
                         self?.recoverFailedAttachmentSend(attachmentRollback, error: error)
@@ -2507,7 +2596,7 @@ public final class ChatStore {
 
     private func startGeneration(assistantID: UUID, in conversationID: UUID,
                                  writeAttachments: [(id: UUID, data: Data)] = [],
-                                 writeFileAttachments: [(fileName: String, data: Data)] = [],
+                                 writeFileAttachments: [(fileName: String, payload: StagedFilePayload)] = [],
                                  attachmentRollback: AttachmentSendRollback? = nil) {
         guard let convo = conversations.first(where: { $0.id == conversationID }) else { return }
         var state = StreamingState(messageID: assistantID)
@@ -2555,9 +2644,8 @@ public final class ChatStore {
                     for attachment in writeAttachments {
                         try await store.writeAttachment(attachment.data, id: attachment.id)
                     }
-                    for file in writeFileAttachments {
-                        try await store.writeAttachmentFile(file.data, fileName: file.fileName)
-                    }
+                    try await Self.persistFilePayloads(writeFileAttachments, in: store)
+                    writeFileAttachments.forEach { $0.payload.deleteTempFileIfNeeded() }
                 } catch {
                     // A multi-image turn may have written one file before a later write failed. Remove
                     // every ref best-effort, roll the in-memory turn back, and restore the composer payload:
