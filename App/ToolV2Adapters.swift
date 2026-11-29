@@ -84,10 +84,16 @@ enum AppToolV2Support {
     }
 
     static func toolFailure(code: String, message: String) throws -> AgentFailure {
-        try AgentFailure(
+        let cleanedScalars = message.unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0) ? Unicode.Scalar(32 as UInt8) : $0
+        }
+        let trimmed = String(String.UnicodeScalarView(cleanedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeMessage = trimmed.isEmpty ? "The tool failed." : String(trimmed.prefix(240))
+        return try AgentFailure(
             code: code,
             classification: .permanent,
-            safeMessage: message,
+            safeMessage: safeMessage,
             retryAdvice: .never,
             externalEffect: .confirmedNone,
             requiredUserAction: .none,
@@ -1209,14 +1215,7 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
         else { throw ToolV2ContractError.descriptorMismatch }
 
         guard let backend = await backendProvider?() else {
-            throw NSError(
-                domain: "mobileLLM.imageGeneration",
-                code: 1,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "Image generation backend is not configured. Configure an MCP tool or cloud model in Settings → Tools."
-                ]
-            )
+            throw AgentExecutionError.toolUnavailable
         }
         guard context.capabilityGrant.authority.destinations.contains(backend.destination) else {
             throw AgentContractError.capabilityEscalation([])

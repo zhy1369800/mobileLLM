@@ -720,7 +720,7 @@ struct MobileLLMApp: App {
                             case .mcp:
                                 guard let parsed = ImageGenerationBackend.parseMCPToolSpec(settings.imageGenMCPTool),
                                       let server = settings.mcpServers.first(where: {
-                                          $0.isEnabled && $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                                          $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
                                               .caseInsensitiveCompare(parsed.serverName) == .orderedSame
                                       }),
                                       let destination = try? ExternalDestination(
@@ -1358,7 +1358,7 @@ func makeAgentSnapshot(
             case .mcp:
                 guard let parsed = ImageGenerationBackend.parseMCPToolSpec(container.settings.imageGenMCPTool),
                       let server = container.settings.mcpServers.first(where: {
-                          $0.isEnabled && $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                          $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
                               .caseInsensitiveCompare(parsed.serverName) == .orderedSame
                       }),
                       let destination = try? ExternalDestination(
