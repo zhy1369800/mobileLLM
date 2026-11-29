@@ -94,7 +94,7 @@ struct AgentRunPanel: View {
                         Text(activityTitle(run))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(expanded ? nil : 1)
+                            .lineLimit(1)
                         let subtitle = activitySubtitle(run)
                         if !subtitle.isEmpty {
                             let formatted = subtitle.hasPrefix("(") && subtitle.hasSuffix(")")

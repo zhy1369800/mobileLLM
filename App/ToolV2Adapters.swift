@@ -1226,7 +1226,8 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
         }
         let cleanedPreview = String(String.UnicodeScalarView(cleanedScalars))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let previewPrompt = cleanedPreview.prefix(80)
+        let previewPrompt = String(cleanedPreview.prefix(80))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let plan = try ExternalOperationPlan(
             kind: .tool,
             subjectID: descriptor.id.logicalID.description,
