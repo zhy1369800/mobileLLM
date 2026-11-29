@@ -1223,7 +1223,7 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
         }
         let args = ImageGenerationArguments.parse(from: request.sanitizedArguments.string)
         let cleanedScalars = (args?.prompt ?? "").unicodeScalars.map {
-            CharacterSet.controlCharacters.contains($0) ? UnicodeScalar(32) : $0
+            CharacterSet.controlCharacters.contains($0) ? Unicode.Scalar(32 as UInt8) : $0
         }
         let cleanedPreview = String(String.UnicodeScalarView(cleanedScalars))
             .trimmingCharacters(in: .whitespacesAndNewlines)
