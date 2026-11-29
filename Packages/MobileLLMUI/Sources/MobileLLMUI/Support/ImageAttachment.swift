@@ -50,7 +50,7 @@ enum ImageAttachment {
         return CGSize(width: width, height: height)
     }
 
-    private static func encodeJPEG(_ image: CGImage, quality: Double) -> Data? {
+    static func encodeJPEG(_ image: CGImage, quality: Double = defaultQuality) -> Data? {
         let out = NSMutableData()
         let type = UTType.jpeg.identifier as CFString
         guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, type, 1, nil) else { return nil }

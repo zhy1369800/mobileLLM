@@ -86,7 +86,7 @@ private struct FileAttachmentPills: View {
         VStack(alignment: .trailing, spacing: 4) {
             ForEach(files) { file in
                 HStack(spacing: 6) {
-                    Image(systemName: file.fileExtension == "pdf" ? "doc.richtext" : "doc.text")
+                    Image(systemName: file.symbolName)
                         .font(.caption)
                         .foregroundStyle(Theme.accent)
                     Text(file.fileName)

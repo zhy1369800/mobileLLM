@@ -256,7 +256,7 @@ struct Composer: View {
                     .padding(.horizontal, Theme.Space.sm)
                     .padding(.top, Theme.Space.xs)
             }
-            if !chat.pendingFiles.isEmpty {
+            if !chat.pendingFiles.isEmpty || chat.isProcessingAttachments {
                 pendingFileChips
                     .padding(.horizontal, Theme.Space.sm)
                     .padding(.top, Theme.Space.xs)
@@ -482,7 +482,7 @@ struct Composer: View {
             HStack(spacing: Theme.Space.xs) {
                 ForEach(chat.pendingFiles) { file in
                     HStack(spacing: 6) {
-                        Image(systemName: file.fileExtension == "pdf" ? "doc.richtext" : "doc.text")
+                        Image(systemName: file.symbolName)
                             .font(.caption)
                             .foregroundStyle(Theme.accent)
                         VStack(alignment: .leading, spacing: 1) {
@@ -511,6 +511,22 @@ struct Composer: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
                             .strokeBorder(file.isTruncated ? Color.orange.opacity(0.5) : Theme.hairline)
+                    )
+                }
+                if chat.isProcessingAttachments {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Processing media…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, Theme.Space.sm)
+                    .padding(.vertical, 6)
+                    .background(Theme.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+                            .strokeBorder(Theme.hairline)
                     )
                 }
             }

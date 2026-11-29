@@ -54,16 +54,22 @@ struct AppAgentArtifactResolver: Sendable {
         return references
     }
 
-    func resolveCurrentPDFs(
+    func resolveCurrentFileArtifacts(
         in snapshot: AgentRunRequestSnapshot,
         userTurnID: UUID
     ) async throws -> [ArtifactReference] {
-        guard AppFrozenInputBuilder.isOnline(snapshot: snapshot),
-              let userMessage = snapshot.messages.first(where: { $0.id == userTurnID }) else {
+        guard let userMessage = snapshot.messages.first(where: { $0.id == userTurnID }) else {
             return []
         }
-        return try await resolvePDFArtifacts(
+        let isOnline = AppFrozenInputBuilder.isOnline(snapshot: snapshot)
+        let localSupportsVision = !isOnline
+            && snapshot.variant.engine == .llamaCpp
+            && snapshot.variant.supportsVisionInput
+        return try await resolveFileArtifacts(
             for: userMessage.fileAttachments,
+            isOnline: isOnline,
+            onlineSupportsVision: snapshot.onlineSupportsVision,
+            localSupportsVision: localSupportsVision,
             conversationID: snapshot.conversationID
         )
     }
@@ -72,7 +78,10 @@ struct AppAgentArtifactResolver: Sendable {
         in snapshot: AgentRunRequestSnapshot,
         excluding userTurnID: UUID
     ) async throws -> [UUID: [ArtifactReference]] {
-        let includePDFs = AppFrozenInputBuilder.isOnline(snapshot: snapshot)
+        let isOnline = AppFrozenInputBuilder.isOnline(snapshot: snapshot)
+        let localSupportsVision = !isOnline
+            && snapshot.variant.engine == .llamaCpp
+            && snapshot.variant.supportsVisionInput
         var resolved: [UUID: [ArtifactReference]] = [:]
         for message in snapshot.messages where message.role == .user {
             guard message.id != userTurnID else { continue }
@@ -86,43 +95,69 @@ struct AppAgentArtifactResolver: Sendable {
                     artifacts.append(try await commit(image, conversationID: snapshot.conversationID, data: data))
                 }
             }
-            if includePDFs {
-                artifacts.append(contentsOf: try await resolvePDFArtifacts(
-                    for: message.fileAttachments,
-                    conversationID: snapshot.conversationID
-                ))
-            }
+            artifacts.append(contentsOf: try await resolveFileArtifacts(
+                for: message.fileAttachments,
+                isOnline: isOnline,
+                onlineSupportsVision: snapshot.onlineSupportsVision,
+                localSupportsVision: localSupportsVision,
+                conversationID: snapshot.conversationID
+            ))
             if !artifacts.isEmpty { resolved[message.id] = artifacts }
         }
         return resolved
     }
 
-    private func resolvePDFArtifacts(
+    private func resolveFileArtifacts(
         for fileAttachments: [FileAttachment]?,
+        isOnline: Bool,
+        onlineSupportsVision: Bool,
+        localSupportsVision: Bool,
         conversationID: UUID
     ) async throws -> [ArtifactReference] {
         guard let fileAttachments, !fileAttachments.isEmpty else { return [] }
         var references: [ArtifactReference] = []
         for file in fileAttachments {
-            guard let storedFileName = file.storedFileName else { continue }
-            let url = attachmentDirectory.appending(component: storedFileName)
-            guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
-            references.append(try await commitData(
-                data,
-                mimeType: "application/pdf",
-                semanticType: Self.pdfSemanticType(for: file.fileName),
-                conversationID: conversationID
-            ))
+            let kind = file.resolvedMediaKind
+            if isOnline {
+                guard let storedFileName = file.storedFileName else { continue }
+                let mimeType: String
+                let semanticType: String
+                switch kind {
+                case .document:
+                    mimeType = file.mimeType ?? "application/pdf"
+                    semanticType = Self.mediaSemanticType(prefix: "pdf-file:", fileName: file.fileName, fallback: "document.pdf")
+                case .audio:
+                    mimeType = file.mimeType ?? MediaAttachmentExtractor.mimeType(forExtension: file.fileExtension) ?? "audio/mpeg"
+                    semanticType = Self.mediaSemanticType(prefix: "audio-file:", fileName: file.fileName, fallback: "audio.\(file.fileExtension)")
+                case .video:
+                    guard onlineSupportsVision else { continue }
+                    mimeType = file.mimeType ?? MediaAttachmentExtractor.mimeType(forExtension: file.fileExtension) ?? "video/mp4"
+                    semanticType = Self.mediaSemanticType(prefix: "video-file:", fileName: file.fileName, fallback: "video.\(file.fileExtension)")
+                }
+                let url = attachmentDirectory.appending(component: storedFileName)
+                guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
+                references.append(try await commitData(
+                    data,
+                    mimeType: mimeType,
+                    semanticType: semanticType,
+                    conversationID: conversationID
+                ))
+            } else if localSupportsVision, kind == .video, let frameRefs = file.derivedImageRefs {
+                for frame in frameRefs {
+                    let url = attachmentDirectory.appending(component: frame.fileName)
+                    guard let data = try? Data(contentsOf: url) else { continue }
+                    references.append(try await commit(frame, conversationID: conversationID, data: data))
+                }
+            }
         }
         return references
     }
 
-    private static func pdfSemanticType(for fileName: String) -> String {
+    private static func mediaSemanticType(prefix: String, fileName: String, fallback: String) -> String {
         let cleaned = String(fileName.unicodeScalars.filter { scalar in
             !CharacterSet.controlCharacters.contains(scalar)
         }).trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = cleaned.isEmpty ? "document.pdf" : cleaned
-        let prefix = "pdf-file:"
+        let base = cleaned.isEmpty ? fallback : cleaned
         let maxNameLength = 128 - prefix.count
         return prefix + String(base.prefix(maxNameLength))
     }
@@ -272,11 +307,11 @@ struct AppAgentRunRequestBuilder: AgentRunRequestBuilding {
                snapshot.onlineSupportsVision {
                 artifactReferences = try await artifacts.resolveLatestGeneratedImages(in: snapshot)
             }
-            let pdfReferences = try await artifacts.resolveCurrentPDFs(
+            let fileReferences = try await artifacts.resolveCurrentFileArtifacts(
                 in: snapshot,
                 userTurnID: userTurnID
             )
-            artifactReferences.append(contentsOf: pdfReferences)
+            artifactReferences.append(contentsOf: fileReferences)
             let historyArtifacts = try await artifacts.resolveHistory(
                 in: snapshot,
                 excluding: userTurnID

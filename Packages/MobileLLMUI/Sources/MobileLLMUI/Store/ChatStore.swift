@@ -120,10 +120,14 @@ public final class ChatStore {
     /// raw 48 MP original). Capped at `maxAttachments`; cleared when the turn is sent. Held in memory
     /// only until send stamps them onto the user turn + writes them to disk.
     public private(set) var pendingImages: [PendingImage] = []
-    /// Text/document files staged in the composer for the next send (TXT, MD, code, PDF text).
+    /// Text/document/media files staged in the composer for the next send.
     public private(set) var pendingFiles: [FileAttachment] = []
-    /// Raw bytes for staged PDF attachments keyed by `FileAttachment.id`, persisted to disk on send.
+    /// Raw bytes for staged PDF, audio, and video attachments keyed by `FileAttachment.id`, persisted to disk on send.
     private var pendingFileData: [UUID: Data] = [:]
+    /// Derived video keyframe JPEGs keyed by `FileAttachment.id`, persisted alongside image attachments on send.
+    private var pendingDerivedImages: [UUID: [(id: UUID, data: Data)]] = [:]
+    /// True while an asynchronous media attachment extraction (audio transcription / video keyframing) is in flight.
+    public private(set) var isProcessingAttachments: Bool = false
     /// The durable agent runtime projection (spec §20). Nil only in tests/previews that deliberately
     /// exercise legacy chat behavior; production attaches it or fail-closes sending.
     public private(set) var agentRuns: AgentRunStore?
@@ -729,7 +733,7 @@ public final class ChatStore {
     public var hasModel: Bool { activeModel != nil || isOnlineActive || isShortcutsActive }
     public var canSend: Bool {
         acceptingNewActions && !conversationEraseInProgress && agentRuntimeUnavailableReason == nil
-            && hasModel && streamingMessageID == nil && !isCompacting
+            && hasModel && streamingMessageID == nil && !isCompacting && !isProcessingAttachments
             && (hasSendableDraft || !pendingImages.isEmpty || !pendingFiles.isEmpty)
     }
 
@@ -815,19 +819,24 @@ public final class ChatStore {
     }
 
     public var canAttachMoreFiles: Bool {
-        !conversationEraseInProgress && streamingMessageID == nil && pendingFiles.count < Self.maxAttachments
+        !conversationEraseInProgress && streamingMessageID == nil && !isProcessingAttachments && pendingFiles.count < Self.maxAttachments
     }
 
-    /// Extracts plain text from user-selected files (TXT, MD, source code, PDF) and stages them
-    /// for the next turn. Truncates oversized documents and notifies the user via toast.
+    /// Extracts text or media metadata/transcripts from user-selected files (TXT, MD, source code, PDF,
+    /// audio, video) and stages them for the next turn. Truncates oversized text and notifies via toast.
     public func attach(fileURLs urls: [URL]) {
         guard !conversationEraseInProgress, streamingMessageID == nil else { return }
         let maxChars = DocumentTextExtractor.recommendedMaxCharacters(contextTokenCap: effectiveContextTokenCap)
         var addedTruncatedNames: [String] = []
         var firstError: String?
         var hitLimit = false
+        var mediaURLs: [URL] = []
 
         for url in urls {
+            if MediaAttachmentExtractor.isMediaExtension(url.pathExtension) {
+                mediaURLs.append(url)
+                continue
+            }
             guard pendingFiles.count < Self.maxAttachments else {
                 hitLimit = true
                 break
@@ -853,19 +862,71 @@ public final class ChatStore {
         } else if !addedTruncatedNames.isEmpty {
             let list = addedTruncatedNames.joined(separator: ", ")
             showToast(Toast("File too long — truncated to fit context: \(list)", kind: .warning, autoDismiss: 5))
-        } else if hitLimit {
+        } else if hitLimit && mediaURLs.isEmpty {
             showToast(Toast("You can attach up to \(Self.maxAttachments) files per message.", kind: .warning, autoDismiss: 4))
+        }
+
+        guard !mediaURLs.isEmpty else { return }
+        if pendingFiles.count >= Self.maxAttachments {
+            showToast(Toast("You can attach up to \(Self.maxAttachments) files per message.", kind: .warning, autoDismiss: 4))
+            return
+        }
+
+        isProcessingAttachments = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isProcessingAttachments = false }
+            var mediaTruncatedNames: [String] = []
+            var mediaFirstError: String?
+            var mediaHitLimit = false
+
+            for url in mediaURLs {
+                guard self.pendingFiles.count < Self.maxAttachments else {
+                    mediaHitLimit = true
+                    break
+                }
+                do {
+                    let result = try await MediaAttachmentExtractor.extract(
+                        from: url,
+                        maxCharacters: maxChars,
+                        extractVideoKeyframes: true
+                    )
+                    self.pendingFiles.append(result.attachment)
+                    self.pendingFileData[result.attachment.id] = result.rawData
+                    if !result.derivedImages.isEmpty {
+                        self.pendingDerivedImages[result.attachment.id] = result.derivedImages
+                    }
+                    if result.attachment.isTruncated {
+                        mediaTruncatedNames.append("\(result.attachment.fileName) (\(result.attachment.retainedPercent)%)")
+                    }
+                } catch {
+                    if mediaFirstError == nil {
+                        mediaFirstError = error.localizedDescription
+                    }
+                }
+            }
+
+            if let mediaFirstError {
+                self.showToast(Toast(mediaFirstError, kind: .warning, autoDismiss: 5))
+            } else if !mediaTruncatedNames.isEmpty {
+                let list = mediaTruncatedNames.joined(separator: ", ")
+                self.showToast(Toast("Transcript too long — truncated to fit context: \(list)", kind: .warning, autoDismiss: 5))
+            } else if mediaHitLimit {
+                self.showToast(Toast("You can attach up to \(Self.maxAttachments) files per message.", kind: .warning, autoDismiss: 4))
+            }
         }
     }
 
     public func removePendingFile(_ id: UUID) {
         pendingFiles.removeAll { $0.id == id }
         pendingFileData.removeValue(forKey: id)
+        pendingDerivedImages.removeValue(forKey: id)
     }
 
     public func clearPendingFiles() {
         pendingFiles.removeAll()
         pendingFileData.removeAll()
+        pendingDerivedImages.removeAll()
     }
 
     /// Load a persisted attachment's bytes (for thumbnail rendering in a committed user turn).
@@ -1399,16 +1460,19 @@ public final class ChatStore {
         let savedImages = pendingImages
         let savedFiles = pendingFiles
         let savedFileData = pendingFileData
+        let savedDerivedImages = pendingDerivedImages
         defer {
             draft = savedDraft
             pendingImages = savedImages
             pendingFiles = savedFiles
             pendingFileData = savedFileData
+            pendingDerivedImages = savedDerivedImages
         }
 
         pendingImages = []
         pendingFiles = []
         pendingFileData = [:]
+        pendingDerivedImages = [:]
         draft = trimmed
         send()
         return streaming != nil
@@ -1422,6 +1486,7 @@ public final class ChatStore {
         let images = stagedImages.map(\.data)
         let stagedFiles = pendingFiles
         let stagedFileData = pendingFileData
+        let stagedDerivedImages = pendingDerivedImages
         if isCompacting {
             showToast(Toast("Wait for conversation compaction to finish.", kind: .warning, autoDismiss: 3))
             return
@@ -1431,7 +1496,8 @@ public final class ChatStore {
               !text.isEmpty || !images.isEmpty || !stagedFiles.isEmpty,
               hasModel,
               streaming == nil,
-              !isCompacting
+              !isCompacting,
+              !isProcessingAttachments
         else { return }
         // Deterministic workflow trigger (spec §22): a standalone `/workflow` marker may appear
         // before, inside, or after the goal. URL path components and longer slash commands do not
@@ -1503,7 +1569,8 @@ public final class ChatStore {
         conversations[idx].messages.append(assistant)
         conversations[idx].updatedAt = Date()
 
-        let attachments = zip(refs, images).map { (id: $0.0.id, data: $0.1) }
+        let derivedAttachments = stagedFiles.flatMap { stagedDerivedImages[$0.id] ?? [] }
+        let attachments = zip(refs, images).map { (id: $0.0.id, data: $0.1) } + derivedAttachments
         let writeFileAttachments: [(fileName: String, data: Data)] = stagedFiles.compactMap { file in
             guard let fileName = file.storedFileName, let data = stagedFileData[file.id] else {
                 return nil

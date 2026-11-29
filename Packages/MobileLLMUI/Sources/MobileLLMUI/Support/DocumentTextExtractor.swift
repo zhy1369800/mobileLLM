@@ -37,7 +37,7 @@ public enum DocumentTextExtractor {
 
     public static let maximumRawPDFBytes: Int = 20 * 1024 * 1024
 
-    /// Content types presented by the system file picker for TXT / MD / code / PDF uploads.
+    /// Content types presented by the system file picker for TXT / MD / code / PDF / audio / video uploads.
     public static let supportedContentTypes: [UTType] = [
         .pdf,
         .plainText,
@@ -47,6 +47,13 @@ public enum DocumentTextExtractor {
         .xml,
         .html,
         .commaSeparatedText,
+        .audio,
+        .movie,
+        .mpeg4Movie,
+        .quickTimeMovie,
+        .mp3,
+        .wav,
+        .mpeg4Audio,
     ]
 
     /// Conservative character cap derived from the active model's context window so a single file
@@ -215,7 +222,7 @@ public enum DocumentTextExtractor {
         throw ExtractionError.unsupportedBinary(fileName)
     }
 
-    private static func truncateCleanly(_ text: String, maxCharacters: Int) -> String {
+    static func truncateCleanly(_ text: String, maxCharacters: Int) -> String {
         guard text.count > maxCharacters else { return text }
         let limitIndex = text.index(text.startIndex, offsetBy: maxCharacters)
         let prefix = text[..<limitIndex]

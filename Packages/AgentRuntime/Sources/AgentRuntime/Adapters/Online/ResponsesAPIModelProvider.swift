@@ -289,6 +289,8 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     baseURL: configuration.baseURL,
                     imageDataURLs: attachments.images,
                     fileDataURLs: attachments.files,
+                    audioPayloads: attachments.audios,
+                    videoPayloads: attachments.videos,
                     reasoningDisabled: reasoningDisabled,
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
@@ -299,6 +301,9 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 return try Self.chatCompletionsRequestBody(
                     request: request,
                     imageDataURLs: attachments.images,
+                    fileDataURLs: attachments.files,
+                    audioPayloads: attachments.audios,
+                    videoPayloads: attachments.videos,
                     reasoningDisabled: reasoningDisabled,
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
@@ -1079,30 +1084,79 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         )
     }
 
-    private static func pdfFilename(for reference: ArtifactReference) -> String {
-        if let semantic = reference.semanticType, semantic.hasPrefix("pdf-file:") {
-            let raw = String(semantic.dropFirst("pdf-file:".count))
+    private static func mediaFilename(
+        for reference: ArtifactReference,
+        prefix: String,
+        fallback: String
+    ) -> String {
+        if let semantic = reference.semanticType, semantic.hasPrefix(prefix) {
+            let raw = String(semantic.dropFirst(prefix.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !raw.isEmpty { return raw }
         }
-        return "document.pdf"
+        return fallback
+    }
+
+    private static func audioFormat(for reference: ArtifactReference) -> String {
+        let filename = mediaFilename(for: reference, prefix: "audio-file:", fallback: "")
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if !ext.isEmpty { return ext }
+        switch reference.mimeType.lowercased() {
+        case "audio/mpeg", "audio/mp3": return "mp3"
+        case "audio/wav", "audio/x-wav": return "wav"
+        case "audio/mp4", "audio/m4a": return "m4a"
+        case "audio/aac": return "aac"
+        case "audio/flac": return "flac"
+        case "audio/ogg": return "ogg"
+        case "audio/opus": return "opus"
+        default: return "mp3"
+        }
+    }
+
+    private static func inputAudioPart(data: String, format: String) -> JSONValue {
+        .object([
+            "type": .string("input_audio"),
+            "input_audio": .object([
+                "data": .string(data),
+                "format": .string(format),
+            ]),
+        ])
+    }
+
+    private static func nestedFilePart(filename: String, dataURL: String) -> JSONValue {
+        .object([
+            "type": .string("file"),
+            "file": .object([
+                "filename": .string(filename),
+                "file_data": .string(dataURL),
+            ]),
+        ])
     }
 
     private func resolveAttachmentPayloads(
         for messages: [AgentModelMessage]
     ) async throws -> (
         images: [ArtifactID: String],
-        files: [ArtifactID: (filename: String, dataURL: String)]
+        files: [ArtifactID: (filename: String, dataURL: String)],
+        audios: [ArtifactID: (data: String, format: String)],
+        videos: [ArtifactID: (filename: String, dataURL: String)]
     ) {
         var images: [ArtifactID: String] = [:]
         var files: [ArtifactID: (filename: String, dataURL: String)] = [:]
+        var audios: [ArtifactID: (data: String, format: String)] = [:]
+        var videos: [ArtifactID: (filename: String, dataURL: String)] = [:]
         var totalAttachmentBytes: UInt64 = 0
         for message in messages {
             for reference in message.artifacts {
                 let isImage = reference.mimeType.hasPrefix("image/")
                 let isPDF = reference.mimeType == "application/pdf"
-                guard isImage || isPDF else { continue }
-                if images[reference.id] != nil || files[reference.id] != nil { continue }
+                let isAudio = reference.mimeType.hasPrefix("audio/")
+                let isVideo = reference.mimeType.hasPrefix("video/")
+                guard isImage || isPDF || isAudio || isVideo else { continue }
+                if images[reference.id] != nil
+                    || files[reference.id] != nil
+                    || audios[reference.id] != nil
+                    || videos[reference.id] != nil { continue }
                 guard let artifactResolver else {
                     throw AgentModelProviderFailure(try Self.attachmentFailure(
                         code: "model.online.artifact-resolver-missing",
@@ -1134,20 +1188,37 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     ))
                 }
                 totalAttachmentBytes = nextTotal
-                let dataURL = "data:\(reference.mimeType);base64,\(bytes.base64EncodedString())"
+                let base64 = bytes.base64EncodedString()
+                let dataURL = "data:\(reference.mimeType);base64,\(base64)"
                 if isImage {
                     images[reference.id] = dataURL
-                } else {
-                    files[reference.id] = (filename: Self.pdfFilename(for: reference), dataURL: dataURL)
+                } else if isPDF {
+                    files[reference.id] = (
+                        filename: Self.mediaFilename(for: reference, prefix: "pdf-file:", fallback: "document.pdf"),
+                        dataURL: dataURL
+                    )
+                } else if isAudio {
+                    audios[reference.id] = (
+                        data: base64,
+                        format: Self.audioFormat(for: reference)
+                    )
+                } else if isVideo {
+                    videos[reference.id] = (
+                        filename: Self.mediaFilename(for: reference, prefix: "video-file:", fallback: "video.mp4"),
+                        dataURL: dataURL
+                    )
                 }
             }
         }
-        return (images, files)
+        return (images, files, audios, videos)
     }
 
     static func chatCompletionsRequestBody(
         request: AgentModelRequest,
         imageDataURLs: [ArtifactID: String] = [:],
+        fileDataURLs: [ArtifactID: (filename: String, dataURL: String)] = [:],
+        audioPayloads: [ArtifactID: (data: String, format: String)] = [:],
+        videoPayloads: [ArtifactID: (filename: String, dataURL: String)] = [:],
         reasoningDisabled: Bool? = nil,
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1157,7 +1228,13 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         let parameters = request.generationParameters
         var fields: [String: JSONValue] = [
             "model": .string(request.selection.modelID.rawValue),
-            "messages": .array(chatMessagesPayload(request.messages, imageDataURLs: imageDataURLs)),
+            "messages": .array(chatMessagesPayload(
+                request.messages,
+                imageDataURLs: imageDataURLs,
+                fileDataURLs: fileDataURLs,
+                audioPayloads: audioPayloads,
+                videoPayloads: videoPayloads
+            )),
             "temperature": .number(parameters.temperature),
             "top_p": .number(parameters.topP),
         ]
@@ -1220,11 +1297,20 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
 
     private static func chatMessagesPayload(
         _ messages: [AgentModelMessage],
-        imageDataURLs: [ArtifactID: String] = [:]
+        imageDataURLs: [ArtifactID: String] = [:],
+        fileDataURLs: [ArtifactID: (filename: String, dataURL: String)] = [:],
+        audioPayloads: [ArtifactID: (data: String, format: String)] = [:],
+        videoPayloads: [ArtifactID: (filename: String, dataURL: String)] = [:]
     ) -> [JSONValue] {
         enum ChatMessageContent {
             case text(String)
-            case multimodal(text: String, imageURLs: [String])
+            case multimodal(
+                text: String,
+                imageURLs: [String],
+                fileItems: [(filename: String, dataURL: String)],
+                audioItems: [(data: String, format: String)],
+                videoItems: [(filename: String, dataURL: String)]
+            )
         }
         var merged: [(role: String, content: ChatMessageContent)] = []
         for message in messages {
@@ -1252,12 +1338,25 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 ? "Tool result: \(unwrappedContent)"
                 : unwrappedContent
             let imageURLs = message.artifacts.compactMap { imageDataURLs[$0.id] }
-            if role == "system", imageURLs.isEmpty,
+            let fileItems = message.artifacts.compactMap { fileDataURLs[$0.id] }
+            let audioItems = message.artifacts.compactMap { audioPayloads[$0.id] }
+            let videoItems = message.artifacts.compactMap { videoPayloads[$0.id] }
+            let hasAttachments = !imageURLs.isEmpty || !fileItems.isEmpty || !audioItems.isEmpty || !videoItems.isEmpty
+            if role == "system", !hasAttachments,
                let last = merged.last, last.role == "system",
                case let .text(existing) = last.content {
                 merged[merged.count - 1].content = .text(existing + "\n\n" + content)
-            } else if !imageURLs.isEmpty {
-                merged.append((role: role, content: .multimodal(text: content, imageURLs: imageURLs)))
+            } else if hasAttachments {
+                merged.append((
+                    role: role,
+                    content: .multimodal(
+                        text: content,
+                        imageURLs: imageURLs,
+                        fileItems: fileItems,
+                        audioItems: audioItems,
+                        videoItems: videoItems
+                    )
+                ))
             } else {
                 merged.append((role: role, content: .text(content)))
             }
@@ -1267,7 +1366,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             switch item.content {
             case let .text(text):
                 contentValue = .string(text)
-            case let .multimodal(text, imageURLs):
+            case let .multimodal(text, imageURLs, fileItems, audioItems, videoItems):
                 var parts: [JSONValue] = []
                 if !text.isEmpty {
                     parts.append(.object([
@@ -1282,6 +1381,15 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                             "url": .string(url),
                         ]),
                     ]))
+                }
+                for file in fileItems {
+                    parts.append(nestedFilePart(filename: file.filename, dataURL: file.dataURL))
+                }
+                for audio in audioItems {
+                    parts.append(inputAudioPart(data: audio.data, format: audio.format))
+                }
+                for video in videoItems {
+                    parts.append(nestedFilePart(filename: video.filename, dataURL: video.dataURL))
                 }
                 contentValue = .array(parts)
             }
@@ -1312,6 +1420,8 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         baseURL: String,
         imageDataURLs: [ArtifactID: String] = [:],
         fileDataURLs: [ArtifactID: (filename: String, dataURL: String)] = [:],
+        audioPayloads: [ArtifactID: (data: String, format: String)] = [:],
+        videoPayloads: [ArtifactID: (filename: String, dataURL: String)] = [:],
         reasoningDisabled: Bool? = nil,
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1322,7 +1432,9 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         let (instructions, input) = try messagesPayload(
             request.messages,
             imageDataURLs: imageDataURLs,
-            fileDataURLs: fileDataURLs
+            fileDataURLs: fileDataURLs,
+            audioPayloads: audioPayloads,
+            videoPayloads: videoPayloads
         )
         var fields: [String: JSONValue] = [
             "model": .string(request.selection.modelID.rawValue),
@@ -1390,7 +1502,9 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
     static func messagesPayload(
         _ messages: [AgentModelMessage],
         imageDataURLs: [ArtifactID: String] = [:],
-        fileDataURLs: [ArtifactID: (filename: String, dataURL: String)] = [:]
+        fileDataURLs: [ArtifactID: (filename: String, dataURL: String)] = [:],
+        audioPayloads: [ArtifactID: (data: String, format: String)] = [:],
+        videoPayloads: [ArtifactID: (filename: String, dataURL: String)] = [:]
     ) throws -> (instructions: String, input: [JSONValue]) {
         var systemBlocks: [String] = []
         for message in messages where message.role == .system {
@@ -1419,8 +1533,10 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 let partType = role == "assistant" ? "output_text" : "input_text"
                 let imageURLs = message.artifacts.compactMap { imageDataURLs[$0.id] }
                 let fileItems = message.artifacts.compactMap { fileDataURLs[$0.id] }
+                let audioItems = message.artifacts.compactMap { audioPayloads[$0.id] }
+                let videoItems = message.artifacts.compactMap { videoPayloads[$0.id] }
                 var parts: [JSONValue] = []
-                if !content.isEmpty || (imageURLs.isEmpty && fileItems.isEmpty) {
+                if !content.isEmpty || (imageURLs.isEmpty && fileItems.isEmpty && audioItems.isEmpty && videoItems.isEmpty) {
                     parts.append(.object([
                         "type": .string(partType),
                         "text": .string(content),
@@ -1438,6 +1554,12 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                         "filename": .string(file.filename),
                         "file_data": .string(file.dataURL),
                     ]))
+                }
+                for audio in audioItems {
+                    parts.append(inputAudioPart(data: audio.data, format: audio.format))
+                }
+                for video in videoItems {
+                    parts.append(nestedFilePart(filename: video.filename, dataURL: video.dataURL))
                 }
                 return .object([
                     "role": .string(role),

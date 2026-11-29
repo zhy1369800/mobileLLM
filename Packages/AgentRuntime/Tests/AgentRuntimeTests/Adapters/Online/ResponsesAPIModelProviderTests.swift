@@ -2028,4 +2028,95 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
         XCTAssertEqual(contentParts[1]["file_data"] as? String, pdfDataURL)
     }
 
+    func testAudioAndVideoRequestBodyPayloads() throws {
+        let audioID = ArtifactID()
+        let videoID = ArtifactID()
+        let audioBytes = Data("FAKE-MP3".utf8)
+        let videoBytes = Data("FAKE-MP4".utf8)
+        let audioRef = try ArtifactReference(
+            id: audioID,
+            mimeType: "audio/mpeg",
+            byteCount: UInt64(audioBytes.count),
+            contentDigest: StableDigest.sha256(audioBytes),
+            semanticType: "audio-file:voice.mp3",
+            provenance: ArtifactProvenance(runID: AgentRunID(), providerID: "test"),
+            retentionPolicy: .conversation,
+            sensitivity: .personalData,
+            integrityStatus: .verified,
+            owner: .conversation(ConversationID())
+        )
+        let videoRef = try ArtifactReference(
+            id: videoID,
+            mimeType: "video/mp4",
+            byteCount: UInt64(videoBytes.count),
+            contentDigest: StableDigest.sha256(videoBytes),
+            semanticType: "video-file:clip.mp4",
+            provenance: ArtifactProvenance(runID: AgentRunID(), providerID: "test"),
+            retentionPolicy: .conversation,
+            sensitivity: .personalData,
+            integrityStatus: .verified,
+            owner: .conversation(ConversationID())
+        )
+        let selection = try AgentModelSelection(
+            providerID: AgentModelProviderID("responses-api"),
+            modelID: AgentModelID("gpt-4o"),
+            variantID: AgentModelVariantID("default")
+        )
+        let request = try AgentModelRequest(
+            requestID: AgentRequestID(),
+            runID: AgentRunID(),
+            stepID: AgentStepID(),
+            selection: selection,
+            messages: [
+                try AgentModelMessage(
+                    role: .user,
+                    content: "Analyze this media.",
+                    artifacts: [audioRef, videoRef]
+                )
+            ],
+            advertisedTools: [],
+            generationParameters: AgentGenerationParameters(
+                maximumContextTokens: 8_192,
+                maximumOutputTokens: 1_024,
+                temperature: 0.7,
+                topP: 0.9,
+                thinkingMode: .disabled
+            ),
+            outputContract: .plainText
+        )
+        let audioBase64 = audioBytes.base64EncodedString()
+        let videoDataURL = "data:video/mp4;base64,\(videoBytes.base64EncodedString())"
+        let responsesData = try ResponsesAPIModelProvider.requestBody(
+            request: request,
+            baseURL: "https://api.openai.com/v1",
+            audioPayloads: [audioID: (data: audioBase64, format: "mp3")],
+            videoPayloads: [videoID: (filename: "clip.mp4", dataURL: videoDataURL)]
+        )
+        let responsesJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: responsesData) as? [String: Any])
+        let inputItems = try XCTUnwrap(responsesJSON["input"] as? [[String: Any]])
+        let contentParts = try XCTUnwrap(inputItems.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(contentParts.count, 3)
+        XCTAssertEqual(contentParts[1]["type"] as? String, "input_audio")
+        let audioObj = try XCTUnwrap(contentParts[1]["input_audio"] as? [String: Any])
+        XCTAssertEqual(audioObj["data"] as? String, audioBase64)
+        XCTAssertEqual(audioObj["format"] as? String, "mp3")
+
+        XCTAssertEqual(contentParts[2]["type"] as? String, "file")
+        let fileObj = try XCTUnwrap(contentParts[2]["file"] as? [String: Any])
+        XCTAssertEqual(fileObj["filename"] as? String, "clip.mp4")
+        XCTAssertEqual(fileObj["file_data"] as? String, videoDataURL)
+
+        let chatData = try ResponsesAPIModelProvider.chatCompletionsRequestBody(
+            request: request,
+            audioPayloads: [audioID: (data: audioBase64, format: "mp3")],
+            videoPayloads: [videoID: (filename: "clip.mp4", dataURL: videoDataURL)]
+        )
+        let chatJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: chatData) as? [String: Any])
+        let chatMessages = try XCTUnwrap(chatJSON["messages"] as? [[String: Any]])
+        let chatParts = try XCTUnwrap(chatMessages.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(chatParts.count, 3)
+        XCTAssertEqual(chatParts[1]["type"] as? String, "input_audio")
+        XCTAssertEqual(chatParts[2]["type"] as? String, "file")
+    }
+
 }

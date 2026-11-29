@@ -41,10 +41,16 @@ public struct ImageRef: Identifiable, Codable, Sendable, Equatable {
     public var fileName: String { "\(id.uuidString).jpg" }
 }
 
-/// A text/document file attached to a user turn (TXT, MD, source code, or PDF text).
-/// Extracted on-device as plain text so both local and cloud models can reason over it without
-/// inflating the visible chat bubble.
+/// A text/document or media file attached to a user turn (TXT, MD, source code, PDF, audio, or video).
+/// Extracted on-device as plain text (plus derived keyframes for local vision video) so both local and
+/// cloud models can reason over it without inflating the visible chat bubble.
 public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
+    public enum MediaKind: String, Codable, Sendable, Equatable {
+        case document
+        case audio
+        case video
+    }
+
     public let id: UUID
     public var fileName: String
     public var fileExtension: String
@@ -52,10 +58,35 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
     public var originalCharCount: Int
     public var isTruncated: Bool
     public var retainedPercent: Int
-    /// Persisted raw file name under `attachments/` (set for PDFs so Responses API can send `input_file`).
+    /// Persisted raw file name under `attachments/` (set for PDFs, audio, and video so online APIs can send raw bytes).
     public var storedFileName: String?
     /// Raw file size in bytes when `storedFileName` is persisted.
     public var rawByteCount: Int?
+    /// Explicit MIME type for raw persisted attachments (e.g. `audio/mpeg`, `video/mp4`, `application/pdf`).
+    public var mimeType: String?
+    /// Media category; nil in legacy records (inferred via `resolvedMediaKind`).
+    public var mediaKind: MediaKind?
+    /// Keyframe thumbnails extracted locally from a video attachment for local vision models.
+    public var derivedImageRefs: [ImageRef]?
+
+    public var resolvedMediaKind: MediaKind {
+        if let mediaKind { return mediaKind }
+        let ext = fileExtension.lowercased()
+        if MediaAttachmentExtractor.isAudioExtension(ext) { return .audio }
+        if MediaAttachmentExtractor.isVideoExtension(ext) { return .video }
+        return .document
+    }
+
+    public var symbolName: String {
+        switch resolvedMediaKind {
+        case .audio:
+            return "waveform"
+        case .video:
+            return "film"
+        case .document:
+            return fileExtension.lowercased() == "pdf" ? "doc.richtext" : "doc.text"
+        }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -66,7 +97,10 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
         isTruncated: Bool = false,
         retainedPercent: Int = 100,
         storedFileName: String? = nil,
-        rawByteCount: Int? = nil
+        rawByteCount: Int? = nil,
+        mimeType: String? = nil,
+        mediaKind: MediaKind? = nil,
+        derivedImageRefs: [ImageRef]? = nil
     ) {
         self.id = id
         self.fileName = fileName
@@ -77,6 +111,9 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
         self.retainedPercent = retainedPercent
         self.storedFileName = storedFileName
         self.rawByteCount = rawByteCount
+        self.mimeType = mimeType
+        self.mediaKind = mediaKind
+        self.derivedImageRefs = derivedImageRefs
     }
 }
 
