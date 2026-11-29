@@ -2087,6 +2087,7 @@ public final class ChatStore {
             message.toolRuns = toolRuns
             message.answer = Self.appendingMissingToolGeneratedImages(to: message.answer, from: toolRuns)
         }
+        message.answer = Self.persistingInlineBase64Images(in: message.answer)
         if let generation = currentGenerationModel() { message.generatedBy = generation }
         let presentation = agentRuns?.presentation(for: conversationID)
         let realStopReason = presentation.flatMap { StopReasonBoard.shared.take(for: $0.runID.description) } ?? .eos
@@ -2148,6 +2149,37 @@ public final class ChatStore {
         let block = additions.joined(separator: "\n\n")
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? block : "\(answer)\n\n\(block)"
+    }
+
+    private static let inlineBase64MarkdownRegex = try! NSRegularExpression(
+        pattern: #"!\[([^\]]*)\]\((data:(?:image\/[a-zA-Z0-9.+-]+|application\/octet-stream);base64,([A-Za-z0-9+/=\s]+))\)"#,
+        options: []
+    )
+
+    /// Persists any inline base64 markdown images in `text` to disk and rewrites their URLs to
+    /// `mobilellm-image://<fileName>` so conversation JSON stays compact across direct cloud image replies.
+    static func persistingInlineBase64Images(in text: String) -> String {
+        guard text.contains("data:image/") || text.contains("data:application/octet-stream;base64,") else {
+            return text
+        }
+        let nsText = text as NSString
+        let range = NSRange(location: 0, length: nsText.length)
+        let matches = inlineBase64MarkdownRegex.matches(in: text, options: [], range: range)
+        guard !matches.isEmpty else { return text }
+
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 4 else { continue }
+            let alt = nsText.substring(with: match.range(at: 1))
+            let base64Payload = nsText.substring(with: match.range(at: 3))
+            guard let data = Data(base64Encoded: base64Payload, options: .ignoreUnknownCharacters),
+                  let saved = MarkdownImageDiskStore.persistBase64(data: data) else {
+                continue
+            }
+            let replacement = "![\(alt)](mobilellm-image://\(saved.lastPathComponent))"
+            mutable.replaceCharacters(in: match.range, with: replacement)
+        }
+        return mutable as String
     }
 
     private func commitAgentFailure(
@@ -3542,6 +3574,7 @@ public final class ChatStore {
             message.toolRuns = toolRuns
             message.answer = Self.appendingMissingToolGeneratedImages(to: message.answer, from: toolRuns)
         }
+        message.answer = Self.persistingInlineBase64Images(in: message.answer)
         if let generation = currentGenerationModel() { message.generatedBy = generation }
         conversations[ci].messages[mi] = message
         conversations[ci].updatedAt = Date()
