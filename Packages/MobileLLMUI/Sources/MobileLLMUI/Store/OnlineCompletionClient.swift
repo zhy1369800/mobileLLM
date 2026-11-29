@@ -318,6 +318,8 @@ public struct OnlineCompletionClient: Sendable {
                 return .base64(data)
             case let .remote(url):
                 return .remoteURL(url)
+            case .localImage:
+                continue
             }
         }
         if let range = text.range(of: #"data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+"#, options: .regularExpression) {
