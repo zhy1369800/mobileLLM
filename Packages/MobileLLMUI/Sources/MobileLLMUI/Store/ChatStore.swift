@@ -2083,7 +2083,10 @@ public final class ChatStore {
                 rawResponseText: step.rawResponseText
             )
         }
-        if !toolRuns.isEmpty { message.toolRuns = toolRuns }
+        if !toolRuns.isEmpty {
+            message.toolRuns = toolRuns
+            message.answer = Self.appendingMissingToolGeneratedImages(to: message.answer, from: toolRuns)
+        }
         if let generation = currentGenerationModel() { message.generatedBy = generation }
         let presentation = agentRuns?.presentation(for: conversationID)
         let realStopReason = presentation.flatMap { StopReasonBoard.shared.take(for: $0.runID.description) } ?? .eos
@@ -2117,6 +2120,34 @@ public final class ChatStore {
             conversationID,
             agentRuns?.presentation(for: conversationID)?.terminalReason ?? .completed
         )
+    }
+
+    static func appendingMissingToolGeneratedImages(to answer: String, from toolRuns: [ToolRun]) -> String {
+        guard !answer.contains("data:image/") else { return answer }
+        var seen = Message.extractedMarkdownImages(from: answer)
+        var additions: [String] = []
+        for run in toolRuns {
+            let sources = [run.rawResponseText, run.result].compactMap { $0 }
+            for source in sources {
+                for image in Message.extractedMarkdownImages(from: source) where !seen.contains(image) {
+                    seen.append(image)
+                    switch image {
+                    case let .localImage(fileName):
+                        additions.append("![Generated image](mobilellm-image://\(fileName))")
+                    case let .remote(url):
+                        additions.append("![Generated image](\(url.absoluteString))")
+                    case let .base64(data, _):
+                        if let saved = MarkdownImageDiskStore.persistBase64(data: data) {
+                            additions.append("![Generated image](mobilellm-image://\(saved.lastPathComponent))")
+                        }
+                    }
+                }
+            }
+        }
+        guard !additions.isEmpty else { return answer }
+        let block = additions.joined(separator: "\n\n")
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? block : "\(answer)\n\n\(block)"
     }
 
     private func commitAgentFailure(
@@ -3507,7 +3538,10 @@ public final class ChatStore {
         else { return }
         var message = conversations[ci].messages[mi]
         message.answer = text
-        if !toolRuns.isEmpty { message.toolRuns = toolRuns }
+        if !toolRuns.isEmpty {
+            message.toolRuns = toolRuns
+            message.answer = Self.appendingMissingToolGeneratedImages(to: message.answer, from: toolRuns)
+        }
         if let generation = currentGenerationModel() { message.generatedBy = generation }
         conversations[ci].messages[mi] = message
         conversations[ci].updatedAt = Date()
