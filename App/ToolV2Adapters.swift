@@ -1094,3 +1094,248 @@ public final class AppMemoryToolAdapter: ToolV2, @unchecked Sendable {
         }
     }
 }
+
+/// Resolved image generation backend (either a configured MCP server tool or a cloud model service).
+public struct ImageGenerationBackend: Sendable {
+    public let destination: ExternalDestination
+    public let execute: @Sendable (ImageGenerationArguments) async throws -> String
+
+    public init(
+        destination: ExternalDestination,
+        execute: @escaping @Sendable (ImageGenerationArguments) async throws -> String
+    ) {
+        self.destination = destination
+        self.execute = execute
+    }
+
+    /// Parses `mcpname.tool_name` into server display name and tool name.
+    public static func parseMCPToolSpec(_ raw: String) -> (serverName: String, toolName: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dot = trimmed.firstIndex(of: ".") else { return nil }
+        let serverName = String(trimmed[..<dot]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolName = String(trimmed[trimmed.index(after: dot)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !serverName.isEmpty, !toolName.isEmpty else { return nil }
+        return (serverName, toolName)
+    }
+
+    /// Adapts unified `ImageGenerationArguments` to an MCP tool's declared JSON schema properties.
+    public static func adaptMCPImageArguments(
+        _ args: ImageGenerationArguments,
+        schemaJSON: String?
+    ) -> [String: Any] {
+        let full = args.toJSONObject()
+        guard let schemaJSON,
+              let data = schemaJSON.data(using: .utf8),
+              let schema = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let props = schema["properties"] as? [String: Any],
+              !props.isEmpty
+        else {
+            return full
+        }
+        var filtered: [String: Any] = [:]
+        for (key, value) in full where props[key] != nil {
+            filtered[key] = value
+        }
+        if filtered["prompt"] == nil {
+            for alias in ["query", "text", "description", "input"] where props[alias] != nil {
+                filtered[alias] = args.prompt
+                break
+            }
+        }
+        if let imageURL = args.imageURL, filtered["image_url"] == nil {
+            for alias in ["image", "init_image", "input_image", "reference_image"] where props[alias] != nil {
+                filtered[alias] = imageURL
+                break
+            }
+        }
+        return filtered.isEmpty ? full : filtered
+    }
+}
+
+/// Adapts `ImageGenerationTool` (`generate_image`) to Tool V2 with full authorization boundary gating.
+public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
+    public let descriptor: AgentToolDescriptor
+    private let tool: ImageGenerationTool
+    private let frozenSchema: LLMCore.ToolSchema
+    private let maximumResponseBytes: UInt64
+    private let timeoutMilliseconds: UInt64
+    private let backendProvider: (@Sendable () async -> ImageGenerationBackend?)?
+
+    public init(
+        tool: ImageGenerationTool = ImageGenerationTool(),
+        providerID: String = "builtin",
+        version: SemanticVersion = SemanticVersion("1.0.0")!,
+        trustRevision: String,
+        timeoutMilliseconds: UInt64 = 90_000,
+        maximumResponseBytes: UInt64 = 1 * 1_024 * 1_024,
+        backendProvider: (@Sendable () async -> ImageGenerationBackend?)? = nil
+    ) throws {
+        let schema = tool.schema
+        let inputSchema = try AppToolV2Support.inputSchema(for: schema)
+        let logicalID = try AgentToolLogicalID(providerID: providerID, name: schema.name)
+        descriptor = try AgentToolDescriptor(
+            id: AgentToolDescriptorID(
+                logicalID: logicalID,
+                version: version,
+                schemaDigest: inputSchema.digest,
+                trustRevision: trustRevision
+            ),
+            title: schema.name,
+            summary: schema.description,
+            inputSchema: inputSchema,
+            outputSchema: nil,
+            effects: [.networkRead],
+            requiredCapabilities: AgentCapabilitySet([.networkRead]),
+            timeoutPolicy: ToolTimeoutPolicy(maximumMilliseconds: timeoutMilliseconds),
+            retryPolicy: .never,
+            idempotency: .nonIdempotent,
+            supportsProgress: false,
+            supportsCancellation: true
+        )
+        self.tool = tool
+        self.frozenSchema = schema
+        self.maximumResponseBytes = maximumResponseBytes
+        self.timeoutMilliseconds = timeoutMilliseconds
+        self.backendProvider = backendProvider
+    }
+
+    public func prepare(
+        request: ToolExecutionRequest,
+        context: ToolPreparationContext
+    ) async throws -> PreparedToolInvocation {
+        guard request.descriptor == descriptor,
+              request.proposedCall.toolID == descriptor.id.logicalID,
+              tool.schema == frozenSchema
+        else { throw ToolV2ContractError.descriptorMismatch }
+
+        guard let backend = await backendProvider?() else {
+            throw AppToolV2Support.toolFailure(
+                code: "tool.generate-image.not-configured",
+                message: "Image generation backend is not configured. Configure an MCP tool or cloud model in Settings → Tools."
+            )
+        }
+        guard context.capabilityGrant.authority.destinations.contains(backend.destination) else {
+            throw AgentContractError.capabilityEscalation([])
+        }
+        let args = ImageGenerationArguments.parse(from: request.sanitizedArguments.string)
+        let previewPrompt = args?.prompt.prefix(80) ?? ""
+        let plan = try ExternalOperationPlan(
+            kind: .tool,
+            subjectID: descriptor.id.logicalID.description,
+            canonicalArguments: request.sanitizedArguments,
+            destination: backend.destination,
+            allowedFallbacks: [],
+            dataCategories: [try AgentDataCategory(rawValue: "image.generate")],
+            payloadDigest: request.sanitizedArguments.fingerprint,
+            effects: descriptor.effects,
+            requiredCapabilities: descriptor.requiredCapabilities,
+            maximumRequestBytes: request.maximumArgumentBytes,
+            maximumResponseBytes: maximumResponseBytes,
+            timeoutMilliseconds: timeoutMilliseconds,
+            retryPolicy: descriptor.retryPolicy,
+            idempotency: descriptor.idempotency,
+            userPreview: previewPrompt.isEmpty ? "Generate image" : "Generate image: \(previewPrompt)",
+            descriptorID: descriptor.id.description,
+            schemaDigest: descriptor.id.schemaDigest,
+            trustRevision: descriptor.id.trustRevision
+        )
+        return try PreparedToolInvocation(request: request, context: context, plan: plan)
+    }
+
+    public func execute(
+        prepared: AuthorizedToolInvocation,
+        context: ToolExecutionContext
+    ) -> AsyncThrowingStream<ToolExecutionEvent, Error> {
+        AsyncThrowingStream<ToolExecutionEvent, Error>(bufferingPolicy: .unbounded) { continuation in
+            let task = Task {
+                do {
+                    guard prepared.prepared.request.descriptor == descriptor,
+                          prepared.prepared.request.proposedCall.toolID == descriptor.id.logicalID,
+                          tool.schema == frozenSchema
+                    else { throw ToolV2ContractError.executingWrongDescriptor }
+
+                    guard let args = ImageGenerationArguments.parse(
+                        from: prepared.prepared.request.sanitizedArguments.string
+                    ) else {
+                        continuation.yield(.failed(
+                            try AppToolV2Support.toolFailure(
+                                code: "tool.generate-image.missing-prompt",
+                                message: "Image generation requires a non-empty prompt."
+                            )
+                        ))
+                        continuation.finish()
+                        return
+                    }
+
+                    guard let backend = await backendProvider?(),
+                          prepared.prepared.externalOperation.plan.destination == backend.destination
+                    else {
+                        continuation.yield(.failed(
+                            try AppToolV2Support.toolFailure(
+                                code: "tool.generate-image.backend-unavailable",
+                                message: "Configured image generation backend is unavailable."
+                            )
+                        ))
+                        continuation.finish()
+                        return
+                    }
+
+                    let boundary = try await context.performBoundary(
+                        observation: ExternalOperationObservation(
+                            destination: backend.destination,
+                            dataCategories: [try AgentDataCategory(rawValue: "image.generate")],
+                            effects: [.networkRead],
+                            requestBytes: UInt64(
+                                prepared.prepared.request.sanitizedArguments.string.utf8.count
+                            ),
+                            responseBytesLimit: maximumResponseBytes,
+                            payloadDigest: prepared.prepared.request.sanitizedArguments.fingerprint,
+                            descriptorID: descriptor.id.description,
+                            schemaDigest: descriptor.id.schemaDigest,
+                            trustRevision: descriptor.id.trustRevision
+                        ),
+                        operation: { control in
+                            let text = try await backend.execute(args)
+                            try await control.consumeResponseBytes(UInt64(text.utf8.count))
+                            return try AppToolV2Support.canonicalText(text)
+                        }
+                    )
+                    guard let text = try AppToolV2Support.textValue(boundary.value) else {
+                        throw AppToolV2Support.toolFailure(
+                            code: "tool.generate-image.invalid-output",
+                            message: "Image generation returned an invalid response."
+                        )
+                    }
+                    try Task.checkCancellation()
+                    let results = try ToolResultCollection([
+                        .text(try ToolTextResult(text)),
+                    ])
+                    continuation.yield(.completed(results))
+                    continuation.finish()
+                } catch is CancellationError {
+                    do {
+                        continuation.yield(.failed(try AppToolV2Support.cancelledFailure()))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                } catch let contract as AgentContractError {
+                    continuation.finish(throwing: contract)
+                } catch {
+                    do {
+                        continuation.yield(.failed(
+                            try AppToolV2Support.toolFailure(
+                                code: "tool.generate-image.failed",
+                                message: error.localizedDescription
+                            )
+                        ))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}

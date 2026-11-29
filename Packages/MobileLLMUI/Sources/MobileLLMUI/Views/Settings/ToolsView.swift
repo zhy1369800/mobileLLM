@@ -31,6 +31,7 @@ struct ToolsView: View {
                 accessSection
                 builtInSection
                 searchEnginesSection
+                imageGenerationSection
                 connectionsSection
             }
             .frame(maxWidth: Theme.Layout.form, alignment: .leading)
@@ -210,6 +211,107 @@ struct ToolsView: View {
 
     /// Web search is enabled iff the `web_search` tool isn't in the disabled set.
     private var webSearchOn: Bool { !settings.disabledBuiltInTools.contains(ToolID.webSearch.rawValue) }
+    private var imageGenOn: Bool { !settings.disabledBuiltInTools.contains(ToolID.generateImage.rawValue) }
+
+    // MARK: Image generation
+
+    private var imageGenerationSection: some View {
+        section("Image generation", icon: "photo.badge.plus") {
+            Picker("Image source", selection: $settings.imageGenBackendKind) {
+                Text("MCP tool").tag(ImageGenerationBackendKind.mcp)
+                Text("Cloud model").tag(ImageGenerationBackendKind.cloudModel)
+            }
+            .pickerStyle(.segmented)
+            .disabled(!imageGenOn)
+            .opacity(imageGenOn ? 1 : 0.5)
+
+            Divider().background(Theme.hairline)
+
+            if settings.imageGenBackendKind == .mcp {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("MCP tool (mcpname.tool_name)")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textPrimary)
+                    TextField("e.g. banana.generate", text: $settings.imageGenMCPTool)
+                        .textFieldStyle(.plain)
+                        .studioField()
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                }
+                .disabled(!imageGenOn)
+                .opacity(imageGenOn ? 1 : 0.5)
+
+                Text("Enter the MCP server display name followed by a dot and the tool name.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                if settings.onlineServices.isEmpty {
+                    Text("No online services configured. Add one in Settings → Online Services.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(spacing: Theme.Space.sm) {
+                        Text("Service")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        Menu {
+                            ForEach(settings.onlineServices) { service in
+                                Button {
+                                    settings.imageGenOnlineServiceID = service.id
+                                } label: {
+                                    if settings.imageGenOnlineServiceID == service.id {
+                                        Label(serviceLabel(service), systemImage: "checkmark")
+                                    } else {
+                                        Text(serviceLabel(service))
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(currentImageGenCloudServiceLabel)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.accent)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textTertiary)
+                            }
+                        }
+                    }
+                    .disabled(!imageGenOn)
+                    .opacity(imageGenOn ? 1 : 0.5)
+
+                    Divider().background(Theme.hairline)
+
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        Text("API protocol")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.textPrimary)
+                        Picker("API protocol", selection: $settings.imageGenCloudProtocol) {
+                            Text("Images API").tag(ImageGenerationCloudProtocol.imagesAPI)
+                            Text("Chat / Responses").tag(ImageGenerationCloudProtocol.chatAPI)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .disabled(!imageGenOn)
+                    .opacity(imageGenOn ? 1 : 0.5)
+                }
+            }
+        }
+    }
+
+    private var currentImageGenCloudServiceLabel: String {
+        if let current = settings.imageGenOnlineService {
+            return serviceLabel(current)
+        }
+        return "Select service"
+    }
 
     private var searchFootnote: String {
         guard webSearchOn else {
@@ -404,6 +506,9 @@ struct BuiltInToolRow: Identifiable {
         .init(id: "web_search", title: "Web search",
               subtitle: "Search the live web. Uses the network and adds another model pass.",
               icon: "magnifyingglass", toolIDs: [.webSearch]),
+        .init(id: "generate_image", title: "Image generation",
+              subtitle: "Generate images via a configured MCP tool or cloud model.",
+              icon: "photo.badge.plus", toolIDs: [.generateImage]),
         .init(id: "fetch_webpage", title: "Webpage reader",
               subtitle: "Open a link and read its main text over the network.",
               icon: "doc.text.magnifyingglass", toolIDs: [.fetchWebpage]),

@@ -329,6 +329,15 @@ public struct DeterministicToolSelector: Sendable {
                 score += 300
             }
         }
+        if ["generate_image"].contains(name) {
+            let imageKeywords = [
+                "画", "生图", "生成图片", "画一张", "画个", "作画", "绘图", "插画", "海报",
+                "draw", "paint", "generate image", "create image", "illustration", "image"
+            ]
+            if imageKeywords.contains(where: { lower.contains($0) }) {
+                score += 300
+            }
+        }
         if ["reminder_task_tool", "reminders"].contains(name) {
             if ["提醒", "备忘", "别忘", "待办"].contains(where: { lower.contains($0) }) {
                 score += 300

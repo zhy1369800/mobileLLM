@@ -49,6 +49,8 @@ public struct AgentRunRequestSnapshot: Sendable {
     public let webSearchDestinations: [ExternalDestination]
     /// Optional online service id for cloud-backed web_search (nil = built-in search engines).
     public let webSearchOnlineServiceID: String?
+    /// Authorized destination for `generate_image` (either MCP server or online cloud service).
+    public let imageGenDestinations: [ExternalDestination]
     /// The conversation-persistent tool policy (spec §14). App assembly snapshots the conversation's
     /// materialized policy; the runtime freezes it with the run.
     public let toolPolicy: ConversationToolPolicy?
@@ -110,6 +112,7 @@ public struct AgentRunRequestSnapshot: Sendable {
         mcpToolDescriptors: [AgentToolDescriptor],
         webSearchDestinations: [ExternalDestination],
         webSearchOnlineServiceID: String? = nil,
+        imageGenDestinations: [ExternalDestination] = [],
         toolPolicy: ConversationToolPolicy?,
         onlineModelEnabled: Bool,
         onlineModelID: String?,
@@ -154,6 +157,7 @@ public struct AgentRunRequestSnapshot: Sendable {
         self.mcpToolDescriptors = mcpToolDescriptors
         self.webSearchDestinations = webSearchDestinations
         self.webSearchOnlineServiceID = webSearchOnlineServiceID
+        self.imageGenDestinations = imageGenDestinations
         self.toolPolicy = toolPolicy
         self.onlineModelEnabled = onlineModelEnabled
         self.onlineModelID = onlineModelID
@@ -210,6 +214,7 @@ extension AgentRunRequestSnapshot {
             mcpToolDescriptors: mcpToolDescriptors,
             webSearchDestinations: webSearchDestinations,
             webSearchOnlineServiceID: webSearchOnlineServiceID,
+            imageGenDestinations: imageGenDestinations,
             // Candidate/repair generation is a pure source-compilation pass. When its caller turns
             // tools off, discard the conversation policy too; otherwise the frozen manifest could
             // still advertise policy entries from the parent even though its catalog is empty.
@@ -600,7 +605,7 @@ struct AppFrozenInputBuilder: Sendable {
             .networkRead, .localRead, .localWrite, .unknownExternal,
             Self.workflowDelegationCapability,
         ])
-        var ceilingDestinations = snapshot.webSearchDestinations
+        var ceilingDestinations = snapshot.webSearchDestinations + snapshot.imageGenDestinations
         if snapshot.memorySeamAvailable {
             ceilingDestinations.append(try ExternalDestination(
                 kind: .privateDataStore,
@@ -609,6 +614,7 @@ struct AppFrozenInputBuilder: Sendable {
         }
         var ceilingDataCategories = [
             try AgentDataCategory(rawValue: "web.search"),
+            try AgentDataCategory(rawValue: "image.generate"),
             try AgentDataCategory(rawValue: "user.memory"),
             try AgentDataCategory(rawValue: "mcp.call"),
         ]

@@ -165,6 +165,18 @@ struct AppAgentArtifactResolver: Sendable {
                             conversationID: snapshot.conversationID
                         ))
                     }
+                case let .localImage(fileName):
+                    if let fileURL = MarkdownImageDiskStore.imagesDirectory?.appendingPathComponent(fileName),
+                       let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+                        let ext = MarkdownImageDiskStore.extFor(data: data)
+                        let mime = ext == "jpg" ? "image/jpeg" : "image/\(ext)"
+                        references.append(try await commitData(
+                            data,
+                            mimeType: mime,
+                            semanticType: "generated-image",
+                            conversationID: snapshot.conversationID
+                        ))
+                    }
                 }
             }
             if !references.isEmpty { return references }
@@ -848,7 +860,8 @@ public final class AgentRuntimeAssembly {
         mcpDiscovery: MCPDiscoveryCache = MCPDiscoveryCache(),
         session: URLSession = .shared,
         onlineConfiguration: @escaping @Sendable (AgentModelSelection) -> ResponsesAPIConfiguration? = { _ in nil },
-        remoteWebSearchBackend: (@Sendable () async -> RemoteWebSearchBackend?)? = nil
+        remoteWebSearchBackend: (@Sendable () async -> RemoteWebSearchBackend?)? = nil,
+        imageGenerationBackend: (@Sendable () async -> ImageGenerationBackend?)? = nil
     ) throws {
         let fileManager = FileManager.default
         let support = conversationDirectory.appending(component: "agent")
@@ -974,7 +987,8 @@ public final class AgentRuntimeAssembly {
             shortcutExecutor: shortcutExecutor,
             mcpCache: mcpDiscovery,
             session: session,
-            remoteWebSearchBackend: remoteWebSearchBackend
+            remoteWebSearchBackend: remoteWebSearchBackend,
+            imageGenerationBackend: imageGenerationBackend
         )
         frozenBuilder = AppFrozenInputBuilder(
             capabilityVersion: capabilityVersion

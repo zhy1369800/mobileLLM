@@ -60,7 +60,21 @@ public enum MarkdownImageSource: Equatable, Hashable {
             return nil
         }
 
-        // 4. Virtual App Sandbox Scheme (mobilellm://)
+        // 4. Generated / cached image scheme (mobilellm-image://<fileName>)
+        if trimmed.hasPrefix("mobilellm-image://") {
+            let rawName = String(trimmed.dropFirst("mobilellm-image://".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let cleanName = (rawName.components(separatedBy: "?").first ?? rawName)
+                .removingPercentEncoding ?? rawName
+            let fileName = (cleanName as NSString).lastPathComponent
+            if !fileName.isEmpty, fileName != ".", fileName != "..",
+               let dir = MarkdownImageDiskStore.imagesDirectory {
+                return .file(dir.appendingPathComponent(fileName))
+            }
+            return nil
+        }
+
+        // 5. Virtual App Sandbox Scheme (mobilellm://)
         if trimmed.hasPrefix("mobilellm://") {
             var rest = String(trimmed.dropFirst("mobilellm://".count))
             while rest.hasPrefix("/") {

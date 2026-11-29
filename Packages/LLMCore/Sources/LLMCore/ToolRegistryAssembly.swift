@@ -19,6 +19,7 @@ public enum ToolID: String, Sendable, Codable, Hashable, CaseIterable {
     case locationInfo         = "location_info_tool"
     case mapKit               = "map_kit_tool"
     case shortcutAutomation   = "shortcut_automation_tool"
+    case generateImage        = "generate_image"
 }
 
 /// Which built-in tools to assemble and how to configure them. `enabled` is the UI-persisted toggle set;

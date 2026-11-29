@@ -195,6 +195,7 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
     public enum ExtractedMarkdownImage: Sendable, Equatable {
         case base64(data: Data, mimeType: String)
         case remote(URL)
+        case localImage(fileName: String)
     }
 
     private static let inlineBase64ImageRegex = try! NSRegularExpression(
@@ -203,7 +204,7 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
     )
 
     private static let markdownImageTargetRegex = try! NSRegularExpression(
-        pattern: #"!\[[^\]]*\]\((data:(image\/[a-zA-Z0-9.+-]+|application\/octet-stream);base64,([A-Za-z0-9+/=]+)|https?:\/\/[^\s\)]+)\)"#,
+        pattern: #"!\[[^\]]*\]\((data:(image\/[a-zA-Z0-9.+-]+|application\/octet-stream);base64,([A-Za-z0-9+/=]+)|https?:\/\/[^\s\)]+|mobilellm-image:\/\/[^\s\)]+)\)"#,
         options: []
     )
 
@@ -241,6 +242,13 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
                     : ""
                 if let data = Data(base64Encoded: base64), !data.isEmpty {
                     results.append(.base64(data: data, mimeType: mimeType))
+                }
+            } else if target.hasPrefix("mobilellm-image://") {
+                let rawName = String(target.dropFirst("mobilellm-image://".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let fileName = (rawName as NSString).lastPathComponent
+                if !fileName.isEmpty, fileName != ".", fileName != ".." {
+                    results.append(.localImage(fileName: fileName))
                 }
             } else if let url = URL(string: target) {
                 results.append(.remote(url))

@@ -8,6 +8,16 @@ import LLMCore
 import UIKit
 #endif
 
+public enum ImageGenerationBackendKind: String, Codable, Sendable, CaseIterable {
+    case mcp
+    case cloudModel
+}
+
+public enum ImageGenerationCloudProtocol: String, Codable, Sendable, CaseIterable {
+    case imagesAPI
+    case chatAPI
+}
+
 /// Thread-safe configuration mirror for `LoggingEngine` that can be read across concurrency boundaries.
 public final class LoggingConfiguration: @unchecked Sendable {
     private let lock = NSLock()
@@ -241,6 +251,15 @@ public final class AppSettings {
     /// goes through the agent runtime's data-egress approval like any other online call.
     public var webSearchOnlineServiceID: String? { didSet { persist() } }
 
+    /// Where `generate_image` runs: `.mcp` (via `mcpname.tool_name`) or `.cloudModel` (via an online service).
+    public var imageGenBackendKind: ImageGenerationBackendKind { didSet { persist() } }
+    /// Configured MCP tool in `mcpname.tool_name` format (matches MCP server display name).
+    public var imageGenMCPTool: String { didSet { persist() } }
+    /// Selected online service id when `imageGenBackendKind == .cloudModel`.
+    public var imageGenOnlineServiceID: String? { didSet { persist() } }
+    /// Wire protocol used by the selected cloud image generation service.
+    public var imageGenCloudProtocol: ImageGenerationCloudProtocol { didSet { persist() } }
+
     // MARK: Download & Mirror
     /// Whether to use domestic mirror (hf-mirror.com) for Hugging Face downloads and community queries.
     public var useHuggingFaceMirror: Bool {
@@ -389,6 +408,7 @@ public final class AppSettings {
         onlineServices.removeAll { $0.id == id }
         // A deleted service must not leave web search pointing at nothing; revert visibly to built-in.
         if webSearchOnlineServiceID == id { webSearchOnlineServiceID = nil }
+        if imageGenOnlineServiceID == id { imageGenOnlineServiceID = nil }
     }
 
     private func modelID(of service: OnlineService) -> String {
@@ -587,6 +607,10 @@ public final class AppSettings {
         }
         searchEngines = loadedEngines
         webSearchOnlineServiceID = snap?.webSearchOnlineServiceID
+        imageGenBackendKind = snap?.imageGenBackendKind ?? .mcp
+        imageGenMCPTool = snap?.imageGenMCPTool ?? ""
+        imageGenOnlineServiceID = snap?.imageGenOnlineServiceID
+        imageGenCloudProtocol = snap?.imageGenCloudProtocol ?? .imagesAPI
         if let services = snap?.onlineServices, !services.isEmpty {
             onlineServices = services
         } else if snap?.openAIBaseURL != nil || snap?.openAIModelID != nil
@@ -747,6 +771,11 @@ public final class AppSettings {
         return onlineServices.first { $0.id == id }
     }
 
+    public var imageGenOnlineService: OnlineService? {
+        guard let id = imageGenOnlineServiceID else { return nil }
+        return onlineServices.first { $0.id == id }
+    }
+
     /// Whether the model may use what it remembers about the user — the one gate the prompt injector, the
     /// memory screen, and the tools all read, written by both the Manage-tools "Memory" switch and the
     /// Memory screen's own. Keyed on `recall` because reading memory is what it authorizes: the
@@ -814,6 +843,10 @@ public final class AppSettings {
         var disabledBuiltInTools: Set<String>? = nil
         var searchEngines: [SearchEngine]? = nil
         var webSearchOnlineServiceID: String? = nil
+        var imageGenBackendKind: ImageGenerationBackendKind? = nil
+        var imageGenMCPTool: String? = nil
+        var imageGenOnlineServiceID: String? = nil
+        var imageGenCloudProtocol: ImageGenerationCloudProtocol? = nil
         var openAIBaseURL: String? = nil
         var openAIModelID: String? = nil
         var openAIOnlineEnabled: Bool? = nil
@@ -882,6 +915,10 @@ public final class AppSettings {
                             mcpServers: scrubbed, mcpTokenMarkers: markers,
                             disabledBuiltInTools: disabledBuiltInTools, searchEngines: searchEngines,
                             webSearchOnlineServiceID: webSearchOnlineServiceID,
+                            imageGenBackendKind: imageGenBackendKind,
+                            imageGenMCPTool: imageGenMCPTool,
+                            imageGenOnlineServiceID: imageGenOnlineServiceID,
+                            imageGenCloudProtocol: imageGenCloudProtocol,
                             openAIBaseURL: defaultService?.baseURL,
                             openAIModelID: defaultService?.modelID,
                             openAIOnlineEnabled: defaultService?.isEnabled ?? false,
@@ -954,6 +991,10 @@ public final class AppSettings {
         disabledBuiltInTools = Self.defaultDisabledBuiltInTools
         searchEngines = [.duckduckgo, .bing, .brave, .yahoo, .marginalia]
         webSearchOnlineServiceID = nil
+        imageGenBackendKind = .mcp
+        imageGenMCPTool = ""
+        imageGenOnlineServiceID = nil
+        imageGenCloudProtocol = .imagesAPI
         temperature = 0.7
         topP = 0.95
         topK = 40

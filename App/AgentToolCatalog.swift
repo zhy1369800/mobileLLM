@@ -29,7 +29,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         mcpDescriptors: [AgentToolDescriptor] = [],
         trustRevision: String = "builtin.v1"
     ) throws -> ToolCatalogSnapshot {
-        let builtIns = ToolRegistry.standard.tools
+        let builtIns = ToolRegistry.standard.tools + [ImageGenerationTool()]
         var descriptors: [AgentToolDescriptor] = []
         var unavailable: [UnavailableTool] = []
         for tool in builtIns {
@@ -167,7 +167,8 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         shortcutExecutor: (any ShortcutAutomationExecuting)? = nil,
         mcpCache: MCPDiscoveryCache,
         session: URLSession = .shared,
-        remoteWebSearchBackend: (@Sendable () async -> RemoteWebSearchBackend?)? = nil
+        remoteWebSearchBackend: (@Sendable () async -> RemoteWebSearchBackend?)? = nil,
+        imageGenerationBackend: (@Sendable () async -> ImageGenerationBackend?)? = nil
     ) throws {
         let enabled = Set(enabledToolNames)
         var adapters: [AgentToolDescriptorID: any ToolV2] = [:]
@@ -193,6 +194,13 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
                 tool: WebSearchTool(session: session),
                 trustRevision: "builtin.v1",
                 remoteBackend: remoteWebSearchBackend
+            ))
+        }
+        if enabled.contains("generate_image") {
+            try register(AppImageGenerationToolAdapter(
+                tool: ImageGenerationTool(),
+                trustRevision: "builtin.v1",
+                backendProvider: imageGenerationBackend
             ))
         }
         if enabled.contains("wikipedia") {
@@ -296,6 +304,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
     private static func effects(for name: String) -> [AgentEffect] {
         switch name {
         case "web_search": [.networkRead]
+        case "generate_image": [.networkRead]
         case "wikipedia", "fetch_webpage": [.networkRead]
         case "remember": [.localWrite]
         case "recall": [.localRead]
@@ -313,12 +322,13 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
 
     private static func idempotency(for name: String) -> ExternalIdempotency {
         // A write tool cannot declare pure-read idempotency (descriptor semantics validation).
-        name == "remember" || name == "calendar_event_tool" || name == "reminder_task_tool" || name == "shortcut_automation_tool"
+        name == "remember" || name == "calendar_event_tool" || name == "reminder_task_tool" || name == "shortcut_automation_tool" || name == "generate_image"
             ? .nonIdempotent : .pureRead
     }
 
     private static func timeoutMilliseconds(for name: String) -> UInt64 {
         switch name {
+        case "generate_image": 90_000
         case "web_search", "wikipedia", "fetch_webpage", "shortcut_automation_tool": 30_000
         case "map_kit_tool": 25_000
         case "location_info_tool": 15_000

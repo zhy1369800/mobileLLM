@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import Foundation
+import LLMCore
 
 /// Wire dialect of an OpenAI-compatible endpoint.
 public enum OnlineWireDialect: Equatable, Sendable {
@@ -40,9 +41,11 @@ public struct OnlineCompletionClient: Sendable {
     public struct Message: Sendable, Equatable {
         public let role: String
         public let content: String
-        public init(role: String, content: String) {
+        public let imageURL: String?
+        public init(role: String, content: String, imageURL: String? = nil) {
             self.role = role
             self.content = content
+            self.imageURL = imageURL
         }
     }
 
@@ -78,7 +81,25 @@ public struct OnlineCompletionClient: Sendable {
               let model = service.modelID, !model.isEmpty
         else { throw OnlineCompletionError.invalidConfiguration }
 
-        let payload = messages.map { ["role": $0.role, "content": $0.content] }
+        let payload: [[String: Any]] = messages.map { msg in
+            guard let img = msg.imageURL, !img.isEmpty else {
+                return ["role": msg.role, "content": msg.content]
+            }
+            let partType = msg.role == "assistant" ? "output_text" : "input_text"
+            return ["role": msg.role, "content": [
+                ["type": partType, "text": msg.content],
+                ["type": "input_image", "image_url": img],
+            ]]
+        }
+        let chatPayload: [[String: Any]] = messages.map { msg in
+            guard let img = msg.imageURL, !img.isEmpty else {
+                return ["role": msg.role, "content": msg.content]
+            }
+            return ["role": msg.role, "content": [
+                ["type": "text", "text": msg.content],
+                ["type": "image_url", "image_url": ["url": img]],
+            ]]
+        }
 
         func makeRequest(_ dialect: OnlineWireDialect) throws -> URLRequest {
             let suffix = dialect == .chatCompletions ? "/chat/completions" : "/responses"
@@ -95,7 +116,7 @@ public struct OnlineCompletionClient: Sendable {
             let body: [String: Any] = dialect == .responses
                 ? ["model": model, "input": payload, "temperature": temperature,
                    "max_output_tokens": maxOutputTokens]
-                : ["model": model, "messages": payload, "temperature": temperature,
+                : ["model": model, "messages": chatPayload, "temperature": temperature,
                    "max_tokens": maxOutputTokens]
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             return request
@@ -169,5 +190,149 @@ public struct OnlineCompletionClient: Sendable {
               let message = first["message"] as? [String: Any],
               let content = message["content"] as? String else { return nil }
         return content
+    }
+
+    public enum GeneratedImagePayload: Sendable, Equatable {
+        case base64(Data)
+        case remoteURL(URL)
+    }
+
+    /// Generates an image via the configured online service using either OpenAI Images API
+    /// (`/images/generations`) or the chat/responses completion endpoint.
+    public func generateImage(
+        service: OnlineService,
+        apiKey: String,
+        arguments: ImageGenerationArguments,
+        cloudProtocol: ImageGenerationCloudProtocol,
+        timeout: TimeInterval = 90
+    ) async throws -> GeneratedImagePayload {
+        switch cloudProtocol {
+        case .imagesAPI:
+            return try await generateViaImagesAPI(
+                service: service,
+                apiKey: apiKey,
+                arguments: arguments,
+                timeout: timeout
+            )
+        case .chatAPI:
+            let resolvedImageURL = Self.resolveWireImageURL(arguments.imageURL)
+            let prompt = "Generate an image for the following description and return the image:\n"
+                + "\(arguments.prompt)\n"
+                + "(Requested size: \(arguments.width)x\(arguments.height))"
+            let reply = try await complete(
+                service: service,
+                apiKey: apiKey,
+                messages: [Message(role: "user", content: prompt, imageURL: resolvedImageURL)],
+                temperature: 0.7,
+                maxOutputTokens: 4096,
+                timeout: timeout
+            )
+            if let payload = Self.extractImagePayload(fromText: reply) {
+                return payload
+            }
+            throw OnlineCompletionError.unusableResponse
+        }
+    }
+
+    public static func resolveWireImageURL(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if raw.hasPrefix("mobilellm-image://") {
+            let cleanName = String(raw.dropFirst("mobilellm-image://".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let fileName = (cleanName as NSString).lastPathComponent
+            if !fileName.isEmpty, fileName != ".", fileName != "..",
+               let fileURL = MarkdownImageDiskStore.imagesDirectory?.appendingPathComponent(fileName),
+               let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+                let ext = MarkdownImageDiskStore.extFor(data: data)
+                let mime = ext == "jpg" ? "image/jpeg" : "image/\(ext)"
+                return "data:\(mime);base64,\(data.base64EncodedString())"
+            }
+            return nil
+        }
+        return raw
+    }
+
+    private func generateViaImagesAPI(
+        service: OnlineService,
+        apiKey: String,
+        arguments: ImageGenerationArguments,
+        timeout: TimeInterval
+    ) async throws -> GeneratedImagePayload {
+        guard let base = Self.requestBase(for: service),
+              let model = service.modelID, !model.isEmpty,
+              let url = URL(string: base.raw + "/images/generations")
+        else { throw OnlineCompletionError.invalidConfiguration }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        request.timeoutInterval = timeout
+        var body: [String: Any] = [
+            "model": model,
+            "prompt": arguments.prompt,
+            "size": "\(arguments.width)x\(arguments.height)",
+            "n": 1,
+        ]
+        if let resolvedImageURL = Self.resolveWireImageURL(arguments.imageURL) {
+            body["image_url"] = resolvedImageURL
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw OnlineCompletionError.unusableResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw OnlineCompletionError.badStatus(http.statusCode)
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let items = json["data"] as? [[String: Any]],
+           let first = items.first {
+            if let b64 = first["b64_json"] as? String,
+               let decoded = Data(base64Encoded: b64), !decoded.isEmpty {
+                return .base64(decoded)
+            }
+            if let urlStr = first["url"] as? String {
+                if urlStr.hasPrefix("data:image/"),
+                   let payload = Self.extractImagePayload(fromText: urlStr) {
+                    return payload
+                }
+                if let remoteURL = URL(string: urlStr) {
+                    return .remoteURL(remoteURL)
+                }
+            }
+        }
+        throw OnlineCompletionError.unusableResponse
+    }
+
+    /// Extracts base64 image data or an HTTP(S) image URL from markdown or raw model text.
+    public static func extractImagePayload(fromText text: String) -> GeneratedImagePayload? {
+        for item in MobileLLMUI.Message.extractedMarkdownImages(from: text) {
+            switch item {
+            case let .base64(data, _):
+                return .base64(data)
+            case let .remote(url):
+                return .remoteURL(url)
+            }
+        }
+        if let range = text.range(of: #"data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+"#, options: .regularExpression) {
+            let dataURI = String(text[range])
+            if let comma = dataURI.firstIndex(of: ",") {
+                let b64 = String(dataURI[dataURI.index(after: comma)...])
+                if let data = Data(base64Encoded: b64), !data.isEmpty {
+                    return .base64(data)
+                }
+            }
+        }
+        if let range = text.range(of: #"https?:\/\/[^\s\)\"'>]+"#, options: .regularExpression),
+           let url = URL(string: String(text[range])) {
+            return .remoteURL(url)
+        }
+        return nil
     }
 }

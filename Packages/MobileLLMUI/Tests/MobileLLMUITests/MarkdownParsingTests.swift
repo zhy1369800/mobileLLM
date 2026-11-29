@@ -455,6 +455,23 @@ final class MarkdownParsingTests: XCTestCase {
         XCTAssertTrue(url.path.hasSuffix("upload/chart.png"), "Resolved file URL should end with sandbox relative path")
     }
 
+    func testMobileLLMImageSchemeParsesAndExtractsForReplay() {
+        let md = "![Generated](mobilellm-image://img_abcd1234.png)"
+        let blocks = MarkdownBlock.parse(md)
+        XCTAssertEqual(blocks.count, 1)
+        guard case let .image(source, alt) = blocks[0].kind else {
+            return XCTFail("Expected image block for mobilellm-image:// scheme")
+        }
+        XCTAssertEqual(alt, "Generated")
+        guard case let .file(url) = source else {
+            return XCTFail("Expected .file source for mobilellm-image:// scheme")
+        }
+        XCTAssertTrue(url.path.hasSuffix("images/img_abcd1234.png"))
+
+        let extracted = Message.extractedMarkdownImages(from: md)
+        XCTAssertEqual(extracted, [.localImage(fileName: "img_abcd1234.png")])
+    }
+
     func testRemoteImageParses() {
         let md = "![Cat](https://example.com/cat.png)"
         let blocks = MarkdownBlock.parse(md)

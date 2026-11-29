@@ -700,6 +700,92 @@ struct MobileLLMApp: App {
                                 )
                             }
                         }
+                    },
+                    imageGenerationBackend: { [weak container] in
+                        await MainActor.run {
+                            guard let container else { return nil }
+                            let settings = container.settings
+                            let formatOutput: @Sendable (OnlineCompletionClient.GeneratedImagePayload) -> String = { payload in
+                                switch payload {
+                                case .base64(let data):
+                                    if let saved = MarkdownImageDiskStore.persistBase64(data: data) {
+                                        return "Image generated successfully.\n\n![Generated image](mobilellm-image://\(saved.lastPathComponent))"
+                                    }
+                                    return "Image generated successfully."
+                                case .remoteURL(let url):
+                                    return "Image generated successfully.\n\n![Generated image](\(url.absoluteString))"
+                                }
+                            }
+                            switch settings.imageGenBackendKind {
+                            case .mcp:
+                                guard let parsed = ImageGenerationBackend.parseMCPToolSpec(settings.imageGenMCPTool),
+                                      let server = settings.mcpServers.first(where: {
+                                          $0.isEnabled && $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                                              .caseInsensitiveCompare(parsed.serverName) == .orderedSame
+                                      }),
+                                      let destination = try? ExternalDestination(
+                                          kind: .mcpServer,
+                                          normalizedIdentity: server.id.uuidString
+                                      )
+                                else { return nil }
+                                let spec = container.mcpDiscovery.specs(serverStableID: server.id).first(where: {
+                                    $0.name == parsed.toolName
+                                })
+                                return ImageGenerationBackend(destination: destination) { args in
+                                    let resolvedArgs = ImageGenerationArguments(
+                                        prompt: args.prompt,
+                                        width: args.width,
+                                        height: args.height,
+                                        numInferenceSteps: args.numInferenceSteps,
+                                        seed: args.seed,
+                                        randomizeSeed: args.randomizeSeed,
+                                        imageURL: OnlineCompletionClient.resolveWireImageURL(args.imageURL)
+                                    )
+                                    let payloadDict = ImageGenerationBackend.adaptMCPImageArguments(
+                                        resolvedArgs,
+                                        schemaJSON: spec?.inputSchemaJSON
+                                    )
+                                    let data = try JSONSerialization.data(withJSONObject: payloadDict)
+                                    let argsJSON = String(data: data, encoding: .utf8) ?? "{}"
+                                    let raw = try await MCPClient(server: server).call(
+                                        name: parsed.toolName,
+                                        argumentsJSON: argsJSON
+                                    )
+                                    if let extracted = OnlineCompletionClient.extractImagePayload(fromText: raw) {
+                                        return formatOutput(extracted)
+                                    }
+                                    return raw
+                                }
+                            case .cloudModel:
+                                guard let service = settings.imageGenOnlineService,
+                                      let url = URL(string: service.baseURL),
+                                      let destination = try? AppToolV2Support.hostOnlyDestination(url)
+                                else { return nil }
+                                let credentials = container.openAICredentials
+                                let cloudProtocol = settings.imageGenCloudProtocol
+                                let imageClient = webSearchClient
+                                return ImageGenerationBackend(destination: destination) { args in
+                                    guard let apiKey = try credentials.loadAPIKey(serviceID: service.id),
+                                          !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                        throw NSError(
+                                            domain: "mobileLLM.imageGeneration",
+                                            code: 1,
+                                            userInfo: [
+                                                NSLocalizedDescriptionKey:
+                                                    "Missing API key for image generation service '\(service.name)'."
+                                            ]
+                                        )
+                                    }
+                                    let payload = try await imageClient.generateImage(
+                                        service: service,
+                                        apiKey: apiKey,
+                                        arguments: args,
+                                        cloudProtocol: cloudProtocol
+                                    )
+                                    return formatOutput(payload)
+                                }
+                            }
+                        }
                     }
                 )
                 container.attachAgentRuns(assembly.runStore)
@@ -1265,6 +1351,29 @@ func makeAgentSnapshot(
         webSearchOnlineServiceID: localToolNames.contains("web_search")
             ? container.settings.webSearchOnlineServiceID
             : nil,
+        imageGenDestinations: {
+            guard toolsEnabled, localToolNames.contains("generate_image") else { return [] }
+            switch container.settings.imageGenBackendKind {
+            case .mcp:
+                guard let parsed = ImageGenerationBackend.parseMCPToolSpec(container.settings.imageGenMCPTool),
+                      let server = container.settings.mcpServers.first(where: {
+                          $0.isEnabled && $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                              .caseInsensitiveCompare(parsed.serverName) == .orderedSame
+                      }),
+                      let destination = try? ExternalDestination(
+                          kind: .mcpServer,
+                          normalizedIdentity: server.id.uuidString
+                      )
+                else { return [] }
+                return [destination]
+            case .cloudModel:
+                guard let service = container.settings.imageGenOnlineService,
+                      let url = URL(string: service.baseURL),
+                      let destination = try? AppToolV2Support.hostOnlyDestination(url)
+                else { return [] }
+                return [destination]
+            }
+        }(),
         toolPolicy: effectiveToolPolicy,
         onlineModelEnabled: onlineParts != nil,
         onlineModelID: onlineModelID,

@@ -613,4 +613,32 @@ final class SettingsPersistenceTests: XCTestCase {
         XCTAssertTrue(reloaded.showVoiceSubtitles)
         XCTAssertTrue(reloaded.autoFollowVoiceSubtitles)
     }
+
+    func testImageGenerationSettingsRoundTripAndServiceDeletion() {
+        let settings = AppSettings(defaults: defaults, keychain: nil)
+        XCTAssertEqual(settings.imageGenBackendKind, .mcp)
+        XCTAssertEqual(settings.imageGenMCPTool, "")
+        XCTAssertNil(settings.imageGenOnlineServiceID)
+        XCTAssertEqual(settings.imageGenCloudProtocol, .imagesAPI)
+
+        settings.upsertOnlineService(OnlineService(
+            id: "svc-img",
+            name: "Image Gateway",
+            baseURL: "https://api.example.com/v1",
+            modelID: "gpt-image-1"
+        ))
+        settings.imageGenBackendKind = .cloudModel
+        settings.imageGenMCPTool = "banana.generate"
+        settings.imageGenOnlineServiceID = "svc-img"
+        settings.imageGenCloudProtocol = .chatAPI
+
+        let reloaded = AppSettings(defaults: defaults, keychain: nil)
+        XCTAssertEqual(reloaded.imageGenBackendKind, .cloudModel)
+        XCTAssertEqual(reloaded.imageGenMCPTool, "banana.generate")
+        XCTAssertEqual(reloaded.imageGenOnlineServiceID, "svc-img")
+        XCTAssertEqual(reloaded.imageGenCloudProtocol, .chatAPI)
+
+        reloaded.removeOnlineService(id: "svc-img")
+        XCTAssertNil(reloaded.imageGenOnlineServiceID)
+    }
 }
