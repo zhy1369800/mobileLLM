@@ -72,7 +72,8 @@ public enum MediaAttachmentExtractor {
     public static func extract(
         from url: URL,
         maxCharacters: Int,
-        extractVideoKeyframes: Bool
+        extractVideoKeyframes: Bool,
+        localeIdentifier: String? = nil
     ) async throws -> ExtractedMedia {
         let fileName = url.lastPathComponent
         let ext = url.pathExtension.lowercased()
@@ -91,7 +92,7 @@ public enum MediaAttachmentExtractor {
             try Task.checkCancellation()
             let durationSeconds = await loadDurationSeconds(from: stagedURL)
             try Task.checkCancellation()
-            let speechResult = await transcribeSpeech(from: stagedURL)
+            let speechResult = await transcribeSpeech(from: stagedURL, localeIdentifier: localeIdentifier)
             try Task.checkCancellation()
 
             var derivedImages: [(id: UUID, data: Data)] = []
@@ -211,7 +212,9 @@ public enum MediaAttachmentExtractor {
         let trimmedTranscript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let body: String
         if !trimmedTranscript.isEmpty {
-            let sectionTitle = isAudio ? "Transcript" : "Audio track transcript"
+            let sectionTitle = isAudio
+                ? "Auto-transcript (reference only; prefer raw audio if attached)"
+                : "Auto-transcript of audio track (reference only; prefer raw video if attached)"
             let suffix = timedOut
                 ? "\n[... Transcript timed out at \(transcriptionTimeoutSeconds)s; partial transcript shown ...]"
                 : ""
@@ -302,11 +305,17 @@ public enum MediaAttachmentExtractor {
     }
     #endif
 
-    private static func transcribeSpeech(from url: URL) async -> (text: String?, timedOut: Bool) {
+    private static func transcribeSpeech(
+        from url: URL,
+        localeIdentifier: String?
+    ) async -> (text: String?, timedOut: Bool) {
         #if canImport(Speech)
         let status = await ensureSpeechAuthorization()
         guard status == .authorized else { return (nil, false) }
-        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else { return (nil, false) }
+        let recognizer = localeIdentifier
+            .flatMap { SFSpeechRecognizer(locale: Locale(identifier: $0)) }
+            ?? SFSpeechRecognizer()
+        guard let recognizer, recognizer.isAvailable else { return (nil, false) }
 
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.shouldReportPartialResults = true

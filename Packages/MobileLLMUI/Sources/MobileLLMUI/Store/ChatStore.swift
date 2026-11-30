@@ -895,6 +895,7 @@ public final class ChatStore {
             return
         }
 
+        let speechLocale = self.dictationLocale
         mediaExtractionTask?.cancel()
         isProcessingAttachments = true
         mediaExtractionTask = Task { [weak self] in
@@ -936,7 +937,8 @@ public final class ChatStore {
                     let result = try await MediaAttachmentExtractor.extract(
                         from: url,
                         maxCharacters: maxChars,
-                        extractVideoKeyframes: true
+                        extractVideoKeyframes: true,
+                        localeIdentifier: speechLocale
                     )
                     if Task.isCancelled {
                         try? FileManager.default.removeItem(at: result.stagedFileURL)

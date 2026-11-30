@@ -283,6 +283,7 @@ public enum DocumentTextExtractor {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
         request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         do {
