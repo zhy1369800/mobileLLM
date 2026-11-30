@@ -181,13 +181,8 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
             flowSteps: flowStepsProvider(),
             cloneReference: cloneReference
         )
-        let result = try await runtime.synthesize(request)
+        let wavData = try await runtime.synthesizeWAV(request)
         try Task.checkCancellation()
-
-        let wavData = LocalTTSWAVEncoder.encodePCM16WAV(
-            samples: result.samples,
-            sampleRate: result.sampleRate
-        )
         guard !wavData.isEmpty else {
             throw LocalMLXTTSError.emptyAudio
         }

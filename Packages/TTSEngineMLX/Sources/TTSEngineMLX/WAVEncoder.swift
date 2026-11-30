@@ -13,47 +13,60 @@ public enum LocalTTSWAVEncoder {
         let bitsPerSample: UInt16 = 16
         let bytesPerSample = Int(bitsPerSample) / 8
         let dataSize = samples.count * bytesPerSample
-        let riffChunkSize = UInt32(36 + dataSize)
+        let totalBytes = 44 + dataSize
 
-        var data = Data(capacity: 44 + dataSize)
-        data.append(contentsOf: "RIFF".utf8)
-        appendUInt32(&data, riffChunkSize)
-        data.append(contentsOf: "WAVE".utf8)
+        var data = Data(count: totalBytes)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
 
-        data.append(contentsOf: "fmt ".utf8)
-        appendUInt32(&data, 16) // PCM fmt chunk size
-        appendUInt16(&data, 1)  // Linear PCM format
-        appendUInt16(&data, numChannels)
-        appendUInt32(&data, UInt32(sampleRate))
-        appendUInt32(&data, UInt32(sampleRate * Int(numChannels) * bytesPerSample))
-        appendUInt16(&data, numChannels * UInt16(bytesPerSample))
-        appendUInt16(&data, bitsPerSample)
+            writeASCII("RIFF", to: base, offset: 0)
+            writeLE(UInt32(36 + dataSize), to: base, offset: 4)
+            writeASCII("WAVE", to: base, offset: 8)
 
-        data.append(contentsOf: "data".utf8)
-        appendUInt32(&data, UInt32(dataSize))
+            writeASCII("fmt ", to: base, offset: 12)
+            writeLE(UInt32(16), to: base, offset: 16)
+            writeLE(UInt16(1), to: base, offset: 20)
+            writeLE(numChannels, to: base, offset: 22)
+            writeLE(UInt32(sampleRate), to: base, offset: 24)
+            writeLE(UInt32(sampleRate * Int(numChannels) * bytesPerSample), to: base, offset: 28)
+            writeLE(numChannels * UInt16(bytesPerSample), to: base, offset: 32)
+            writeLE(bitsPerSample, to: base, offset: 34)
 
-        for sample in samples {
-            let finite = sample.isFinite ? sample : 0
-            let clamped = max(-1.0 as Float, min(1.0 as Float, finite))
-            let scaled = (clamped * 32767.0).rounded()
-            let pcm = Int16(max(-32767.0, min(32767.0, scaled)))
-            appendInt16(&data, pcm)
+            writeASCII("data", to: base, offset: 36)
+            writeLE(UInt32(dataSize), to: base, offset: 40)
+
+            var dst = base.advanced(by: 44)
+            for sample in samples {
+                let finite = sample.isFinite ? sample : 0
+                let clamped = max(-1.0 as Float, min(1.0 as Float, finite))
+                let scaled = (clamped * 32767.0).rounded()
+                let pcm = Int16(max(-32767.0, min(32767.0, scaled)))
+                var le = pcm.littleEndian
+                withUnsafeBytes(of: &le) { src in
+                    if let srcBase = src.baseAddress {
+                        dst.copyMemory(from: srcBase, byteCount: 2)
+                    }
+                }
+                dst = dst.advanced(by: 2)
+            }
         }
         return data
     }
 
-    private static func appendUInt32(_ data: inout Data, _ value: UInt32) {
-        var le = value.littleEndian
-        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    private static func writeASCII(_ s: StaticString, to base: UnsafeMutableRawPointer, offset: Int) {
+        s.withUTF8Buffer { utf8 in
+            if let srcBase = utf8.baseAddress {
+                base.advanced(by: offset).copyMemory(from: srcBase, byteCount: utf8.count)
+            }
+        }
     }
 
-    private static func appendUInt16(_ data: inout Data, _ value: UInt16) {
+    private static func writeLE<T: FixedWidthInteger>(_ value: T, to base: UnsafeMutableRawPointer, offset: Int) {
         var le = value.littleEndian
-        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-    }
-
-    private static func appendInt16(_ data: inout Data, _ value: Int16) {
-        var le = value.littleEndian
-        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: &le) { src in
+            if let srcBase = src.baseAddress {
+                base.advanced(by: offset).copyMemory(from: srcBase, byteCount: MemoryLayout<T>.size)
+            }
+        }
     }
 }

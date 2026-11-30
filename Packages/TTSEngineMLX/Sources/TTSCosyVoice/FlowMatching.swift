@@ -80,8 +80,8 @@ public class ConditionalFlowMatching: Module {
     /// Set up compiled DiT forward passes for Metal kernel fusion.
     ///
     /// With shapeless=false, the compiled graph is traced once per input shape
-    /// and reused across all 10 ODE steps (shapes are identical each step).
-    /// Fuses ~330 Metal kernel dispatches (22 DiT layers) per forward pass.
+    /// and reused across all ODE steps (shapes are identical each step).
+    /// Compiled variants run maskless SDPA (no padding during generation).
     public func setupCompilation() {
         let decoderRef = decoder
 
@@ -89,7 +89,7 @@ public class ConditionalFlowMatching: Module {
             inputs: [decoderRef], outputs: [decoderRef], shapeless: false
         ) { inputs in
             let velocity = decoderRef(
-                inputs[0], mask: inputs[1], mu: inputs[2], t: inputs[3],
+                inputs[0], mask: nil, mu: inputs[1], t: inputs[2],
                 spks: nil, cond: nil)
             return [velocity]
         }
@@ -98,8 +98,8 @@ public class ConditionalFlowMatching: Module {
             inputs: [decoderRef], outputs: [decoderRef], shapeless: false
         ) { inputs in
             let velocity = decoderRef(
-                inputs[0], mask: inputs[1], mu: inputs[2], t: inputs[3],
-                spks: nil, cond: inputs[4])
+                inputs[0], mask: nil, mu: inputs[1], t: inputs[2],
+                spks: nil, cond: inputs[3])
             return [velocity]
         }
 
@@ -107,26 +107,28 @@ public class ConditionalFlowMatching: Module {
             inputs: [decoderRef], outputs: [decoderRef], shapeless: false
         ) { inputs in
             let velocity = decoderRef(
-                inputs[0], mask: inputs[1], mu: inputs[2], t: inputs[3],
-                spks: inputs[4], cond: inputs[5])
+                inputs[0], mask: nil, mu: inputs[1], t: inputs[2],
+                spks: inputs[3], cond: inputs[4])
             return [velocity]
         }
     }
 
-    /// Execute DiT forward pass (compiled when available, falls back to
-    /// uncompiled for the mixed spks-without-cond case).
+    /// Execute DiT forward pass (compiled maskless path when `mask == nil`,
+    /// falling back to uncompiled eager execution when an explicit mask is passed).
     private func executeDiTForward(
-        x: MLXArray, mask: MLXArray, mu: MLXArray, t: MLXArray,
+        x: MLXArray, mask: MLXArray?, mu: MLXArray, t: MLXArray,
         spks: MLXArray?, cond: MLXArray?
     ) -> MLXArray {
-        if let compiled = compiledDiTForward, spks == nil, cond == nil {
-            return compiled([x, mask, mu, t])[0]
-        }
-        if let compiled = compiledDiTForwardCondOnly, spks == nil, let cond {
-            return compiled([x, mask, mu, t, cond])[0]
-        }
-        if let compiled = compiledDiTForwardFull, let spks, let cond {
-            return compiled([x, mask, mu, t, spks, cond])[0]
+        if mask == nil {
+            if let compiled = compiledDiTForward, spks == nil, cond == nil {
+                return compiled([x, mu, t])[0]
+            }
+            if let compiled = compiledDiTForwardCondOnly, spks == nil, let cond {
+                return compiled([x, mu, t, cond])[0]
+            }
+            if let compiled = compiledDiTForwardFull, let spks, let cond {
+                return compiled([x, mu, t, spks, cond])[0]
+            }
         }
         return decoder(x, mask: mask, mu: mu, t: t, spks: spks, cond: cond)
     }
@@ -141,24 +143,23 @@ public class ConditionalFlowMatching: Module {
         let dtype = decoder.projOut.weight.dtype
         let melDim = config.dit.melDim
         let dummyX = MLXArray.zeros([2, melDim, 4]).asType(dtype)
-        let dummyMask = MLXArray.ones([2, 1, 4]).asType(dtype)
         let dummyMu = MLXArray.zeros([2, melDim, 4]).asType(dtype)
         let dummyT = MLXArray.zeros([2]).asType(dtype)
 
         let plain = executeDiTForward(
-            x: dummyX, mask: dummyMask, mu: dummyMu, t: dummyT,
+            x: dummyX, mask: nil, mu: dummyMu, t: dummyT,
             spks: nil, cond: nil)
         eval(plain)
 
         let dummyCond = MLXArray.zeros([2, melDim, 4]).asType(dtype)
         let condOnly = executeDiTForward(
-            x: dummyX, mask: dummyMask, mu: dummyMu, t: dummyT,
+            x: dummyX, mask: nil, mu: dummyMu, t: dummyT,
             spks: nil, cond: dummyCond)
         eval(condOnly)
 
         let dummySpks = MLXArray.zeros([2, config.dit.spkDim]).asType(dtype)
         let full = executeDiTForward(
-            x: dummyX, mask: dummyMask, mu: dummyMu, t: dummyT,
+            x: dummyX, mask: nil, mu: dummyMu, t: dummyT,
             spks: dummySpks, cond: dummyCond)
         eval(full)
     }
@@ -197,7 +198,7 @@ public class ConditionalFlowMatching: Module {
     /// - Returns: `[B, 80, T]` generated mel spectrogram
     public func forward(
         mu: MLXArray,
-        mask: MLXArray,
+        mask: MLXArray? = nil,
         nTimesteps: Int = 10,
         temperature: Float = 1.0,
         spks: MLXArray? = nil,
@@ -228,8 +229,8 @@ public class ConditionalFlowMatching: Module {
         let muZeros = MLXArray.zeros(mu.shape, dtype: mu.dtype)
         let spksZeros: MLXArray? = spks.map { MLXArray.zeros($0.shape, dtype: ditDtype) }
         let condZeros: MLXArray? = cond.map { MLXArray.zeros($0.shape, dtype: ditDtype) }
-        let maskIn = concatenated([mask, mask], axis: 0)              // [2B, 1, T]
-        let muIn = concatenated([mu, muZeros], axis: 0)               // [2B, 80, T]
+        let maskIn: MLXArray? = mask.map { concatenated([$0, $0], axis: 0) }  // [2B, 1, T]
+        let muIn = concatenated([mu, muZeros], axis: 0)                       // [2B, 80, T]
         let spksIn: MLXArray? = spks.flatMap { s in
             spksZeros.map { z in concatenated([s.asType(ditDtype), z], axis: 0) }
         }
@@ -397,9 +398,8 @@ public class CosyVoiceFlowModel: Module {
         // 5. NLC → NCL for the DiT.
         let muTransposed = muUpsampled.transposed(0, 2, 1)
 
-        // 6. Validity mask (no padding inside generation — all ones).
+        // 6. Validity mask (no padding inside generation — omit mask to enable maskless SDPA).
         let batchSize = combinedTokens.dim(0)
-        let mask = MLXArray.ones([batchSize, 1, melLen]).asType(muTransposed.dtype)
 
         // 7. Speaker conditioning (L2-norm then affine 192 → 80).
         let spks: MLXArray? = spkEmbedding.map { emb in
@@ -440,7 +440,7 @@ public class CosyVoiceFlowModel: Module {
         // 9. Run the flow matching ODE solver.
         let mel = decoder.forward(
             mu: muTransposed,
-            mask: mask,
+            mask: nil,
             nTimesteps: steps,
             temperature: temperature,
             spks: spks,

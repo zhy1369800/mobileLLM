@@ -422,7 +422,7 @@ public class DiT: Module {
     ///
     /// - Parameters:
     ///   - x: `[B, melDim, T]` noised mel spectrogram (transposed internally to `[B, T, melDim]`)
-    ///   - mask: `[B, 1, T]` sequence mask (1 = valid, 0 = padding)
+    ///   - mask: optional `[B, 1, T]` sequence mask (1 = valid, 0 = padding); nil skips mask allocation and uses maskless SDPA
     ///   - mu: `[B, melDim, T]` text conditioning (transposed internally)
     ///   - t: `[B]` diffusion timestep in [0, 1]
     ///   - spks: `[B, spkDim]` speaker embedding (already projected from 192->80), or nil
@@ -430,7 +430,7 @@ public class DiT: Module {
     /// - Returns: `[B, melDim, T]` predicted velocity field
     public func callAsFunction(
         _ x: MLXArray,
-        mask: MLXArray,
+        mask: MLXArray? = nil,
         mu: MLXArray,
         t: MLXArray,
         spks: MLXArray?,
@@ -452,14 +452,16 @@ public class DiT: Module {
         // 3. Combine inputs and project to model dim: [B, T, dim]
         var h = inputEmbed(xT, cond: condT, textEmbed: muT, spks: spks)
 
-        // 4. Build attention mask from sequence mask
+        // 4. Build attention mask only when padding is present; nil lets SDPA take its maskless fast path.
         // mask: [B, 1, T] -> convert to additive mask for SDPA [B, 1, 1, T]
         // where 1 = attend (0.0), 0 = ignore (-inf)
-        let attnMask = MLX.where(
-            mask.expandedDimensions(axis: 2),  // [B, 1, 1, T]
-            MLXArray(Float(0.0)),
-            MLXArray(Float(-1e9))
-        ).asType(h.dtype)
+        let attnMask: MLXArray? = mask.map { m in
+            MLX.where(
+                m.expandedDimensions(axis: 2),  // [B, 1, 1, T]
+                MLXArray(Float(0.0)),
+                MLXArray(Float(-1e9))
+            ).asType(h.dtype)
+        }
 
         // 5. Run through transformer blocks
         for block in transformerBlocks {

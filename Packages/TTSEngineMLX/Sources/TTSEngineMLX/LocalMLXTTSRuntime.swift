@@ -360,7 +360,9 @@ public actor LocalMLXTTSRuntime {
                         onTiming: { chunkTimings.append($0) }
                     )
                 }
-                Memory.clearCache()
+                if chunks.count > 1 {
+                    Memory.clearCache()
+                }
                 try Task.checkCancellation()
                 if !chunkSamples.isEmpty {
                     renderedChunks.append(chunkSamples)
@@ -379,7 +381,9 @@ public actor LocalMLXTTSRuntime {
                     language: chunkLang.isEmpty ? language : chunkLang,
                     speaker: speaker
                 )
-                Memory.clearCache()
+                if chunks.count > 1 {
+                    Memory.clearCache()
+                }
                 try Task.checkCancellation()
                 if !chunkSamples.isEmpty {
                     renderedChunks.append(chunkSamples)
@@ -418,6 +422,16 @@ public actor LocalMLXTTSRuntime {
         }
         return (rateAdjustedSamples, sampleRate)
         #endif
+    }
+
+    /// Runs synthesis and encodes the resulting mono Float32 waveform to PCM16 WAV off `@MainActor`.
+    public func synthesizeWAV(_ request: LocalMLXTTSRequest) throws -> Data {
+        let result = try synthesize(request)
+        try Task.checkCancellation()
+        return LocalTTSWAVEncoder.encodePCM16WAV(
+            samples: result.samples,
+            sampleRate: result.sampleRate
+        )
     }
 
     public func unload() {
