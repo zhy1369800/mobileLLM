@@ -1177,7 +1177,8 @@ final class ToolV2AdapterTests: XCTestCase {
             onlineReasoningEffort: nil
         )
 
-        let frozen = try await AgentRunInputs.freeze(snapshot: snapshot)
+        let builder = AppFrozenInputBuilder(capabilityVersion: SemanticVersion("1.0.0")!)
+        let frozen = try builder.frozenInputs(snapshot: snapshot, artifactReferences: [])
         // Verify all allowed tools are directly pinned
         XCTAssertEqual(
             Set(frozen.toolPolicy.pinnedToolIDs),

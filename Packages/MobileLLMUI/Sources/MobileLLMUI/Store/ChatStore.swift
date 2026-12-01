@@ -774,6 +774,7 @@ public final class ChatStore {
     }
 
     public var activeModelTitle: String {
+        if settings.shortcutsModelActive { return activeModelLabel }
         if let model = settings.onlineActiveService?.modelID, !model.isEmpty { return model }
         return activeModelLabel
     }
