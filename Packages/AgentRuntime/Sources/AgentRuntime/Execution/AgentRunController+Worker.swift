@@ -904,7 +904,8 @@ extension AgentRunController {
                     runID: facts.projection.runID,
                     stepID: modelRequest.stepID,
                     reservation: reservation,
-                    repairAlreadyAttempted: history.pendingRepair?.1.code == "execution.structured-repair",
+                    repairAlreadyAttempted: history.pendingRepair?.1.code == "execution.structured-repair"
+                        || history.structuredRepairCount >= (facts.submission?.request.payload.budget.limits[.structuredRepairs] ?? 1),
                     diagnostic: String(contractError.localizedDescription.unicodeScalars.filter {
                         !CharacterSet.controlCharacters.contains($0)
                     }.map(Character.init).prefix(512)),
@@ -929,7 +930,8 @@ extension AgentRunController {
                 runID: facts.projection.runID,
                 stepID: modelRequest.stepID,
                 reservation: reservation,
-                repairAlreadyAttempted: history.pendingRepair?.1.code == "execution.structured-repair",
+                repairAlreadyAttempted: history.pendingRepair?.1.code == "execution.structured-repair"
+                    || history.structuredRepairCount >= (facts.submission?.request.payload.budget.limits[.structuredRepairs] ?? 1),
                 diagnostic: failure.code + ": " + failure.safeMessage,
                 reportedUsage: execution.reportedUsage
             )
@@ -977,7 +979,7 @@ extension AgentRunController {
         guard available > 0 else {
             throw AgentContractError.budgetExceeded(dimension: .activeMilliseconds, limit: 0, requested: 1)
         }
-        let cap: UInt64 = remote ? 300_000 : 60_000
+        let cap: UInt64 = remote ? 900_000 : 300_000
         let grace: UInt64 = remote ? 30_000 : 60_000
         let reservation = min(available, cap + grace)
         return (min(cap, max(1, reservation - min(grace, reservation / 2))), reservation)
