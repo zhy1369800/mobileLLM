@@ -1114,12 +1114,12 @@ public extension AppSettings {
         }
     }
 
-    public nonisolated static let defaultLocalMLXBatchLimitsString = "24,28,38,55,75"
-    public nonisolated static let defaultLocalMLXBatchLimits = [24, 28, 38, 55, 75]
+    nonisolated static let defaultLocalMLXBatchLimitsString = "24,28,38,55,75"
+    nonisolated static let defaultLocalMLXBatchLimits = [24, 28, 38, 55, 75]
 
     /// Parses comma-separated character limits for Local MLX batches #1..#5+,
     /// clamping each value to 8...120 and padding missing slots cleanly.
-    public nonisolated static func parsedLocalMLXBatchLimits(_ raw: String) -> [Int] {
+    nonisolated static func parsedLocalMLXBatchLimits(_ raw: String) -> [Int] {
         let normalized = raw.replacingOccurrences(of: "，", with: ",")
         let parsed = normalized
             .split(separator: ",")

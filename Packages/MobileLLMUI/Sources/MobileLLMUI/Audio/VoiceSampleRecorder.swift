@@ -20,7 +20,7 @@ public final class VoiceSampleRecorder {
         }
     }
 
-    public static let sampleScripts: [SampleScript] = [
+    public nonisolated static let sampleScripts: [SampleScript] = [
         SampleScript(
             id: "zh",
             label: "中文示例",
