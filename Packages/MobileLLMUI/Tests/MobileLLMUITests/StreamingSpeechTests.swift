@@ -158,6 +158,108 @@ private final class MockPrefetchableTTSEngine: PrefetchableTTSEngine {
 }
 
 @MainActor
+private final class MockStreamingPrefetchTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
+    let id = "mock-streaming-mlx"
+    let displayName = "Mock Streaming MLX"
+    private(set) var isSpeaking = false
+    var isReady = true
+    var preservesExternalAudioSession = false
+    var externalOutputSink: (any VoiceAudioOutputSink)?
+    var onExternalInterruption: (@MainActor @Sendable () -> Void)?
+    var preferredBatchCharacterLimit: Int
+    var supportsIncrementalStreaming: Bool
+
+    private(set) var streamedSegments: [String] = []
+    private(set) var synthesizedSegments: [String] = []
+    private(set) var playedSegments: [String] = []
+
+    var hangStreaming: Bool
+    var streamingError: Error?
+
+    private var streamContinuation: CheckedContinuation<Void, Error>?
+    private var pendingPlaybackStarted: (@MainActor @Sendable () -> Void)?
+
+    init(
+        preferredBatchCharacterLimit: Int = 75,
+        supportsIncrementalStreaming: Bool,
+        hangStreaming: Bool = false
+    ) {
+        self.preferredBatchCharacterLimit = preferredBatchCharacterLimit
+        self.supportsIncrementalStreaming = supportsIncrementalStreaming
+        self.hangStreaming = hangStreaming
+    }
+
+    func availableVoices() -> [TTSVoiceInfo] { [] }
+
+    func synthesize(text: String, voiceID: String?, rate: Double) async throws -> Data {
+        synthesizedSegments.append(text)
+        return Data(text.utf8)
+    }
+
+    func play(synthesizedData data: Data) async throws {
+        playedSegments.append(String(decoding: data, as: UTF8.self))
+    }
+
+    func speak(text: String, voiceID: String?, rate: Double) async throws {
+        if supportsIncrementalStreaming {
+            try await speakStreaming(text: text, voiceID: voiceID, rate: rate, onPlaybackStarted: nil)
+        } else {
+            let data = try await synthesize(text: text, voiceID: voiceID, rate: rate)
+            try await play(synthesizedData: data)
+        }
+    }
+
+    func speakStreaming(
+        text: String,
+        voiceID: String?,
+        rate: Double,
+        onPlaybackStarted: (@MainActor @Sendable () -> Void)?
+    ) async throws {
+        if let streamingError {
+            throw streamingError
+        }
+        streamedSegments.append(text)
+        isSpeaking = true
+        defer { isSpeaking = false }
+
+        if hangStreaming {
+            pendingPlaybackStarted = onPlaybackStarted
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { cont in
+                    self.streamContinuation = cont
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.stop()
+                }
+            }
+        } else {
+            onPlaybackStarted?()
+        }
+    }
+
+    func triggerPlaybackStarted() {
+        let callback = pendingPlaybackStarted
+        pendingPlaybackStarted = nil
+        callback?()
+    }
+
+    func resumePendingStream() {
+        let cont = streamContinuation
+        streamContinuation = nil
+        cont?.resume(returning: ())
+    }
+
+    func stop() {
+        isSpeaking = false
+        pendingPlaybackStarted = nil
+        let cont = streamContinuation
+        streamContinuation = nil
+        cont?.resume(throwing: CancellationError())
+    }
+}
+
+@MainActor
 final class StreamingSpeechTests: XCTestCase {
 
     private func makeSettings(autoSpeak: Bool = true) -> AppSettings {
@@ -989,5 +1091,101 @@ final class StreamingSpeechTests: XCTestCase {
             await Task.yield()
         }
         XCTAssertEqual(engine.playedSegments, [s1 + s2 + s3, s4])
+    }
+
+    func testLocalMLXIncrementalStreamingPrefetchesNextBatchAndPlaysIt() async {
+        let settings = makeSettings(autoSpeak: true)
+        settings.ttsEngineKind = .localMLX
+        settings.localMLXBatchLimits = "24,28,38,55,75"
+
+        let appleEngine = MockTTSEngine()
+        let mlxEngine = MockStreamingPrefetchTTSEngine(
+            supportsIncrementalStreaming: true,
+            hangStreaming: true
+        )
+        let coordinator = StreamingSpeechCoordinator(
+            engine: appleEngine,
+            localMLXEngine: mlxEngine,
+            settings: settings
+        )
+
+        let s1 = "这是第一句不超过二十四个字。" // 14 chars -> batch #1 (limit 24)
+        let s2 = "这是第二句超过上限的测试句子。" // 15 chars -> 14+15=29 > 24, moves to batch #2
+        coordinator.speakMessage(text: s1 + s2, messageID: UUID())
+
+        for _ in 0..<20 where mlxEngine.streamedSegments.count < 1 {
+            await Task.yield()
+        }
+        XCTAssertEqual(mlxEngine.streamedSegments, [s1])
+        XCTAssertTrue(mlxEngine.synthesizedSegments.isEmpty)
+        XCTAssertTrue(mlxEngine.playedSegments.isEmpty)
+
+        // First decoded chunk starts playing -> coordinator prefetches batch #2 immediately.
+        mlxEngine.triggerPlaybackStarted()
+        for _ in 0..<20 where mlxEngine.synthesizedSegments.count < 1 {
+            await Task.yield()
+        }
+        XCTAssertEqual(mlxEngine.synthesizedSegments, [s2])
+
+        mlxEngine.resumePendingStream()
+        for _ in 0..<30 where coordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(mlxEngine.streamedSegments, [s1])
+        XCTAssertEqual(mlxEngine.playedSegments, [s2])
+        XCTAssertTrue(appleEngine.spokenSegments.isEmpty)
+    }
+
+    func testLocalMLXNonStreamingModelUsesSynthesizeAndPlay() async {
+        let settings = makeSettings(autoSpeak: true)
+        settings.ttsEngineKind = .localMLX
+
+        let mlxEngine = MockStreamingPrefetchTTSEngine(supportsIncrementalStreaming: false)
+        let coordinator = StreamingSpeechCoordinator(
+            engine: MockTTSEngine(),
+            localMLXEngine: mlxEngine,
+            settings: settings
+        )
+
+        let sentence = "测试非流式模型。"
+        coordinator.speakMessage(text: sentence, messageID: UUID())
+        for _ in 0..<20 where coordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(mlxEngine.streamedSegments.isEmpty)
+        XCTAssertEqual(mlxEngine.synthesizedSegments, [sentence])
+        XCTAssertEqual(mlxEngine.playedSegments, [sentence])
+    }
+
+    func testLocalMLXStreamingErrorRespectsAllowFallbackFalse() async {
+        let settings = makeSettings(autoSpeak: true)
+        settings.ttsEngineKind = .localMLX
+
+        let appleEngine = MockTTSEngine()
+        let mlxEngine = MockStreamingPrefetchTTSEngine(supportsIncrementalStreaming: true)
+        mlxEngine.streamingError = NSError(
+            domain: "MockStreaming",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "Streaming synthesis failed"]
+        )
+        let coordinator = StreamingSpeechCoordinator(
+            engine: appleEngine,
+            localMLXEngine: mlxEngine,
+            settings: settings
+        )
+
+        coordinator.speakMessage(
+            text: "测试关闭回退时的流式错误处理。",
+            messageID: UUID(),
+            allowFallback: false
+        )
+        for _ in 0..<20 where coordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(appleEngine.spokenSegments.isEmpty)
+        XCTAssertEqual(coordinator.lastPlaybackError, "Streaming synthesis failed")
     }
 }

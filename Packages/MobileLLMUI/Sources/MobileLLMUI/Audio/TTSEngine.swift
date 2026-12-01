@@ -121,3 +121,21 @@ public protocol PrefetchableTTSEngine: TTSEngine {
     func synthesize(text: String, voiceID: String?, rate: Double) async throws -> Data
     func play(synthesizedData data: Data) async throws
 }
+
+/// Optional capability for TTS engines that can stream synthesized audio chunks directly
+/// to playback as soon as the first chunk is ready, lowering time-to-first-audio.
+@MainActor
+public protocol StreamingTTSEngine: TTSEngine {
+    /// Whether the currently selected model/configuration supports incremental chunk streaming.
+    var supportsIncrementalStreaming: Bool { get }
+
+    /// Streams synthesis and playback for a single utterance, invoking `onPlaybackStarted`
+    /// once on the main actor when the first audio chunk begins playing, and suspending
+    /// until all streamed audio finishes playing or is cancelled.
+    func speakStreaming(
+        text: String,
+        voiceID: String?,
+        rate: Double,
+        onPlaybackStarted: (@MainActor @Sendable () -> Void)?
+    ) async throws
+}

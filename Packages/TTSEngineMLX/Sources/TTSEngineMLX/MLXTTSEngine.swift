@@ -7,11 +7,12 @@ import MobileLLMUI
 import UIKit
 #endif
 
-/// Local on-device MLX neural TTS engine conforming to `PrefetchableTTSEngine`.
+/// Local on-device MLX neural TTS engine conforming to `PrefetchableTTSEngine` and `StreamingTTSEngine`.
 /// Routes CosyVoice3 0.5B (recommended) and Qwen3-TTS 0.6B CustomVoice weights on Apple Silicon,
-/// supports full-duplex `VoiceAudioOutputSink` handoff, and releases weights when idle or backgrounded.
+/// supports incremental PCM streaming for Qwen3-TTS, full-duplex `VoiceAudioOutputSink` handoff,
+/// and releases weights when idle or backgrounded.
 @MainActor
-public final class MLXTTSEngine: PrefetchableTTSEngine {
+public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
     public typealias ModelResolution = (model: LocalTTSModel, variant: LocalTTSModelVariant, directory: URL)
 
     public let id = "local-mlx"
@@ -32,6 +33,8 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
     private let playerDelegate = PlayerDelegateProxy()
 
     private var player: AVAudioPlayer?
+    private let streamingPlayer = LocalStreamingPCMPlayer()
+    private var activeStreamingTask: Task<(totalSamples: Int, sampleRate: Int), Error>?
     private var activeContinuation: CheckedContinuation<Void, Error>?
     private var activePlaybackToken: UInt64?
     private var nextPlaybackToken: UInt64 = 0
@@ -52,6 +55,14 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
         return false
         #else
         return modelResolver() != nil
+        #endif
+    }
+
+    public var supportsIncrementalStreaming: Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return modelResolver()?.model.id == LocalTTSModelCatalog.qwen3TTS06B.id
         #endif
     }
 
@@ -150,9 +161,142 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
     }
 
     public func speak(text: String, voiceID: String?, rate: Double) async throws {
+        if supportsIncrementalStreaming {
+            try await speakStreaming(text: text, voiceID: voiceID, rate: rate, onPlaybackStarted: nil)
+            return
+        }
         let data = try await synthesize(text: text, voiceID: voiceID, rate: rate)
         guard !data.isEmpty else { return }
         try await play(synthesizedData: data)
+    }
+
+    public func speakStreaming(
+        text: String,
+        voiceID: String?,
+        rate: Double,
+        onPlaybackStarted: (@MainActor @Sendable () -> Void)?
+    ) async throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try Task.checkCancellation()
+
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+
+        guard let resolved = modelResolver() else {
+            throw LocalMLXTTSError.noInstalledModel
+        }
+
+        await onBeforeSynthesis?()
+        try Task.checkCancellation()
+
+        if isSpeaking || activeContinuation != nil || activeStreamingTask != nil {
+            stop()
+        }
+
+        nextPlaybackToken &+= 1
+        let token = nextPlaybackToken
+        activePlaybackToken = token
+        isSpeaking = true
+        let sink = externalOutputSink
+        let player = streamingPlayer
+        defer {
+            if activePlaybackToken == token {
+                if sink == nil {
+                    player.stop(stopEngine: true)
+                }
+                isSpeaking = false
+                activePlaybackToken = nil
+                activeStreamingTask = nil
+            }
+            scheduleIdleUnload()
+        }
+
+        let cloneReference = voiceID.flatMap { voiceCloneResolver($0) }
+        let request = LocalMLXTTSRequest(
+            text: trimmed,
+            modelID: resolved.model.id,
+            variantID: resolved.variant.id,
+            weightsDirectory: resolved.directory,
+            voiceID: voiceID,
+            rate: rate,
+            flowSteps: flowStepsProvider(),
+            cloneReference: cloneReference
+        )
+
+        let streamGen: UInt64
+        if sink == nil {
+            configureAudioSessionIfNeeded()
+            do {
+                streamGen = try player.prepare(sampleRate: 24_000, rate: rate)
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                throw LocalMLXTTSError.audioPlaybackFailed
+            }
+        } else {
+            streamGen = 0
+        }
+
+        let runtime = self.runtime
+        let firstChunkGate = FirstChunkGate()
+        let synthTask = Task<(totalSamples: Int, sampleRate: Int), Error> {
+            try await runtime.synthesizeStream(request) { samples, sampleRate in
+                guard !samples.isEmpty else { return }
+                let enqueued: Bool
+                if let sink {
+                    let adjusted = LocalTTSAudioTimeStretcher.stretch(
+                        samples: samples,
+                        sampleRate: sampleRate,
+                        rate: rate
+                    )
+                    if let buffer = LocalStreamingPCMPlayer.makeMonoFloatBuffer(
+                        samples: adjusted,
+                        sampleRate: sampleRate
+                    ) {
+                        sink.enqueuePCMBuffer(buffer)
+                        enqueued = true
+                    } else {
+                        enqueued = false
+                    }
+                } else {
+                    enqueued = player.enqueue(samples: samples, sampleRate: sampleRate, generation: streamGen)
+                }
+                if enqueued, let onPlaybackStarted, firstChunkGate.claimFirst() {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activePlaybackToken == token else { return }
+                        onPlaybackStarted()
+                    }
+                }
+            }
+        }
+        activeStreamingTask = synthTask
+
+        try await withTaskCancellationHandler {
+            let result = try await synthTask.value
+            try Task.checkCancellation()
+            guard activePlaybackToken == token else {
+                throw CancellationError()
+            }
+            guard result.totalSamples > 0 else {
+                throw LocalMLXTTSError.emptyAudio
+            }
+            if let sink {
+                try await sink.drainEnqueuedPlayback()
+            } else {
+                try await player.drain(generation: streamGen)
+            }
+        } onCancel: {
+            synthTask.cancel()
+            sink?.stopPlayback()
+            if sink == nil {
+                player.stop(stopEngine: true)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.activePlaybackToken == token else { return }
+                self.stop()
+            }
+        }
     }
 
     public func synthesize(text: String, voiceID: String?, rate: Double) async throws -> Data {
@@ -198,7 +342,7 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
 
-        if isSpeaking || activeContinuation != nil {
+        if isSpeaking || activeContinuation != nil || activeStreamingTask != nil {
             stop()
         }
 
@@ -230,7 +374,11 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
     public func stop() {
         isSpeaking = false
         activePlaybackToken = nil
+        let streamingTask = activeStreamingTask
+        activeStreamingTask = nil
+        streamingTask?.cancel()
         externalOutputSink?.stopPlayback()
+        streamingPlayer.stop(stopEngine: true)
         player?.stop()
         player = nil
         let continuation = activeContinuation
@@ -239,6 +387,7 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
     }
 
     public func endPlaybackSession() {
+        streamingPlayer.stop(stopEngine: true)
         player?.stop()
         player = nil
         #if os(iOS)
@@ -456,6 +605,19 @@ public final class MLXTTSEngine: PrefetchableTTSEngine {
                     error: error ?? LocalMLXTTSError.audioPlaybackFailed
                 )
             }
+        }
+    }
+
+    private final class FirstChunkGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+
+        func claimFirst() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !claimed else { return false }
+            claimed = true
+            return true
         }
     }
 

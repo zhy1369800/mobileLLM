@@ -84,6 +84,11 @@ public final class StreamingSpeechCoordinator {
         var dequeuedBatchCount: Int = 0
     }
 
+    @MainActor
+    private final class StreamingBatchTiming {
+        var playStart: CFAbsoluteTime?
+    }
+
     private enum SpeechScript {
         case han
         case japanese
@@ -398,7 +403,56 @@ public final class StreamingSpeechCoordinator {
                 var currentTextToSpeak: String?
 
                 do {
-                    if let prefetchEngine = targetEngine as? any PrefetchableTTSEngine {
+                    if let streamingEngine = targetEngine as? any StreamingTTSEngine,
+                       streamingEngine.supportsIncrementalStreaming,
+                       self.prefetchedChunk == nil
+                    {
+                        batchIndex += 1
+                        let waitStart = CFAbsoluteTimeGetCurrent()
+                        let nextBatchNumber = (self.activeDrainContext?.dequeuedBatchCount ?? 0) + 1
+                        self.activeDrainContext?.dequeuedBatchCount = nextBatchNumber
+                        let nextText = self.dequeueNextBatch(
+                            maxCharacters: self.effectiveBatchCharacterLimit(
+                                for: streamingEngine,
+                                kind: engineKind,
+                                batchNumber: nextBatchNumber
+                            ),
+                            splitOnScriptChange: splitScripts
+                        )
+                        currentTextToSpeak = nextText
+                        self.currentSpokenSentence = nextText
+
+                        let timing = StreamingBatchTiming()
+                        defer { self.activeDrainContext?.isPlayingCurrent = false }
+                        try await streamingEngine.speakStreaming(
+                            text: nextText,
+                            voiceID: preferredVoiceID,
+                            rate: self.settings.ttsSpeechRate
+                        ) { [weak self] in
+                            guard let self, self.sessionGeneration == generation, !Task.isCancelled else { return }
+                            if timing.playStart == nil {
+                                timing.playStart = CFAbsoluteTimeGetCurrent()
+                            }
+                            self.activeDrainContext?.isPlayingCurrent = true
+                            self.maybeSchedulePrefetch()
+                        }
+
+                        guard self.sessionGeneration == generation, !Task.isCancelled else { break }
+
+                        let playEnd = CFAbsoluteTimeGetCurrent()
+                        let effectivePlayStart = timing.playStart ?? playEnd
+                        let waitMs = (effectivePlayStart - waitStart) * 1000
+                        let gapMs = lastPlayEndedAt.map { (effectivePlayStart - $0) * 1000 }
+                        let playMs = (playEnd - effectivePlayStart) * 1000
+                        lastPlayEndedAt = playEnd
+                        if engineKind == .localMLX {
+                            let gapPart = gapMs.map { String(format: " gap=%.0fms", $0) } ?? ""
+                            TTSPerfLogger.log(String(
+                                format: "batch #%d (stream) | chars=%d | wait=%.0fms%@ | play=%.0fms",
+                                batchIndex, nextText.count, waitMs, gapPart, playMs
+                            ))
+                        }
+                    } else if let prefetchEngine = targetEngine as? any PrefetchableTTSEngine {
                         batchIndex += 1
                         let waitStart = CFAbsoluteTimeGetCurrent()
                         let usedPrefetch: Bool

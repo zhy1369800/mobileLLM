@@ -282,6 +282,14 @@ public actor LocalMLXTTSRuntime {
     private var loaded: LoadedBackend?
     private var cachedCosyVoiceProfile: (key: CloneProfileCacheKey, profile: CosyVoiceVoiceProfile)?
 
+    /// Balanced mobile streaming preset: 10 frames (~0.80s) first chunk to mask decode/generation overhead
+    /// of chunk #2 without audible underrun, followed by 12-frame (~0.96s) chunks with 10-frame left context.
+    public static let defaultQwen3StreamingConfig = StreamingConfig(
+        firstChunkFrames: 10,
+        chunkFrames: 12,
+        decoderLeftContext: 10
+    )
+
     public init() {}
 
     public func prewarm(modelID: String, variantID: String, weightsDirectory: URL) throws {
@@ -432,6 +440,97 @@ public actor LocalMLXTTSRuntime {
             samples: result.samples,
             sampleRate: result.sampleRate
         )
+    }
+
+    /// Streams raw Float32 PCM chunks off `@MainActor` inside the serialized runtime actor.
+    /// Incremental decoding is used for Qwen3-TTS; CosyVoice falls back cleanly to whole-utterance synthesis.
+    public func synthesizeStream(
+        _ request: LocalMLXTTSRequest,
+        streamingConfig: StreamingConfig = LocalMLXTTSRuntime.defaultQwen3StreamingConfig,
+        onChunk: @Sendable ([Float], Int) -> Void
+    ) throws -> (totalSamples: Int, sampleRate: Int) {
+        #if targetEnvironment(simulator)
+        throw LocalMLXTTSError.simulatorUnsupported
+        #else
+        try Task.checkCancellation()
+        defer { Memory.clearCache() }
+
+        let backend = try ensureLoaded(
+            modelID: request.modelID,
+            variantID: request.variantID,
+            directory: request.weightsDirectory
+        )
+        try Task.checkCancellation()
+
+        let language = LocalMLXTTSMapping.detectLanguage(for: request.text, voiceID: request.voiceID)
+        let chunks = LocalMLXTTSMapping.splitIntoSafeChunks(request.text, maxCharacters: 85)
+        guard !chunks.isEmpty else {
+            throw LocalMLXTTSError.emptyAudio
+        }
+
+        switch backend {
+        case .cosyVoice:
+            let result = try synthesize(request)
+            try Task.checkCancellation()
+            guard !result.samples.isEmpty else {
+                throw LocalMLXTTSError.emptyAudio
+            }
+            onChunk(result.samples, result.sampleRate)
+            return (result.samples.count, result.sampleRate)
+
+        case .qwen3(let model, _):
+            let synthStart = CFAbsoluteTimeGetCurrent()
+            let sampleRate = model.sampleRate
+            let speaker = LocalMLXTTSMapping.qwen3Speaker(for: request.voiceID)
+            var firstChunkMs: Double?
+            var emittedChunks = 0
+            var totalSamples = 0
+
+            for (index, chunk) in chunks.enumerated() {
+                try Task.checkCancellation()
+                if index > 0 && totalSamples > 0 {
+                    let silenceCount = Int(Double(sampleRate) * 0.08)
+                    if silenceCount > 0 {
+                        onChunk([Float](repeating: 0, count: silenceCount), sampleRate)
+                        totalSamples += silenceCount
+                    }
+                }
+                let chunkLang = LocalMLXTTSMapping.detectLanguage(for: chunk, voiceID: request.voiceID)
+                try model.synthesizeStreaming(
+                    text: chunk,
+                    language: chunkLang.isEmpty ? language : chunkLang,
+                    speaker: speaker,
+                    streaming: streamingConfig
+                ) { audioChunk in
+                    guard !audioChunk.samples.isEmpty else { return }
+                    if firstChunkMs == nil {
+                        firstChunkMs = (CFAbsoluteTimeGetCurrent() - synthStart) * 1000
+                    }
+                    emittedChunks += 1
+                    totalSamples += audioChunk.samples.count
+                    onChunk(audioChunk.samples, audioChunk.sampleRate)
+                }
+                if chunks.count > 1 {
+                    Memory.clearCache()
+                }
+                try Task.checkCancellation()
+            }
+
+            guard totalSamples > 0 else {
+                throw LocalMLXTTSError.emptyAudio
+            }
+
+            let totalMs = (CFAbsoluteTimeGetCurrent() - synthStart) * 1000
+            let audioSec = sampleRate > 0 ? Double(totalSamples) / Double(sampleRate) : 0
+            let rtf = audioSec > 0 ? (totalMs / 1000) / audioSec : 0
+            TTSPerfLogger.log(String(
+                format: "stream Qwen3-TTS | chars=%d chunks=%d (%d emits) | ttfa=%.0fms | total=%.0fms | audio=%.2fs (RTF=%.2f)",
+                request.text.count, chunks.count, emittedChunks,
+                firstChunkMs ?? totalMs, totalMs, audioSec, rtf
+            ))
+            return (totalSamples, sampleRate)
+        }
+        #endif
     }
 
     public func unload() {

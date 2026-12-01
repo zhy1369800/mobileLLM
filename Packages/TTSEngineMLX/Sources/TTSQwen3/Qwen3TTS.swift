@@ -388,7 +388,7 @@ public class Qwen3TTSModel {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try self.runStreamingGeneration(
+                    try self.synthesizeStreaming(
                         text: text,
                         language: language,
                         speaker: speaker,
@@ -396,7 +396,7 @@ public class Qwen3TTSModel {
                         sampling: sampling,
                         streaming: streaming,
                         languageExplicit: languageExplicit,
-                        continuation: continuation)
+                        onChunk: { continuation.yield($0) })
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -406,8 +406,34 @@ public class Qwen3TTSModel {
         }
     }
 
+    /// Synchronous callback-based streaming synthesis for actor-isolated callers.
+    ///
+    /// Runs chunked autoregressive generation on the caller's execution context and invokes
+    /// `onChunk` synchronously each time a chunk is decoded, avoiding unstructured concurrency
+    /// while supporting cooperative `Task` cancellation between steps.
+    public func synthesizeStreaming(
+        text: String,
+        language: String = "english",
+        speaker: String? = nil,
+        instruct: String? = nil,
+        sampling: SamplingConfig = .default,
+        streaming: StreamingConfig = .default,
+        languageExplicit: Bool = false,
+        onChunk: (AudioChunk) -> Void
+    ) throws {
+        try runStreamingGeneration(
+            text: text,
+            language: language,
+            speaker: speaker,
+            instruct: instruct,
+            sampling: sampling,
+            streaming: streaming,
+            languageExplicit: languageExplicit,
+            onChunk: onChunk)
+    }
+
     /// Internal streaming generation loop. Same structure as `synthesize()` but emits audio
-    /// chunks via the continuation as soon as enough frames are accumulated.
+    /// chunks via `onChunk` as soon as enough frames are accumulated.
     private func runStreamingGeneration(
         text: String,
         language: String,
@@ -416,7 +442,7 @@ public class Qwen3TTSModel {
         sampling: SamplingConfig,
         streaming: StreamingConfig,
         languageExplicit: Bool = false,
-        continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation
+        onChunk: (AudioChunk) -> Void
     ) throws {
         try Task.checkCancellation()
 
@@ -475,7 +501,7 @@ public class Qwen3TTSModel {
                 samples: [], sampleRate: 24000, frameIndex: 0,
                 isFinal: true,
                 elapsedTime: CFAbsoluteTimeGetCurrent() - t0)
-            continuation.yield(chunk)
+            onChunk(chunk)
             return
         }
 
@@ -517,7 +543,7 @@ public class Qwen3TTSModel {
                 frameIndex: 0,
                 isFinal: false,
                 elapsedTime: CFAbsoluteTimeGetCurrent() - t0)
-            continuation.yield(audioChunk)
+            onChunk(audioChunk)
             emittedFrames = generatedFirstCodebook.count
             nextEmitThreshold = emittedFrames + streaming.chunkFrames
         }
@@ -597,7 +623,7 @@ public class Qwen3TTSModel {
                     frameIndex: chunkFrameStart,
                     isFinal: isFinalChunk,
                     elapsedTime: CFAbsoluteTimeGetCurrent() - t0)
-                continuation.yield(audioChunk)
+                onChunk(audioChunk)
                 if isFinalChunk { emittedFinal = true }
 
                 emittedFrames = chunkFrameEnd
@@ -639,7 +665,7 @@ public class Qwen3TTSModel {
                 frameIndex: emittedFrames,
                 isFinal: true,
                 elapsedTime: CFAbsoluteTimeGetCurrent() - t0)
-            continuation.yield(audioChunk)
+            onChunk(audioChunk)
             emittedFinal = true
         }
 
@@ -652,7 +678,7 @@ public class Qwen3TTSModel {
                 frameIndex: emittedFrames,
                 isFinal: true,
                 elapsedTime: CFAbsoluteTimeGetCurrent() - t0)
-            continuation.yield(audioChunk)
+            onChunk(audioChunk)
         }
     }
 
