@@ -110,6 +110,7 @@ public final class AgentRunStore {
         self.executor = executor
         requestBuilder = nil
         recovery = nil
+        takeRecordedToolTurns = { _ in [] }
     }
 
     // MARK: - Submitting
