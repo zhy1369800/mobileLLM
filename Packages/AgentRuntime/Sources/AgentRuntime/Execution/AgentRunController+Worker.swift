@@ -421,6 +421,7 @@ extension AgentRunController {
                         + "Do not substitute the overall goal's final answer for a required control response."
                 )
             }
+        }
         let stateJSON = try CanonicalJSON(.object(stateFields))
         let runState = try RunStateContextSource(
             revision: "event-\(facts.projection.eventCount)",

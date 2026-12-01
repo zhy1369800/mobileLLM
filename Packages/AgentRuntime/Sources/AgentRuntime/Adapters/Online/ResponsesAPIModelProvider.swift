@@ -744,8 +744,6 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     if item["type"] == .string("function_call"),
                        case .string(let name)? = item["name"]
                     {
-                        callName = name
-                        callArguments = ""
                         partialCalls[index] = (name, "", stringValue(item["call_id"]))
                         if emit {
                             try await emitter.emit(.toolCallDelta(name: name, argumentDelta: ""), responseBytes: 0)
@@ -770,12 +768,11 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 }
             case "response.function_call_arguments.delta":
                 if case .string(let delta)? = event["delta"] {
-                    callArguments += delta
                     var call = partialCalls[index] ?? ("", "", nil)
                     call.arguments += delta
                     partialCalls[index] = call
-                    if emit, let callName, !callName.isEmpty {
-                        try await emitter.emit(.toolCallDelta(name: callName, argumentDelta: delta), responseBytes: 0)
+                    if emit, !call.name.isEmpty {
+                        try await emitter.emit(.toolCallDelta(name: call.name, argumentDelta: delta), responseBytes: 0)
                     }
                 }
             case "response.output_item.done":

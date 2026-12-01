@@ -965,6 +965,14 @@ public actor LlamaEngine: LLMEngine {
               isSpeculative ? "true" : "false", Int32(rsSlots))
     }
 
+    /// Keep at least the last prompt token for decoding so logits always belong to this request.
+    nonisolated static func reusablePrefixLength(cached: [Int32], prompt: [Int32]) -> Int {
+        let limit = min(cached.count, max(0, prompt.count - 1))
+        var count = 0
+        while count < limit, cached[count] == prompt[count] { count += 1 }
+        return count
+    }
+
     // MARK: - Generation
 
     public nonisolated func generate(messages: [ChatTurn],

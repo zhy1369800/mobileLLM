@@ -422,7 +422,7 @@ struct ExecutionHistory: Sendable {
     var pendingRepair: (AgentEventRecord, AgentFailure)? {
         guard let repair = diagnostics.last(where: {
             $0.1.code == "execution.structured-repair" || $0.1.code == "execution.repeated-tool-call"
-                || $0.1.code == "execution.tool-budget-repair"
+                || $0.1.code == "execution.tool-budget-repair" || $0.1.code == "execution.tool-budget-exhausted"
         }), modelOutcomes.last.map({ $0.0.sequence < repair.0.sequence }) ?? true else { return nil }
         return repair
     }

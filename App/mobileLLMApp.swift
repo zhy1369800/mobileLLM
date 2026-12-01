@@ -1258,7 +1258,11 @@ func makeAgentSnapshot(
         imageRefs: imageRefs,
         messages: historyMessages,
         systemPrompt: systemPrompt,
-        memoryFacts: container.settings.memoryEnabled ? (container.chat.memoryBook?.facts ?? []) : [],
+        memoryFacts: container.settings.memoryEnabled
+            ? ChatStore.selectedMemoryFacts(
+                container.chat.memoryBook?.snapshotFacts ?? [],
+                query: ChatStore.memoryQuery(draft: text, history: historyMessages.filter { $0.id != userTurnID })
+            ) : [],
         activeSkill: conversation.activeSkillIDs.first.flatMap { container.chat.skillStore?.skill(id: $0) },
         activeSkills: conversation.activeSkillIDs.compactMap { container.chat.skillStore?.skill(id: $0) },
         model: identity.model,

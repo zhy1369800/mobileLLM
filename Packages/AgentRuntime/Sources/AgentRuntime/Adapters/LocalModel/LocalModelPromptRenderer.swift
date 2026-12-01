@@ -11,7 +11,16 @@ struct LocalModelToolBinding: Sendable {
 
 enum LocalModelPromptRenderer {
     static func bindings(for descriptors: [AgentToolDescriptor]) -> [LocalModelToolBinding] {
-        ModelToolNames.bindings(for: descriptors)
+        let sorted = descriptors.sorted {
+            if $0.id.logicalID.providerID != $1.id.logicalID.providerID {
+                return $0.id.logicalID.providerID < $1.id.logicalID.providerID
+            }
+            if $0.id.logicalID.name != $1.id.logicalID.name {
+                return $0.id.logicalID.name < $1.id.logicalID.name
+            }
+            return $0.id < $1.id
+        }
+        return ModelToolNames.bindings(for: sorted)
     }
 
     static func toolBlock(
