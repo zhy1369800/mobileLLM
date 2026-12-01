@@ -80,6 +80,7 @@ struct EmptyChatState: View {
     var onSwitchModel: () -> Void = {}
     /// Skills activated for this thread, surfaced under the title before the first message.
     var activeSkills: [Skill] = []
+    var isOnline = false
 
     private let examples = [
         "Explain how sleep affects memory.",
@@ -117,7 +118,9 @@ struct EmptyChatState: View {
                         .multilineTextAlignment(.center)
                         .accessibilityLabel("Active skills: \(activeSkills.map(\.name).joined(separator: ", "))")
                 }
-                Text("Private, on-device, no account. Ask anything to get started.")
+                Text(isOnline
+                     ? "Messages are sent to your selected online service."
+                     : "Your model runs on this device. Ask anything to get started.")
                     .font(.subheadline)
                     .foregroundStyle(Theme.textSecondary)
                     .multilineTextAlignment(.center)

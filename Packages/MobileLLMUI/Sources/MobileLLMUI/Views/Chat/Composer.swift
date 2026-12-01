@@ -3,6 +3,7 @@
 import SwiftUI
 import PhotosUI
 import AppUI
+import AgentContracts
 import LLMCore
 #if os(iOS)
 import AVFoundation
@@ -56,6 +57,19 @@ struct Composer: View {
     var body: some View {
         VStack(spacing: Theme.Space.xs) {
             ConversationModeBar(chat: chat)
+            if chat.isWorkflowDraft {
+                HStack {
+                    Image(systemName: "person.3").accessibilityHidden(true)
+                    Text("Work with agents").font(.callout.weight(.medium))
+                        .accessibilityIdentifier("composer.workflow.mode")
+                    Spacer()
+                    Button("Use regular chat", systemImage: "xmark.circle.fill") { chat.useRegularChatDraft() }
+                        .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                        .accessibilityIdentifier("composer.workflow.cancel")
+                }
+                .foregroundStyle(Theme.accent).padding(.horizontal, Theme.Space.md)
+                .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: Theme.Radius.field))
+            }
             if chat.agentRuntimeUnavailableReason != nil {
                 runtimeUnavailableBar
             } else if chat.hasModel {
@@ -625,6 +639,12 @@ struct Composer: View {
     /// see and change the exact capabilities exposed to the model without leaving the conversation.
     private var plusMenu: some View {
         Menu {
+            Button("Work with agents", systemImage: "person.3") {
+                chat.prepareWorkflowDraft()
+                focused = true
+            }
+            .accessibilityIdentifier("composer.workflow.start")
+            Divider()
             if thinkingCapable {
                 Toggle(isOn: Binding(get: { chat.composerThinkingEnabled },
                                      set: { chat.composerThinkingEnabled = $0 })) {
@@ -691,7 +711,7 @@ struct Composer: View {
         }
         .menuIndicator(.hidden)
         .accessibilityLabel("Chat options")
-        .accessibilityHint("Thinking, tools and image attachments")
+        .accessibilityHint("Agent tasks, thinking, tools and image attachments")
     }
 
     // MARK: Skill

@@ -1265,6 +1265,9 @@ struct SettingsView: View {
         if !settings.onlineServices.isEmpty {
             additions.append("Online model requests are sent to configured provider endpoints.")
         }
+        if settings.sandboxEnabled && settings.sandboxConnection != nil {
+            additions.append("OpenSandbox runs project code on your configured server.")
+        }
         guard !additions.isEmpty else { return base }
         return base + " " + additions.joined(separator: " ")
     }

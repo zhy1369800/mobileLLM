@@ -73,7 +73,8 @@ struct ChatThreadView: View {
                                        chat.send()
                                    },
                                    onSwitchModel: onSwitchModel,
-                                   activeSkills: chat.activeSkills)
+                                   activeSkills: chat.activeSkills,
+                                   isOnline: chat.isOnlineActive)
                 }
             }
         }

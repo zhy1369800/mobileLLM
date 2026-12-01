@@ -8,10 +8,15 @@ import AgentRuntime
 
 /// The persistent top status bar above the composer: approval mode, reasoning effort, and live context meter.
 struct ConversationModeBar: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let chat: ChatStore
 
+    private var layout: AnyLayout {
+        typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 12))
+    }
+
     var body: some View {
-        HStack(spacing: Theme.Space.xs) {
+        layout {
             Menu {
                 approvalOption("Ask", mode: .ask)
                 approvalOption("Safe preset", mode: .safePreset)
@@ -29,6 +34,7 @@ struct ConversationModeBar: View {
                 .overlay(Capsule().strokeBorder(Theme.hairline))
             }
             .accessibilityLabel(approvalLabel)
+            .accessibilityHint("Applies to the next message")
 
             Menu {
                 ForEach(ReasoningEffort.allCases, id: \.self) { effort in
@@ -54,6 +60,8 @@ struct ConversationModeBar: View {
                 .background(Theme.surface, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.hairline))
             }
+            .accessibilityLabel("Effort: \(chat.effectiveReasoningEffort.rawValue.capitalized)")
+            .accessibilityHint("Applies to the next message")
 
             Spacer(minLength: 0)
 
@@ -72,7 +80,6 @@ struct ConversationModeBar: View {
         }
     }
 
-    @ViewBuilder
     private func approvalOption(_ title: String, mode: AgentApprovalMode?) -> some View {
         let isSelected = mode.map { chat.effectiveApprovalMode == $0 } ?? false
         Button {
