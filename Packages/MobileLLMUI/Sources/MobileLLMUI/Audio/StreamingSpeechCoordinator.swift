@@ -176,26 +176,45 @@ public final class StreamingSpeechCoordinator {
         lastPlaybackError = nil
     }
 
-    private var isLocalMLXActive: Bool {
-        selectedEngine(allowFallback: true)?.kind == .localMLX
+    private var activeSteppedKind: DrainEngineKind? {
+        let kind = selectedEngine(allowFallback: true)?.kind
+        return (kind == .localMLX || kind == .cloudOpenAI) ? kind : nil
     }
 
-    private var localMLXLimits: [Int] {
-        AppSettings.parsedLocalMLXBatchLimits(settings.localMLXBatchLimits)
+    private func steppedBatchLimits(for kind: DrainEngineKind) -> [Int] {
+        switch kind {
+        case .localMLX:
+            return AppSettings.parsedLocalMLXBatchLimits(settings.localMLXBatchLimits)
+        case .cloudOpenAI:
+            return AppSettings.parsedLocalMLXBatchLimits(settings.cloudTTSBatchLimits)
+        case .appleSystem:
+            return AppSettings.defaultLocalMLXBatchLimits
+        }
     }
 
-    private func makeSegmenter(forLocalMLX: Bool) -> SentenceSegmenter {
-        let limits = localMLXLimits
+    private func makeSegmenter(for kind: DrainEngineKind?) -> SentenceSegmenter {
+        guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
+            return SentenceSegmenter(
+                longClauseThreshold: defaultLongClauseThreshold,
+                firstClauseThreshold: nil
+            )
+        }
+        let limits = steppedBatchLimits(for: kind)
         return SentenceSegmenter(
-            longClauseThreshold: forLocalMLX ? max(12, limits[1] - 2) : defaultLongClauseThreshold,
-            firstClauseThreshold: forLocalMLX ? limits[0] : nil
+            longClauseThreshold: max(12, limits[1] - 2),
+            firstClauseThreshold: limits[0]
         )
     }
 
-    private func applySegmenterThresholds(forLocalMLX: Bool) {
-        let limits = localMLXLimits
-        segmenter.longClauseThreshold = forLocalMLX ? max(12, limits[1] - 2) : defaultLongClauseThreshold
-        segmenter.firstClauseThreshold = forLocalMLX ? limits[0] : nil
+    private func applySegmenterThresholds(for kind: DrainEngineKind?) {
+        guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
+            segmenter.longClauseThreshold = defaultLongClauseThreshold
+            segmenter.firstClauseThreshold = nil
+            return
+        }
+        let limits = steppedBatchLimits(for: kind)
+        segmenter.longClauseThreshold = max(12, limits[1] - 2)
+        segmenter.firstClauseThreshold = limits[0]
     }
 
     public func availableVoices() -> [TTSVoiceInfo] {
@@ -220,13 +239,13 @@ public final class StreamingSpeechCoordinator {
         preferSystemVoiceForActiveTurn = preferSystemVoice
         activeTurnMessageID = messageID
         hasFedStreamingText = false
-        applySegmenterThresholds(forLocalMLX: isLocalMLXActive)
+        applySegmenterThresholds(for: activeSteppedKind)
     }
 
     /// Clears buffered partial text when provisional answer output is discarded (e.g. before a tool call).
     public func discardBufferedStream() {
         segmenter.reset()
-        applySegmenterThresholds(forLocalMLX: isLocalMLXActive)
+        applySegmenterThresholds(for: activeSteppedKind)
         hasFedStreamingText = false
     }
 
@@ -237,7 +256,7 @@ public final class StreamingSpeechCoordinator {
             return
         }
         if !hasFedStreamingText {
-            applySegmenterThresholds(forLocalMLX: isLocalMLXActive)
+            applySegmenterThresholds(for: activeSteppedKind)
         }
         hasFedStreamingText = true
         isCurrentBatchComplete = false
@@ -260,7 +279,7 @@ public final class StreamingSpeechCoordinator {
             sentences = segmenter.finish()
         } else if let fullText, !fullText.isEmpty {
             // Non-streamed paths (e.g. Shortcuts completion) did not feed tokens incrementally.
-            var oneShot = makeSegmenter(forLocalMLX: isLocalMLXActive)
+            var oneShot = makeSegmenter(for: activeSteppedKind)
             sentences = oneShot.append(fullText) + oneShot.finish()
         } else {
             sentences = []
@@ -295,7 +314,8 @@ public final class StreamingSpeechCoordinator {
         }
         allowFallbackForActiveBatch = allowFallback
         isCurrentBatchComplete = true
-        var oneShot = makeSegmenter(forLocalMLX: resolved?.kind == .localMLX)
+        let kind = resolved?.kind
+        var oneShot = makeSegmenter(for: kind)
         let sentences = oneShot.append(text) + oneShot.finish()
         guard !sentences.isEmpty else {
             isCurrentBatchComplete = false
@@ -334,7 +354,7 @@ public final class StreamingSpeechCoordinator {
         cancelPrefetch()
         queue.removeAll(keepingCapacity: false)
         segmenter.reset()
-        applySegmenterThresholds(forLocalMLX: isLocalMLXActive)
+        applySegmenterThresholds(for: activeSteppedKind)
         drainTask?.cancel()
         drainTask = nil
         engine.stop()
@@ -637,8 +657,8 @@ public final class StreamingSpeechCoordinator {
         kind: DrainEngineKind,
         batchNumber: Int
     ) -> Int {
-        if kind == .localMLX {
-            let limits = localMLXLimits
+        if kind == .localMLX || kind == .cloudOpenAI {
+            let limits = steppedBatchLimits(for: kind)
             let index = min(max(batchNumber - 1, 0), 4)
             let configured = limits[index]
             return isVoiceCallActive ? min(configured, voiceCallBatchCharacterLimit) : configured
@@ -699,9 +719,9 @@ public final class StreamingSpeechCoordinator {
         let minPrefetchChars = effectiveLimit > 0
             ? min(baseMinPrefetchChars, effectiveLimit)
             : baseMinPrefetchChars
-        // For Local MLX batch #2, start prefetching as soon as any complete clause/sentence
-        // is queued so synthesis overlaps with the short batch #1 playback window.
-        let eagerSecondBatchPrefetch = ctx.engineKind == .localMLX && nextBatchNumber == 2
+        // For stepped neural TTS (Local MLX / Cloud), start prefetching batch #2 as soon as any
+        // complete clause/sentence is queued so synthesis overlaps with batch #1 playback.
+        let eagerSecondBatchPrefetch = (ctx.engineKind == .localMLX || ctx.engineKind == .cloudOpenAI) && nextBatchNumber == 2
         guard isCurrentBatchComplete || eagerSecondBatchPrefetch || queuedCharacterCount() >= minPrefetchChars else {
             return
         }

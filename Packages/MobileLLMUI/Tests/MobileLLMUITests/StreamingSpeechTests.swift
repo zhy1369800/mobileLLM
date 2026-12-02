@@ -965,8 +965,10 @@ final class StreamingSpeechTests: XCTestCase {
             ["这是第一句长度刚好十五个字哦。", "这是第二句长度刚好十五个字哦。这是第三句长度刚好十五个字哦。"]
         )
 
-        // 3. Cloud TTS keeps full batching even on the very first utterance.
+        // 3. Cloud TTS has its own independent 5-stage configurable batch limits.
         settings.ttsEngineKind = .cloudOpenAI
+        settings.cloudTTSBatchLimits = "24,28,38,55,75"
+        settings.localMLXBatchLimits = "50,50,50,50,50"
         let cloudEngine = MockPrefetchableTTSEngine(preferredBatchCharacterLimit: 280)
         let cloudCoordinator = StreamingSpeechCoordinator(
             engine: MockTTSEngine(),
@@ -974,10 +976,13 @@ final class StreamingSpeechTests: XCTestCase {
             settings: settings
         )
         cloudCoordinator.speakMessage(text: multiSentence, messageID: UUID())
-        for _ in 0..<15 where cloudCoordinator.isSpeaking {
+        for _ in 0..<20 where cloudCoordinator.isSpeaking {
             await Task.yield()
         }
-        XCTAssertEqual(cloudEngine.playedSegments, [multiSentence])
+        XCTAssertEqual(
+            cloudEngine.playedSegments,
+            ["这是第一句长度刚好十五个字哦。", "这是第二句长度刚好十五个字哦。", "这是第三句长度刚好十五个字哦。"]
+        )
     }
 
     func testLocalMLXUsesSteppedBatchLimitsAndEagerSecondBatchPrefetch() async {

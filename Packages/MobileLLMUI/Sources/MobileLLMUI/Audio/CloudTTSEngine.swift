@@ -88,8 +88,8 @@ public final class CloudTTSEngine: PrefetchableTTSEngine {
             self.session = session
         } else {
             let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 15
-            config.timeoutIntervalForResource = 45
+            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForResource = 60
             self.session = URLSession(configuration: config)
         }
         self.configurationProvider = configurationProvider

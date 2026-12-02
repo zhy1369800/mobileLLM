@@ -217,6 +217,8 @@ public final class AppSettings {
     public var cloudTTSModel: String { didSet { persist() } }
     /// Voice identifier for Cloud TTS (e.g. `alloy`, `nova`, or provider-specific voice ID).
     public var cloudTTSVoice: String { didSet { persist() } }
+    /// Comma-separated max characters for Cloud TTS batches #1, #2, #3, #4, and #5+.
+    public var cloudTTSBatchLimits: String { didSet { persist() } }
     /// Voice call barge-in mode (free voice interruption vs. keyword verification / manual only).
     public var voiceBargeInMode: VoiceBargeInMode { didSet { persist() } }
     /// Comma-separated keywords required to interrupt TTS when `voiceBargeInMode == .keyword`.
@@ -618,6 +620,7 @@ public final class AppSettings {
         cloudTTSBaseURL = snap?.cloudTTSBaseURL ?? "https://api.openai.com/v1"
         cloudTTSModel = snap?.cloudTTSModel ?? "tts-1"
         cloudTTSVoice = snap?.cloudTTSVoice ?? "alloy"
+        cloudTTSBatchLimits = snap?.cloudTTSBatchLimits ?? Self.defaultLocalMLXBatchLimitsString
         voiceBargeInMode = snap?.voiceBargeInMode ?? .free
         voiceBargeInKeywords = snap?.voiceBargeInKeywords ?? ""
         showVoiceSubtitles = snap?.showVoiceSubtitles ?? snap?.voiceSubtitlesEnabled ?? true
@@ -861,6 +864,7 @@ public final class AppSettings {
         var cloudTTSBaseURL: String? = nil
         var cloudTTSModel: String? = nil
         var cloudTTSVoice: String? = nil
+        var cloudTTSBatchLimits: String? = nil
         var voiceBargeInMode: VoiceBargeInMode? = nil
         var voiceBargeInKeywords: String? = nil
         /// Legacy decode-only fallback for `showVoiceSubtitles`.
@@ -944,6 +948,7 @@ public final class AppSettings {
                             cloudTTSBaseURL: cloudTTSBaseURL,
                             cloudTTSModel: cloudTTSModel,
                             cloudTTSVoice: cloudTTSVoice,
+                            cloudTTSBatchLimits: cloudTTSBatchLimits,
                             voiceBargeInMode: voiceBargeInMode,
                             voiceBargeInKeywords: voiceBargeInKeywords,
                             showVoiceSubtitles: showVoiceSubtitles,
@@ -1019,6 +1024,7 @@ public final class AppSettings {
         localMLXVoiceID = LocalTTSModelCatalog.defaultVoiceID
         localMLXFlowSteps = 6
         localMLXBatchLimits = Self.defaultLocalMLXBatchLimitsString
+        cloudTTSBatchLimits = Self.defaultLocalMLXBatchLimitsString
         voiceBargeInMode = .free
         voiceBargeInKeywords = ""
         showVoiceSubtitles = true
