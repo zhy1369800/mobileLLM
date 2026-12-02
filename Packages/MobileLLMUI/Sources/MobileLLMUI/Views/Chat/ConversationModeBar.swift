@@ -25,6 +25,7 @@ struct ConversationModeBar: View {
                 HStack(spacing: 4) {
                     Image(systemName: "lock.shield")
                     Text(approvalLabel)
+                        .lineLimit(1)
                 }
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(Theme.textSecondary)
@@ -33,7 +34,7 @@ struct ConversationModeBar: View {
                 .background(Theme.surface, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.hairline))
             }
-            .accessibilityLabel(approvalLabel)
+            .accessibilityLabel("Approval: \(approvalLabel)")
             .accessibilityHint("Applies to the next message")
 
             Menu {
@@ -74,9 +75,9 @@ struct ConversationModeBar: View {
 
     private var approvalLabel: String {
         switch chat.effectiveApprovalMode {
-        case .ask: "Approval: Ask"
-        case .safePreset: "Approval: Safe preset"
-        case .fullAccess: "Approval: Full access"
+        case .ask: "Ask"
+        case .safePreset: "Safe preset"
+        case .fullAccess: "Full access"
         }
     }
 

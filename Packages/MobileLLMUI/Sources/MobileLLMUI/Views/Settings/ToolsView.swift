@@ -31,7 +31,10 @@ struct ToolsView: View {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 accessSection
                 builtInSection
-                webProviderSection
+                if settings.deepSeekWebServiceID != nil
+                    || settings.onlineServices.contains(where: \.supportsDeepSeekWebAPI) {
+                    webProviderSection
+                }
                 searchEnginesSection
                 imageGenerationSection
                 section("Execution", icon: "terminal") {

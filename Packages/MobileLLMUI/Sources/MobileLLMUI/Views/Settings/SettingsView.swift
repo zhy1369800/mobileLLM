@@ -1286,8 +1286,10 @@ struct SettingsView: View {
             hairline
             row("Engine", "MLX · LLaMA")
             hairline
-            Text("A private, open-source LLM & agent runner for iOS and macOS.")
+            Text("Private open-source LLM & agent for iOS/macOS.")
                 .font(.caption).foregroundStyle(Theme.textTertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
     }
 
