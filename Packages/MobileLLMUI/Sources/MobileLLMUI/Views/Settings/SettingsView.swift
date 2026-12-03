@@ -296,7 +296,7 @@ struct SettingsView: View {
             hairline
             toggleRow(
                 "Voice call subtitles",
-                subtitle: "Show interactive live captions during voice calls.",
+                subtitle: "Show live captions during calls.",
                 isOn: $settings.showVoiceSubtitles
             )
             hairline
