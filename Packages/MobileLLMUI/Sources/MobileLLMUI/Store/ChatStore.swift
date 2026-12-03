@@ -2142,6 +2142,10 @@ public final class ChatStore {
             conversations[idx].title = ConversationText.title(goal)
         }
         conversations[idx].messages.append(user)
+        if let generation = currentGenerationModel() {
+            conversations[idx].modelID = generation.modelID
+            conversations[idx].variantID = generation.variantID
+        }
         conversations[idx].updatedAt = Date()
         persist(conversations[idx])
         workflowLaunchTasks[workflowID] = Task { @MainActor in
@@ -2524,7 +2528,8 @@ public final class ChatStore {
             createdAt: oldUser.createdAt,
             answer: oldUser.answer,
             parentID: oldUser.parentID,
-            attachments: oldUser.attachments
+            attachments: oldUser.attachments,
+            fileAttachments: oldUser.fileAttachments
         )
         conversations[ci].messages[ui] = user
         purgeAttachments(of: Array(conversations[ci].messages[mi...]))
@@ -2532,6 +2537,10 @@ public final class ChatStore {
         if let contextCutoff = conversations[ci].contextCutoffMessageID,
            !conversations[ci].messages.contains(where: { $0.id == contextCutoff }) {
             conversations[ci].contextCutoffMessageID = nil
+        }
+        if let generation = currentGenerationModel() {
+            conversations[ci].modelID = generation.modelID
+            conversations[ci].variantID = generation.variantID
         }
         let fresh = Message(role: .assistant, answer: "", parentID: user.id)
         conversations[ci].messages.append(fresh)
@@ -2611,9 +2620,14 @@ public final class ChatStore {
             createdAt: Date(),
             answer: text,
             parentID: oldUser.parentID,
-            attachments: oldUser.attachments
+            attachments: oldUser.attachments,
+            fileAttachments: oldUser.fileAttachments
         )
         conversations[ci].messages[mi] = user
+        if let generation = currentGenerationModel() {
+            conversations[ci].modelID = generation.modelID
+            conversations[ci].variantID = generation.variantID
+        }
         let assistant = Message(role: .assistant, answer: "", parentID: user.id)
         conversations[ci].messages.append(assistant)
         conversations[ci].updatedAt = Date()
