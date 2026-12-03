@@ -223,7 +223,7 @@ struct ModelsView: View {
     @ViewBuilder private var voiceModelsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             HStack(spacing: Theme.Space.xs) {
-                Text("Voice (Local MLX)")
+                Text("Voice")
                     .font(.headline).foregroundStyle(Theme.textPrimary)
                 Chip(text: "On-device TTS", filled: false)
                 Spacer()
