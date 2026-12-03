@@ -144,11 +144,9 @@ struct ToolsView: View {
 
     private var searchEnginesSection: some View {
         section("Web search", icon: "magnifyingglass") {
-            Picker("Search source", selection: cloudSearchBinding) {
-                Text("Built-in").tag(false)
-                Text("Cloud model").tag(true)
+            Segmented(selection: cloudSearchBinding, options: [false, true]) { useCloud in
+                useCloud ? "Cloud model" : "Built-in"
             }
-            .pickerStyle(.segmented)
             .disabled(!webSearchOn || (settings.onlineServices.isEmpty && !usingCloudSearch))
             .opacity(webSearchOn ? 1 : 0.5)
 
@@ -264,11 +262,12 @@ struct ToolsView: View {
 
     private var imageGenerationSection: some View {
         section("Image generation", icon: "photo.badge.plus") {
-            Picker("Image source", selection: $settings.imageGenBackendKind) {
-                Text("MCP tool").tag(ImageGenerationBackendKind.mcp)
-                Text("Cloud model").tag(ImageGenerationBackendKind.cloudModel)
+            Segmented(selection: $settings.imageGenBackendKind, options: ImageGenerationBackendKind.allCases) { kind in
+                switch kind {
+                case .mcp: "MCP tool"
+                case .cloudModel: "Cloud model"
+                }
             }
-            .pickerStyle(.segmented)
             .disabled(!imageGenOn)
             .opacity(imageGenOn ? 1 : 0.5)
 
