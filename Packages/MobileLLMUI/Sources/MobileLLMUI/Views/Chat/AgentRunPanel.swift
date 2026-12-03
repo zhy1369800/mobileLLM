@@ -249,6 +249,7 @@ struct AgentRunPanel: View {
                     .font(.caption)
                     .foregroundStyle(Theme.danger)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                     .padding(.bottom, 2)
             }
             ForEach(run.steps) { step in
