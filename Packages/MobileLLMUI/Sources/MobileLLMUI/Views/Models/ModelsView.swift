@@ -467,18 +467,39 @@ struct ModelCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             header
+            if !model.summary.isEmpty {
+                Text(model.summary)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !model.architecture.extraModalities.isEmpty { modalityRow }
             if !variant.isSystemProvided {
-                DisclosureGroup("Options · \(variant.quant.displayName)") {
+                DisclosureGroup {
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         engineAndQuant
-                        Text("Publisher: \(model.publisher)")
-                        Text("License: \(model.license.displayName)")
+                        Divider().overlay(Theme.hairline)
+                        metadataFooter
                     }
                     .font(.caption).foregroundStyle(Theme.textSecondary)
                     .padding(.top, Theme.Space.sm)
+                } label: {
+                    HStack(spacing: Theme.Space.sm) {
+                        Text("Options")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer(minLength: Theme.Space.sm)
+                        Text(optionsSummary)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .font(.callout).padding(.vertical, 4)
+                .tint(Theme.textSecondary)
+                .padding(.vertical, 4)
             }
             if hasElevatedMemoryRisk && !isActive {
                 Text("May exceed this device’s memory budget. Loading could be interrupted.")
@@ -491,6 +512,16 @@ struct ModelCard: View {
             .strokeBorder(isActive ? Theme.accent : .clear, lineWidth: 1.5))
     }
 
+    private var optionsSummary: String {
+        "\(activeVariantSummary) · \(Format.bytes(variant.totalOnDiskBytes))"
+    }
+
+    private var activeVariantSummary: String {
+        model.engines.count > 1
+            ? "\(engine.label) · \(variant.quant.displayName)"
+            : variant.quant.displayName
+    }
+
     /// What the checkpoint natively accepts beyond text. Vision GGUF variants with an mmproj can now take
     /// image input for real (llama.cpp mtmd); everything else stays honestly text-only, so the note never
     /// over-promises.
@@ -501,15 +532,29 @@ struct ModelCard: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            Text(model.displayName)
-                .font(.headline).foregroundStyle(Theme.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: Theme.Space.sm) {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+                titleText(singleLine: true)
                 if isRecommended { Chip(text: "Recommended", filled: true) }
+                Spacer(minLength: Theme.Space.sm)
                 if !systemModelBlocked { LLMFitBadge(presentation: presentation) }
             }
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+                    titleText(singleLine: false)
+                    Spacer(minLength: Theme.Space.sm)
+                    if !systemModelBlocked { LLMFitBadge(presentation: presentation) }
+                }
+                if isRecommended { Chip(text: "Recommended", filled: true) }
+            }
         }
+    }
+
+    private func titleText(singleLine: Bool) -> some View {
+        Text(model.displayName)
+            .font(.headline).foregroundStyle(Theme.textPrimary)
+            .lineLimit(singleLine ? 1 : nil)
+            .fixedSize(horizontal: singleLine, vertical: !singleLine)
     }
 
     @ViewBuilder private var engineAndQuant: some View {
@@ -519,7 +564,7 @@ struct ModelCard: View {
             if model.engines.count > 1 {
                 matrixRow(label: "Engine") {
                     Segmented(selection: engineBinding, options: model.engines) { $0.label }
-                        .frame(maxWidth: 240)
+                        .frame(maxWidth: .infinity)
                 }
             }
             // Precision as chips — each carries its own fit dot, so the whole matrix reads at a glance.
@@ -531,18 +576,22 @@ struct ModelCard: View {
                     .padding(.vertical, 1)
                 }
             }
-            HStack(spacing: Theme.Space.xs) {
-                Text(variant.quant.displayName).font(.caption.weight(.medium)).foregroundStyle(Theme.textSecondary)
-                Text("·").foregroundStyle(Theme.textTertiary)
-                // An OS-provided model has no download: "Zero KB" would be a technically-true absurdity,
-                // so say what's actually true instead.
-                Text(variant.isSystemProvided ? "Built into the system"
-                                              : Format.bytes(variant.totalOnDiskBytes))
-                    .font(.caption.monospacedDigit()).foregroundStyle(Theme.textPrimary)
-                Spacer()
-            }
-            .padding(.top, 1)
         }
+    }
+
+    private var metadataFooter: some View {
+        HStack(spacing: Theme.Space.sm) {
+            Text(model.publisher)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: Theme.Space.sm)
+            Text(model.license.displayName)
+                .foregroundStyle(model.license == .unknown ? Theme.fitAmber : Theme.textTertiary)
+                .lineLimit(1)
+        }
+        .font(.caption2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Publisher \(model.publisher), license \(model.license.displayName)")
     }
 
     private func matrixRow<Content: View>(label: String, @ViewBuilder _ content: () -> Content) -> some View {
@@ -690,13 +739,11 @@ struct ModelCard: View {
     }
 
     private func pausedRow(_ download: VariantDownload) -> some View {
-        HStack(spacing: Theme.Space.sm) {
-            Button { models.download(variant) } label: {
-                Label("Resume · \(Int(download.fraction * 100))%", systemImage: "arrow.down.circle")
-            }
-            .buttonStyle(StudioButtonStyle(.secondary))
-            Spacer()
+        Button { models.download(variant) } label: {
+            Label("Resume · \(Int(download.fraction * 100))%", systemImage: "arrow.down.circle")
+                .frame(maxWidth: .infinity)
         }
+        .buttonStyle(StudioButtonStyle(.secondary))
     }
 
     private func errorRow(_ message: String) -> some View {
@@ -704,6 +751,7 @@ struct ModelCard: View {
             Text(message).font(.caption2).foregroundStyle(Theme.danger).lineLimit(2)
             Button { models.download(variant) } label: {
                 Label("Retry download", systemImage: "arrow.clockwise")
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(StudioButtonStyle(.secondary))
         }
@@ -723,40 +771,49 @@ struct ModelCard: View {
             if isActive {
                 Label("Active", systemImage: "checkmark.circle.fill")
                     .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
+                Spacer()
+                Text(activeVariantSummary)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
             } else {
                 Button {
                     onUse(model, variant)
                 } label: {
-                    if isActivating {
-                        HStack(spacing: Theme.Space.xs) {
-                            ProgressView().controlSize(.small).tint(Theme.onAccent)
-                            Text(loadingLabel)
+                    Group {
+                        if isActivating {
+                            HStack(spacing: Theme.Space.xs) {
+                                ProgressView().controlSize(.small).tint(Theme.onAccent)
+                                Text(loadingLabel)
+                            }
+                        } else {
+                            Label("Use", systemImage: "bolt.fill")
                         }
-                    } else {
-                        Label("Use", systemImage: "bolt.fill")
                     }
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(StudioButtonStyle(.primary))
                 // Disable every Use while a load is running (per-variant spinner shows which one).
                 .disabled(activationBusy)
                 .accessibilityLabel(isActivating ? "Loading \(model.displayName)" : "Use \(model.displayName)")
             }
-            Spacer()
             Button(role: .destructive) { onDelete(variant) } label: {
-                Image(systemName: "trash").foregroundStyle(Theme.textSecondary)
+                Image(systemName: "trash")
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).strokeBorder(Theme.hairline))
             }
             .buttonStyle(.plain).disabled(isActivating).accessibilityLabel("Delete \(model.displayName)")
         }
     }
 
     private var downloadRow: some View {
-        HStack {
-            Button { models.download(variant) } label: {
-                Label("Download · \(Format.bytes(variant.totalOnDiskBytes))", systemImage: "arrow.down.circle")
-            }
-            .buttonStyle(StudioButtonStyle(.secondary))
-            Spacer()
+        Button { models.download(variant) } label: {
+            Label("Download · \(Format.bytes(variant.totalOnDiskBytes))", systemImage: "arrow.down.circle")
+                .frame(maxWidth: .infinity)
         }
+        .buttonStyle(StudioButtonStyle(.secondary))
     }
 }
 
