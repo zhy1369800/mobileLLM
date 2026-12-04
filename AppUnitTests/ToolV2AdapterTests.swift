@@ -1532,6 +1532,39 @@ final class ToolV2AdapterTests: XCTestCase {
             .frozenInputs(snapshot: snapshot, artifactReferences: [])
         let visionID = try AgentToolLogicalID(providerID: "builtin", name: "vision_analysis")
         XCTAssertTrue(frozen.explicitlyRequestedToolIDs.contains(visionID))
+
+        // Regression: an older conversation whose materialized policy lacks `vision_analysis`
+        // (and even had masterEnabled = false) still gets `vision_analysis` when enabled globally.
+        let calculatorID = try AgentToolLogicalID(providerID: "builtin", name: "calculator")
+        let legacyPolicy = try ConversationToolPolicy(
+            masterEnabled: false,
+            allowedToolIDs: [calculatorID],
+            pinnedToolIDs: [],
+            selectionPolicyVersion: 1,
+            materializedFromGlobalTemplate: true
+        )
+        let legacyConvo = Conversation(
+            modelID: LLMCatalog.bonsai8b.id,
+            variantID: LLMCatalog.bonsai8b.defaultVariantValue.id,
+            messages: [Message(role: .user, answer: "Inspect legacy attachment", fileAttachments: [file])],
+            toolPolicy: legacyPolicy
+        )
+        container.chat.conversations = [legacyConvo]
+        let legacySnapshot = try XCTUnwrap(makeAgentSnapshot(
+            container: container,
+            conversationID: legacyConvo.id,
+            userTurnID: legacyConvo.messages[0].id,
+            text: "Inspect legacy attachment",
+            imageRefs: [],
+            downloadBase: directory,
+            onlineConfigBox: config
+        ))
+        XCTAssertTrue(legacySnapshot.visionToolUsesCloudModel)
+        XCTAssertTrue(legacySnapshot.toolsEnabled)
+        XCTAssertTrue(legacySnapshot.localToolNames.contains("vision_analysis"))
+        XCTAssertEqual(legacySnapshot.toolPolicy?.masterEnabled, true)
+        XCTAssertTrue(legacySnapshot.toolPolicy?.allowedToolIDs.contains(visionID) == true)
+        XCTAssertEqual(legacySnapshot.visionAnalysisDestinations, [destination])
     }
 
     @MainActor

@@ -1261,17 +1261,26 @@ func makeAgentSnapshot(
         localToolNames = container.settings.builtInToolConfig.enabled.map(\.rawValue).sorted()
     }
     let visionToolUsesCloudModel = !onlineDirectVision
-        && toolsEnabled
-        && localToolNames.contains(ToolID.visionAnalysis.rawValue)
+        && container.settings.isVisionToolEnabled
         && visionService != nil
+    let effectiveToolsEnabled = toolsEnabled || visionToolUsesCloudModel
     if suppressClientWebSearch {
         localToolNames.removeAll { $0 == "web_search" }
     }
-    if !visionToolUsesCloudModel {
+    if visionToolUsesCloudModel {
+        if !localToolNames.contains(ToolID.visionAnalysis.rawValue) {
+            localToolNames.append(ToolID.visionAnalysis.rawValue)
+            localToolNames.sort()
+        }
+    } else {
         localToolNames.removeAll { $0 == ToolID.visionAnalysis.rawValue }
     }
     let effectiveToolPolicy: ConversationToolPolicy?
-    if (suppressClientWebSearch || !visionToolUsesCloudModel), let policy = conversation.toolPolicy {
+    if let policy = conversation.toolPolicy {
+        let visionLogicalID = try? AgentToolLogicalID(
+            providerID: "builtin",
+            name: ToolID.visionAnalysis.rawValue
+        )
         let keep: (AgentToolLogicalID) -> Bool = {
             if $0.providerID == "builtin", suppressClientWebSearch, $0.name == "web_search" {
                 return false
@@ -1281,15 +1290,26 @@ func makeAgentSnapshot(
             }
             return true
         }
-        effectiveToolPolicy = (try? ConversationToolPolicy(
-            masterEnabled: policy.masterEnabled,
-            allowedToolIDs: policy.allowedToolIDs.filter(keep),
-            pinnedToolIDs: policy.pinnedToolIDs.filter(keep),
-            selectionPolicyVersion: policy.selectionPolicyVersion,
-            materializedFromGlobalTemplate: policy.materializedFromGlobalTemplate
-        )) ?? policy
+        var allowed = policy.allowedToolIDs.filter(keep)
+        if visionToolUsesCloudModel, let visionLogicalID, !allowed.contains(visionLogicalID) {
+            allowed.append(visionLogicalID)
+        }
+        let needsPolicyRewrite = suppressClientWebSearch
+            || !visionToolUsesCloudModel
+            || (visionToolUsesCloudModel && (!policy.masterEnabled || (visionLogicalID.map { !policy.allowedToolIDs.contains($0) } ?? false)))
+        if needsPolicyRewrite {
+            effectiveToolPolicy = (try? ConversationToolPolicy(
+                masterEnabled: effectiveToolsEnabled,
+                allowedToolIDs: allowed,
+                pinnedToolIDs: policy.pinnedToolIDs.filter(keep),
+                selectionPolicyVersion: policy.selectionPolicyVersion,
+                materializedFromGlobalTemplate: policy.materializedFromGlobalTemplate
+            )) ?? policy
+        } else {
+            effectiveToolPolicy = policy
+        }
     } else {
-        effectiveToolPolicy = conversation.toolPolicy
+        effectiveToolPolicy = nil
     }
     // Auto-compaction (local runs only): messages up to the persisted cutoff are replaced by their summary
     // in the system prompt. Disabled, online, or a stale cutoff leaves history exactly as it was.
@@ -1336,7 +1356,7 @@ func makeAgentSnapshot(
         topP: sampling?.topP ?? container.settings.topP,
         topK: container.settings.topK,
         repetitionPenalty: container.settings.repetitionPenalty,
-        toolsEnabled: toolsEnabled,
+        toolsEnabled: effectiveToolsEnabled,
         localToolNames: localToolNames,
         memorySeamAvailable: container.settings.memoryEnabled && container.chat.memoryBook != nil,
         eventSeamAvailable: container.toolEventStore != nil,

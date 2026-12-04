@@ -222,4 +222,42 @@ final class VisionToolAttachmentTests: XCTestCase {
             XCTAssertEqual(available, ["slides.pptx", "image_1.jpg"])
         }
     }
+
+    func testInlineUTF8TextExtractsFullTextAndSkipsBinaryMedia() {
+        let largeCode = String(repeating: "print('hello')\n", count: 3_000) // > 32,000 chars
+        let pyAttachment = OnlineCompletionClient.MultimodalAttachment(
+            fileName: "script.py",
+            mimeType: "text/x-python",
+            data: Data(largeCode.utf8)
+        )
+        XCTAssertEqual(OnlineCompletionClient.inlineUTF8Text(for: pyAttachment), largeCode)
+
+        let jsonAttachment = OnlineCompletionClient.MultimodalAttachment(
+            fileName: "config.json",
+            mimeType: "application/json",
+            data: Data(#"{"key":"value"}"#.utf8)
+        )
+        XCTAssertEqual(OnlineCompletionClient.inlineUTF8Text(for: jsonAttachment), #"{"key":"value"}"#)
+
+        let pdfAttachment = OnlineCompletionClient.MultimodalAttachment(
+            fileName: "doc.pdf",
+            mimeType: "application/pdf",
+            data: Data("%PDF-1.7".utf8)
+        )
+        XCTAssertNil(OnlineCompletionClient.inlineUTF8Text(for: pdfAttachment))
+
+        let docxAttachment = OnlineCompletionClient.MultimodalAttachment(
+            fileName: "sheet.docx",
+            mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            data: Data([0x50, 0x4B, 0x03, 0x04])
+        )
+        XCTAssertNil(OnlineCompletionClient.inlineUTF8Text(for: docxAttachment))
+
+        let nulTextAttachment = OnlineCompletionClient.MultimodalAttachment(
+            fileName: "weird.txt",
+            mimeType: "text/plain",
+            data: Data([0x41, 0x00, 0x42])
+        )
+        XCTAssertNil(OnlineCompletionClient.inlineUTF8Text(for: nulTextAttachment))
+    }
 }

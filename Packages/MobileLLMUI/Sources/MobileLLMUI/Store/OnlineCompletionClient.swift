@@ -194,6 +194,36 @@ public struct OnlineCompletionClient: Sendable {
         }
     }
 
+    private static let inlineTextExtensions: Set<String> = [
+        "txt", "md", "markdown", "csv", "tsv", "json", "yaml", "yml",
+        "xml", "html", "htm", "css", "js", "ts", "tsx", "jsx",
+        "py", "swift", "kt", "java", "c", "cpp", "h", "hpp",
+        "rs", "go", "rb", "php", "sh", "sql", "log", "ini", "toml",
+    ]
+
+    /// Decodes plain-text / source-code attachments as full UTF-8 text (without local 32k truncation)
+    /// so every OpenAI-compatible multimodal gateway can read them reliably without `input_file` rejections.
+    /// PDFs, Office files, images, audio, video, and binary blobs return `nil` and keep raw multimodal upload.
+    public static func inlineUTF8Text(for attachment: MultimodalAttachment) -> String? {
+        guard !attachment.data.isEmpty else { return nil }
+        let lowerMime = attachment.mimeType.lowercased()
+        let ext = (attachment.fileName as NSString).pathExtension.lowercased()
+        let isTextMime = lowerMime.hasPrefix("text/")
+            || [
+                "application/json",
+                "application/xml",
+                "application/javascript",
+                "application/x-yaml",
+                "application/yaml",
+            ].contains(lowerMime)
+        guard isTextMime || inlineTextExtensions.contains(ext) else { return nil }
+        let hasUTF16BOM = attachment.data.starts(with: [0xFE, 0xFF]) || attachment.data.starts(with: [0xFF, 0xFE])
+        if !hasUTF16BOM, attachment.data.prefix(4_096).contains(0x00) {
+            return nil
+        }
+        return String(data: attachment.data, encoding: .utf8)
+    }
+
     /// Sends one or more user-attached files/images along with an inspection prompt to a configured
     /// online multimodal service using `/responses` with automatic `/chat/completions` fallback.
     public func analyzeAttachments(
@@ -216,7 +246,7 @@ public struct OnlineCompletionClient: Sendable {
             Do not fabricate content that is not present in the attachments.
             """
 
-        var userText = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        var baseUserText = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackBlocks = attachments.compactMap { item -> String? in
             guard item.data.isEmpty,
                   let text = item.fallbackText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -225,65 +255,8 @@ public struct OnlineCompletionClient: Sendable {
             return "<file name=\"\(item.fileName)\">\n\(text)\n</file>"
         }
         if !fallbackBlocks.isEmpty {
-            userText = fallbackBlocks.joined(separator: "\n\n") + "\n\n" + userText
+            baseUserText = fallbackBlocks.joined(separator: "\n\n") + "\n\n" + baseUserText
         }
-
-        var responsesParts: [[String: Any]] = [
-            ["type": "input_text", "text": userText],
-        ]
-        var chatParts: [[String: Any]] = [
-            ["type": "text", "text": userText],
-        ]
-
-        for attachment in attachments where !attachment.data.isEmpty {
-            let lowerMime = attachment.mimeType.lowercased()
-            let base64 = attachment.data.base64EncodedString()
-            let dataURL = "data:\(attachment.mimeType);base64,\(base64)"
-
-            if lowerMime.hasPrefix("image/") {
-                responsesParts.append([
-                    "type": "input_image",
-                    "image_url": dataURL,
-                ])
-                chatParts.append([
-                    "type": "image_url",
-                    "image_url": ["url": dataURL],
-                ])
-            } else if lowerMime.hasPrefix("audio/") {
-                let format = Self.audioFormat(fileName: attachment.fileName, mimeType: lowerMime)
-                let audioPart: [String: Any] = [
-                    "type": "input_audio",
-                    "input_audio": [
-                        "data": base64,
-                        "format": format,
-                    ],
-                ]
-                responsesParts.append(audioPart)
-                chatParts.append(audioPart)
-            } else {
-                responsesParts.append([
-                    "type": "input_file",
-                    "filename": attachment.fileName,
-                    "file_data": dataURL,
-                ])
-                chatParts.append([
-                    "type": "file",
-                    "file": [
-                        "filename": attachment.fileName,
-                        "file_data": dataURL,
-                    ],
-                ])
-            }
-        }
-
-        let responsesInput: [[String: Any]] = [
-            ["role": "system", "content": systemPrompt],
-            ["role": "user", "content": responsesParts],
-        ]
-        let chatMessages: [[String: Any]] = [
-            ["role": "system", "content": systemPrompt],
-            ["role": "user", "content": chatParts],
-        ]
 
         func makeRequest(_ dialect: OnlineWireDialect) throws -> URLRequest {
             let suffix = dialect == .chatCompletions ? "/chat/completions" : "/responses"
@@ -297,12 +270,78 @@ public struct OnlineCompletionClient: Sendable {
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
             request.timeoutInterval = timeout
-            let body: [String: Any] = dialect == .responses
-                ? ["model": model, "input": responsesInput, "temperature": temperature,
-                   "max_output_tokens": maxOutputTokens]
-                : ["model": model, "messages": chatMessages, "temperature": temperature,
-                   "max_tokens": maxOutputTokens]
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            // Construct ONLY the active dialect inside autoreleasepool so base64/dataURL buffers and
+            // Objective-C bridged dictionaries are released before waiting on the network response.
+            request.httpBody = try autoreleasepool {
+                var inlineTextBlocks: [String] = []
+                var mediaParts: [[String: Any]] = []
+
+                for attachment in attachments where !attachment.data.isEmpty {
+                    autoreleasepool {
+                        if let text = Self.inlineUTF8Text(for: attachment) {
+                            inlineTextBlocks.append("<file name=\"\(attachment.fileName)\">\n\(text)\n</file>")
+                            return
+                        }
+                        let lowerMime = attachment.mimeType.lowercased()
+                        let base64 = attachment.data.base64EncodedString()
+                        if lowerMime.hasPrefix("audio/") {
+                            let format = Self.audioFormat(fileName: attachment.fileName, mimeType: lowerMime)
+                            mediaParts.append([
+                                "type": "input_audio",
+                                "input_audio": [
+                                    "data": base64,
+                                    "format": format,
+                                ],
+                            ])
+                            return
+                        }
+                        let dataURL = "data:\(attachment.mimeType);base64,\(base64)"
+                        if lowerMime.hasPrefix("image/") {
+                            if dialect == .responses {
+                                mediaParts.append([
+                                    "type": "input_image",
+                                    "image_url": dataURL,
+                                ])
+                            } else {
+                                mediaParts.append([
+                                    "type": "image_url",
+                                    "image_url": ["url": dataURL],
+                                ])
+                            }
+                        } else if dialect == .responses {
+                            mediaParts.append([
+                                "type": "input_file",
+                                "filename": attachment.fileName,
+                                "file_data": dataURL,
+                            ])
+                        } else {
+                            mediaParts.append([
+                                "type": "file",
+                                "file": [
+                                    "filename": attachment.fileName,
+                                    "file_data": dataURL,
+                                ],
+                            ])
+                        }
+                    }
+                }
+
+                let combinedUserText = inlineTextBlocks.isEmpty
+                    ? baseUserText
+                    : inlineTextBlocks.joined(separator: "\n\n") + "\n\n" + baseUserText
+                let textPartType = dialect == .responses ? "input_text" : "text"
+                let parts: [[String: Any]] = [["type": textPartType, "text": combinedUserText]] + mediaParts
+                let messages: [[String: Any]] = [
+                    ["role": "system", "content": systemPrompt],
+                    ["role": "user", "content": parts],
+                ]
+                let body: [String: Any] = dialect == .responses
+                    ? ["model": model, "input": messages, "temperature": temperature,
+                       "max_output_tokens": maxOutputTokens]
+                    : ["model": model, "messages": messages, "temperature": temperature,
+                       "max_tokens": maxOutputTokens]
+                return try JSONSerialization.data(withJSONObject: body)
+            }
             return request
         }
 

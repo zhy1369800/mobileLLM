@@ -104,7 +104,9 @@ struct SettingsView: View {
             Text(eraseError ?? "Try the erase again.")
         }
         // A sheet, not a push: the macOS detail column isn't inside a NavigationStack.
-        .sheet(isPresented: $showTools) {
+        .sheet(isPresented: $showTools, onDismiss: {
+            container.chat.applyCurrentToolSelectionToActiveConversation()
+        }) {
             NavigationStack {
                 ToolsView(settings: settings,
                           eventStore: container.toolEventStore,
