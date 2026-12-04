@@ -1297,15 +1297,32 @@ public final class ChatStore {
     /// alone, and an empty legacy variant id means "any installed variant of this model".
     public func restoreConversationModelIfNeeded() {
         guard streaming == nil, let convo = activeConversation, !convo.modelID.isEmpty else { return }
+        if convo.modelID.hasPrefix("shortcuts:") {
+            let shortcutName = String(convo.modelID.dropFirst("shortcuts:".count))
+            if let service = settings.shortcutsServices.first(where: { $0.shortcutName == shortcutName }) {
+                if settings.openAIOnlineEnabled {
+                    settings.openAIOnlineEnabled = false
+                }
+                if settings.shortcutsActiveService?.id != service.id {
+                    settings.setShortcutsServiceEnabled(id: service.id, enabled: true)
+                }
+            }
+            return
+        }
         // An online thread remembers the service model id; reopen it by arming the same selection.
         // No local weights are involved, so there is nothing to load or restore.
         if let parts = OnlineModelIdentity.serviceParts(fromConversationModelID: convo.modelID) {
+            if settings.shortcutsModelActive {
+                settings.disableAllShortcutsServices()
+            }
             // Re-arm the exact service the thread used. If the service was deleted, recreate a minimal
             // entry so the thread's model identity stays truthful and sends fail closed on the missing key.
             if var existing = settings.onlineServices.first(where: { $0.id == parts.serviceID }) {
-                existing.modelID = parts.model
-                existing.isEnabled = true
-                settings.upsertOnlineService(existing)
+                if !existing.isEnabled || existing.modelID != parts.model {
+                    existing.modelID = parts.model
+                    existing.isEnabled = true
+                    settings.upsertOnlineService(existing)
+                }
             } else {
                 settings.upsertOnlineService(OnlineService(
                     id: parts.serviceID,
@@ -1316,6 +1333,12 @@ public final class ChatStore {
                 ))
             }
             return
+        }
+        if settings.shortcutsModelActive {
+            settings.disableAllShortcutsServices()
+        }
+        if settings.openAIOnlineEnabled {
+            settings.openAIOnlineEnabled = false
         }
         let modelDiffers = convo.modelID != activeModel?.model.id
         let variantDiffers: Bool

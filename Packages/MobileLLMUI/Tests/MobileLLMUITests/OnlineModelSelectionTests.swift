@@ -100,6 +100,58 @@ final class OnlineModelSelectionTests: XCTestCase {
         XCTAssertEqual(settings.openAIModelID, "gateway-model")
     }
 
+    func testSwitchingBetweenLocalOnlineAndShortcutsConversationsRestoresMutuallyExclusiveModels() {
+        let (store, dir) = tempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = makeOnlineSettings()
+        settings.upsertShortcutsService(ShortcutsService(
+            name: "豆包",
+            shortcutName: "问豆包",
+            isEnabled: false
+        ))
+        let localModel = LLMCatalog.bonsai8b
+        let localVariant = localModel.defaultVariantValue
+        let localConvo = Conversation(
+            modelID: localModel.id,
+            variantID: localVariant.id,
+            messages: [Message(role: .user, answer: "local")]
+        )
+        let onlineConvo = Conversation(
+            modelID: "online.responses:responses-api-key:gateway-model",
+            variantID: "online.default",
+            messages: [Message(role: .user, answer: "online")]
+        )
+        let shortcutsConvo = Conversation(
+            modelID: "shortcuts:问豆包",
+            variantID: "shortcuts.default",
+            messages: [Message(role: .user, answer: "shortcut")]
+        )
+        let chat = ChatStore(
+            engine: MockLLMEngine(script: .init()),
+            store: store,
+            settings: settings,
+            activeModel: LoadedModel(model: localModel, variant: localVariant)
+        )
+        chat.conversations = [localConvo, onlineConvo, shortcutsConvo]
+
+        chat.select(onlineConvo.id)
+        XCTAssertTrue(chat.isOnlineActive)
+        XCTAssertFalse(chat.isShortcutsActive)
+
+        chat.select(localConvo.id)
+        XCTAssertFalse(chat.isOnlineActive)
+        XCTAssertFalse(chat.isShortcutsActive)
+        XCTAssertFalse(settings.openAIOnlineEnabled)
+
+        chat.select(shortcutsConvo.id)
+        XCTAssertTrue(chat.isShortcutsActive)
+        XCTAssertFalse(chat.isOnlineActive)
+
+        chat.select(onlineConvo.id)
+        XCTAssertFalse(chat.isShortcutsActive)
+        XCTAssertTrue(chat.isOnlineActive)
+    }
+
     func testOnlineSendRejectsImagesWithoutLosingTheDraft() {
         let (store, dir) = tempStore()
         defer { try? FileManager.default.removeItem(at: dir) }
