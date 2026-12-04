@@ -130,6 +130,14 @@ private struct ThinkingChunkRow: View, Equatable {
     }
 }
 
+private struct ThinkingPreviewHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
 /// The signature thinking disclosure (DESIGN §4): auto-expanded while `<think>` streams; auto-collapses
 /// to "Thought for Ns" when the first answer token arrives; tap to re-read. Honors the Settings
 /// display mode (auto-collapse / always-expand / hidden) and Reduce Motion.
@@ -159,6 +167,7 @@ struct ThinkingDisclosure: View {
 
     @State private var timeline: ThinkingTimeline
     @State private var isLiveFullExpanded = false
+    @State private var compactContentHeight: CGFloat = 0
 
     init(reasoning: String, phase: Phase, displayMode: ThinkingDisplayMode, isLive: Bool = false) {
         self.reasoning = reasoning
@@ -232,6 +241,11 @@ struct ThinkingDisclosure: View {
         }
     }
 
+    static func compactViewportHeight(contentHeight: CGFloat) -> CGFloat {
+        guard contentHeight > 0 else { return 24 }
+        return min(compactPreviewHeight, contentHeight)
+    }
+
     private var currentBodyPresentation: BodyPresentation {
         Self.bodyPresentation(
             phase: phase,
@@ -275,27 +289,49 @@ struct ThinkingDisclosure: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
 
+        let isOverflowing = compactContentHeight > Self.compactPreviewHeight
+        let viewportHeight = Self.compactViewportHeight(contentHeight: compactContentHeight)
+
         Group {
             if presentation == .compactPreview {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         chunkStack
-                            .padding(.vertical, 6)
+                            .padding(.vertical, isOverflowing ? 6 : 2)
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: ThinkingPreviewHeightPreferenceKey.self,
+                                        value: geo.size.height
+                                    )
+                                }
+                            )
                     }
                     .allowsHitTesting(false)
-                    .frame(height: Self.compactPreviewHeight)
+                    .frame(height: viewportHeight)
                     .mask(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: .black, location: 0.16),
-                                .init(color: .black, location: 0.84),
-                                .init(color: .clear, location: 1.0),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
+                        Group {
+                            if isOverflowing {
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .clear, location: 0.0),
+                                        .init(color: .black, location: 0.16),
+                                        .init(color: .black, location: 0.84),
+                                        .init(color: .clear, location: 1.0),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            } else {
+                                Color.black
+                            }
+                        }
                     )
+                    .onPreferenceChange(ThinkingPreviewHeightPreferenceKey.self) { height in
+                        if abs(compactContentHeight - height) > 0.5 {
+                            compactContentHeight = height
+                        }
+                    }
                     .onAppear {
                         proxy.scrollTo(Self.previewBottomID, anchor: .bottom)
                     }

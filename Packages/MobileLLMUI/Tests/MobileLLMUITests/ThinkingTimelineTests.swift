@@ -208,5 +208,11 @@ final class ThinkingTimelineTests: XCTestCase {
             ),
             .hidden
         )
+
+        // Compact preview grows with content up to the 112pt ceiling.
+        XCTAssertEqual(ThinkingDisclosure.compactViewportHeight(contentHeight: 0), 24)
+        XCTAssertEqual(ThinkingDisclosure.compactViewportHeight(contentHeight: 42), 42)
+        XCTAssertEqual(ThinkingDisclosure.compactViewportHeight(contentHeight: 112), 112)
+        XCTAssertEqual(ThinkingDisclosure.compactViewportHeight(contentHeight: 480), 112)
     }
 }
