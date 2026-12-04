@@ -71,7 +71,7 @@ struct QuickToolsPickerSheet: View {
     }
 
     private static let networkToolRows =
-        BuiltInToolRow.all.filter { ["web_search", "generate_image", "fetch_webpage", "wikipedia"].contains($0.id) }
+        BuiltInToolRow.all.filter { ["web_search", "generate_image", "vision_analysis", "fetch_webpage", "wikipedia"].contains($0.id) }
     private static let onDeviceToolRows =
         BuiltInToolRow.all.filter { ["calculator", "clock", "memory"].contains($0.id) }
     private static let personalToolRows =

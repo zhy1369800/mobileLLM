@@ -123,6 +123,17 @@ public actor ConversationStore {
         try FileManager.default.copyItem(at: sourceURL, to: dest)
     }
 
+    /// Load persisted raw attachment bytes by filename under `attachments/` (nil if invalid or missing).
+    public func attachmentFileData(_ fileName: String) -> Data? {
+        let cleaned = (fileName as NSString).lastPathComponent
+        guard !cleaned.isEmpty,
+              cleaned == fileName,
+              cleaned != ".",
+              cleaned != ".."
+        else { return nil }
+        return try? Data(contentsOf: attachmentsDirectory.appending(component: cleaned))
+    }
+
     /// Remove persisted raw file attachments best-effort.
     public func removeAttachmentFiles(_ fileNames: [String]) async {
         guard !eraseInProgress, !fileNames.isEmpty else { return }

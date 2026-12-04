@@ -55,7 +55,8 @@ extension ChatStore {
     /// the (already-loaded) encoded bytes for a message's attachments; user turns carry them to the
     /// vision engine.
     public static func chatTurns(messages: [Message], systemPrompt: String?, cap: Int,
-                                 images: (Message) -> [Data] = { _ in [] }) -> [ChatTurn] {
+                                 images: (Message) -> [Data] = { _ in [] },
+                                 delegateAttachmentsToVisionTool: Bool = false) -> [ChatTurn] {
         var systemTurn: ChatTurn?
         var systemTokens = 0
         if let prompt = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
@@ -93,7 +94,11 @@ extension ChatStore {
                     kept.append(turn)
                 }
             } else {
-                kept.append(ChatTurn(role: role, content: message.modelInputText, images: turnImages))
+                kept.append(ChatTurn(
+                    role: role,
+                    content: message.modelInputText(delegateAttachmentsToVisionTool: delegateAttachmentsToVisionTool),
+                    images: turnImages
+                ))
             }
             budget -= tokens
             if budget <= 0 { break }

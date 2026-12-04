@@ -82,7 +82,7 @@ public enum AppLocalToolIDs {
         "calculator", "current_datetime", "wikipedia", "web_search", "fetch_webpage",
         "remember", "recall", "calendar_event_tool",
         "reminder_task_tool", "location_info_tool", "map_kit_tool", "shortcut_automation_tool",
-        "generate_image",
+        "generate_image", "vision_analysis",
     ]
 
     public static var current: [AgentToolLogicalID] {

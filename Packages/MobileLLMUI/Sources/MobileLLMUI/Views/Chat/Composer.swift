@@ -92,7 +92,9 @@ struct Composer: View {
                       maxSelectionCount: ChatStore.maxAttachments, matching: .images)
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: DocumentTextExtractor.supportedContentTypes,
+            allowedContentTypes: chat.usesCloudVisionToolForAttachments
+                ? DocumentTextExtractor.cloudVisionSupportedContentTypes
+                : DocumentTextExtractor.supportedContentTypes,
             allowsMultipleSelection: true
         ) { result in
             switch result {
@@ -666,14 +668,16 @@ struct Composer: View {
                     Label(count > 0 ? "Skills (\(count))" : "Skills", systemImage: "sparkles")
                 }
             }
-            Divider()
-            Button {
-                focused = false
-                showFileImporter = true
-            } label: {
-                Label("Upload File", systemImage: "doc.text")
+            if chat.canShowUploadFile {
+                Divider()
+                Button {
+                    focused = false
+                    showFileImporter = true
+                } label: {
+                    Label("Upload File", systemImage: "doc.text")
+                }
+                .disabled(!chat.canAttachMoreFiles)
             }
-            .disabled(!chat.canAttachMoreFiles)
             if canAttachImages {
                 Divider()
                 // Every image entry point clears the FOCUS STATE, not just the first responder: a bare

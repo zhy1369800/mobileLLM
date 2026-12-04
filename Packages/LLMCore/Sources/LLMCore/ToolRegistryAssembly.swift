@@ -20,6 +20,7 @@ public enum ToolID: String, Sendable, Codable, Hashable, CaseIterable {
     case mapKit               = "map_kit_tool"
     case shortcutAutomation   = "shortcut_automation_tool"
     case generateImage        = "generate_image"
+    case visionAnalysis       = "vision_analysis"
 }
 
 /// Which built-in tools to assemble and how to configure them. `enabled` is the UI-persisted toggle set;
@@ -59,6 +60,7 @@ public extension ToolRegistry {
                          mapKitProvider: (any MapKitProviding)? = nil,
                          shortcutExecutor: (any ShortcutAutomationExecuting)? = nil,
                          webSearchExecutor: (@Sendable (String) async throws -> String)? = nil,
+                         visionAnalysisExecutor: (@Sendable (VisionAnalysisArguments) async throws -> String)? = nil,
                          session: URLSession = .shared) -> ToolRegistry {
         var tools: [Tool] = []
         func on(_ id: ToolID) -> Bool { config.enabled.contains(id) }
@@ -89,6 +91,9 @@ public extension ToolRegistry {
         }
         if let shortcutExecutor, on(.shortcutAutomation) {
             tools.append(ShortcutAutomationTool(executor: shortcutExecutor))
+        }
+        if let visionAnalysisExecutor, on(.visionAnalysis) {
+            tools.append(VisionAnalysisTool(executor: visionAnalysisExecutor))
         }
         return ToolRegistry(tools)
     }

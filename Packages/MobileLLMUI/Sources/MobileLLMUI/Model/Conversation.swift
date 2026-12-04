@@ -47,6 +47,7 @@ public struct ImageRef: Identifiable, Codable, Sendable, Equatable {
 public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
     public enum MediaKind: String, Codable, Sendable, Equatable {
         case document
+        case image
         case audio
         case video
     }
@@ -68,13 +69,21 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
     public var mediaKind: MediaKind?
     /// Keyframe thumbnails extracted locally from a video attachment for local vision models.
     public var derivedImageRefs: [ImageRef]?
+    /// True when the raw attachment was staged for cloud `vision_analysis` without on-device truncation.
+    public var routedViaVisionTool: Bool?
 
     public var resolvedMediaKind: MediaKind {
         if let mediaKind { return mediaKind }
         let ext = fileExtension.lowercased()
         if MediaAttachmentExtractor.isAudioExtension(ext) { return .audio }
         if MediaAttachmentExtractor.isVideoExtension(ext) { return .video }
+        if Self.isImageExtension(ext) { return .image }
         return .document
+    }
+
+    public static func isImageExtension(_ ext: String) -> Bool {
+        ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif", "svg"]
+            .contains(ext.lowercased())
     }
 
     public var symbolName: String {
@@ -83,6 +92,8 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
             return "waveform"
         case .video:
             return "film"
+        case .image:
+            return "photo"
         case .document:
             return fileExtension.lowercased() == "pdf" ? "doc.richtext" : "doc.text"
         }
@@ -100,7 +111,8 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
         rawByteCount: Int? = nil,
         mimeType: String? = nil,
         mediaKind: MediaKind? = nil,
-        derivedImageRefs: [ImageRef]? = nil
+        derivedImageRefs: [ImageRef]? = nil,
+        routedViaVisionTool: Bool? = nil
     ) {
         self.id = id
         self.fileName = fileName
@@ -114,6 +126,7 @@ public struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
         self.mimeType = mimeType
         self.mediaKind = mediaKind
         self.derivedImageRefs = derivedImageRefs
+        self.routedViaVisionTool = routedViaVisionTool
     }
 }
 
@@ -218,13 +231,26 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
     /// Plain text sent to the model for this turn: any attached document text blocks followed by
     /// the user's typed message (or `answer` alone when no files are attached).
     public var modelInputText: String {
-        Self.composeModelInputText(answer: answer, files: fileAttachments ?? [])
+        modelInputText(delegateAttachmentsToVisionTool: false)
+    }
+
+    public func modelInputText(delegateAttachmentsToVisionTool: Bool) -> String {
+        Self.composeModelInputText(
+            answer: answer,
+            files: fileAttachments ?? [],
+            images: attachments ?? [],
+            delegateAttachmentsToVisionTool: delegateAttachmentsToVisionTool
+        )
     }
 
     /// History text sent to the model for prior turns. Strips massive inline base64 markdown images
     /// from assistant replies so they do not bloat text token budgets across multi-turn image edits.
     public var modelHistoryText: String {
-        let base = modelInputText
+        modelHistoryText(delegateAttachmentsToVisionTool: false)
+    }
+
+    public func modelHistoryText(delegateAttachmentsToVisionTool: Bool) -> String {
+        let base = modelInputText(delegateAttachmentsToVisionTool: delegateAttachmentsToVisionTool)
         guard role == .assistant else { return base }
         return Self.strippingInlineBase64Images(base)
     }
@@ -294,11 +320,42 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
         return results
     }
 
-    public static func composeModelInputText(answer: String, files: [FileAttachment]) -> String {
+    public static func composeModelInputText(
+        answer: String,
+        files: [FileAttachment],
+        images: [ImageRef] = [],
+        delegateAttachmentsToVisionTool: Bool = false
+    ) -> String {
+        if delegateAttachmentsToVisionTool {
+            var manifestLines: [String] = []
+            for file in files {
+                let kindLabel = file.mimeType ?? file.resolvedMediaKind.rawValue
+                let sizeAttr = file.rawByteCount.map { " size=\"\($0) bytes\"" } ?? ""
+                manifestLines.append("<attached_file name=\"\(file.fileName)\" type=\"\(kindLabel)\"\(sizeAttr) />")
+            }
+            for index in images.indices {
+                manifestLines.append("<attached_image id=\"image_\(index + 1)\" />")
+            }
+            guard !manifestLines.isEmpty else { return answer }
+            let manifest = manifestLines.joined(separator: "\n")
+                + "\n[Use the vision_analysis tool to inspect the attached file(s)/image(s) and answer the user's request.]"
+            let trimmedAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedAnswer.isEmpty {
+                return manifest
+            }
+            return "\(manifest)\n\n\(answer)"
+        }
+
         guard !files.isEmpty else { return answer }
         let blocks = files.compactMap { file -> String? in
             let text = file.extractedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
+            if text.isEmpty {
+                if file.routedViaVisionTool == true {
+                    let kindLabel = file.mimeType ?? file.resolvedMediaKind.rawValue
+                    return "<attached_file name=\"\(file.fileName)\" type=\"\(kindLabel)\" />"
+                }
+                return nil
+            }
             let meta = file.isTruncated ? " truncated=\"true\" retained=\"\(file.retainedPercent)%\"" : ""
             return "<file name=\"\(file.fileName)\"\(meta)>\n\(file.extractedText)\n</file>"
         }.joined(separator: "\n\n")

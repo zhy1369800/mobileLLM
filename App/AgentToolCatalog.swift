@@ -34,7 +34,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         deepSeekWebServiceID: String? = nil,
         sandboxConnection: OpenSandboxConnection? = nil
     ) throws -> ToolCatalogSnapshot {
-        let builtIns = ToolRegistry.standard.tools + [ImageGenerationTool()]
+        let builtIns = ToolRegistry.standard.tools + [ImageGenerationTool(), VisionAnalysisTool()]
         var descriptors: [AgentToolDescriptor] = []
         var unavailable: [UnavailableTool] = []
         for tool in builtIns {
@@ -180,6 +180,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         session: URLSession = .shared,
         remoteWebSearchBackend: (@Sendable () async -> RemoteWebSearchBackend?)? = nil,
         imageGenerationBackend: (@Sendable () async -> ImageGenerationBackend?)? = nil,
+        visionAnalysisBackend: (@Sendable () async -> VisionAnalysisBackend?)? = nil,
         deepSeekAPIKey: @escaping DeepSeekAPIKeyResolver = { _ in nil },
         workflowAgents: WorkflowAgentToolService? = nil,
         sandboxTools: OpenSandboxToolService? = nil
@@ -218,6 +219,13 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
                 tool: ImageGenerationTool(),
                 trustRevision: "builtin.v1",
                 backendProvider: imageGenerationBackend
+            ))
+        }
+        if enabled.contains("vision_analysis") {
+            try register(AppVisionAnalysisToolAdapter(
+                tool: VisionAnalysisTool(),
+                trustRevision: "builtin.v1",
+                backendProvider: visionAnalysisBackend
             ))
         }
         if enabled.contains("wikipedia") {
@@ -335,6 +343,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         switch name {
         case "web_search": [.networkRead]
         case "generate_image": [.networkRead]
+        case "vision_analysis": [.networkRead]
         case "wikipedia", "fetch_webpage": [.networkRead]
         case "remember": [.localWrite]
         case "recall": [.localRead]
@@ -358,7 +367,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
 
     private static func timeoutMilliseconds(for name: String) -> UInt64 {
         switch name {
-        case "generate_image": 90_000
+        case "generate_image", "vision_analysis": 90_000
         case "web_search", "wikipedia", "fetch_webpage", "shortcut_automation_tool": 30_000
         case "map_kit_tool": 25_000
         case "location_info_tool": 15_000

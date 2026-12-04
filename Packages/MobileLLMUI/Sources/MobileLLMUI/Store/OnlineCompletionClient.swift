@@ -175,6 +175,178 @@ public struct OnlineCompletionClient: Sendable {
         )
     }
 
+    public struct MultimodalAttachment: Sendable, Equatable {
+        public let fileName: String
+        public let mimeType: String
+        public let data: Data
+        public let fallbackText: String?
+
+        public init(
+            fileName: String,
+            mimeType: String,
+            data: Data,
+            fallbackText: String? = nil
+        ) {
+            self.fileName = fileName
+            self.mimeType = mimeType
+            self.data = data
+            self.fallbackText = fallbackText
+        }
+    }
+
+    /// Sends one or more user-attached files/images along with an inspection prompt to a configured
+    /// online multimodal service using `/responses` with automatic `/chat/completions` fallback.
+    public func analyzeAttachments(
+        service: OnlineService,
+        apiKey: String,
+        prompt: String,
+        attachments: [MultimodalAttachment],
+        temperature: Double = 0.2,
+        maxOutputTokens: Int = 4096,
+        timeout: TimeInterval = 90
+    ) async throws -> String {
+        guard let base = Self.requestBase(for: service),
+              let model = service.modelID, !model.isEmpty
+        else { throw OnlineCompletionError.invalidConfiguration }
+
+        let systemPrompt = """
+            You are a multimodal file and image analysis backend for a local assistant. \
+            Thoroughly and accurately inspect the attached image(s) and/or file(s) and directly answer \
+            the prompt. Preserve important text, numbers, tables, code, and visual details. \
+            Do not fabricate content that is not present in the attachments.
+            """
+
+        var userText = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackBlocks = attachments.compactMap { item -> String? in
+            guard item.data.isEmpty,
+                  let text = item.fallbackText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty
+            else { return nil }
+            return "<file name=\"\(item.fileName)\">\n\(text)\n</file>"
+        }
+        if !fallbackBlocks.isEmpty {
+            userText = fallbackBlocks.joined(separator: "\n\n") + "\n\n" + userText
+        }
+
+        var responsesParts: [[String: Any]] = [
+            ["type": "input_text", "text": userText],
+        ]
+        var chatParts: [[String: Any]] = [
+            ["type": "text", "text": userText],
+        ]
+
+        for attachment in attachments where !attachment.data.isEmpty {
+            let lowerMime = attachment.mimeType.lowercased()
+            let base64 = attachment.data.base64EncodedString()
+            let dataURL = "data:\(attachment.mimeType);base64,\(base64)"
+
+            if lowerMime.hasPrefix("image/") {
+                responsesParts.append([
+                    "type": "input_image",
+                    "image_url": dataURL,
+                ])
+                chatParts.append([
+                    "type": "image_url",
+                    "image_url": ["url": dataURL],
+                ])
+            } else if lowerMime.hasPrefix("audio/") {
+                let format = Self.audioFormat(fileName: attachment.fileName, mimeType: lowerMime)
+                let audioPart: [String: Any] = [
+                    "type": "input_audio",
+                    "input_audio": [
+                        "data": base64,
+                        "format": format,
+                    ],
+                ]
+                responsesParts.append(audioPart)
+                chatParts.append(audioPart)
+            } else {
+                responsesParts.append([
+                    "type": "input_file",
+                    "filename": attachment.fileName,
+                    "file_data": dataURL,
+                ])
+                chatParts.append([
+                    "type": "file",
+                    "file": [
+                        "filename": attachment.fileName,
+                        "file_data": dataURL,
+                    ],
+                ])
+            }
+        }
+
+        let responsesInput: [[String: Any]] = [
+            ["role": "system", "content": systemPrompt],
+            ["role": "user", "content": responsesParts],
+        ]
+        let chatMessages: [[String: Any]] = [
+            ["role": "system", "content": systemPrompt],
+            ["role": "user", "content": chatParts],
+        ]
+
+        func makeRequest(_ dialect: OnlineWireDialect) throws -> URLRequest {
+            let suffix = dialect == .chatCompletions ? "/chat/completions" : "/responses"
+            guard let url = URL(string: base.raw + suffix) else {
+                throw OnlineCompletionError.invalidConfiguration
+            }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            request.timeoutInterval = timeout
+            let body: [String: Any] = dialect == .responses
+                ? ["model": model, "input": responsesInput, "temperature": temperature,
+                   "max_output_tokens": maxOutputTokens]
+                : ["model": model, "messages": chatMessages, "temperature": temperature,
+                   "max_tokens": maxOutputTokens]
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return request
+        }
+
+        var current = dialects[base.key] ?? .responses
+        var lastStatus: Int?
+        for attempt in 0..<2 {
+            let (data, response) = try await session.data(for: try makeRequest(current))
+            if let http = response as? HTTPURLResponse {
+                lastStatus = http.statusCode
+                if (200...299).contains(http.statusCode) {
+                    if let text = Self.extractText(data, dialect: current) {
+                        dialects[base.key] = current
+                        return text
+                    }
+                    throw OnlineCompletionError.unusableResponse
+                }
+                if (http.statusCode == 404 || http.statusCode == 405),
+                   current == .responses, attempt == 0 {
+                    dialects[base.key] = .chatCompletions
+                    current = .chatCompletions
+                    continue
+                }
+            }
+            break
+        }
+        if let lastStatus { throw OnlineCompletionError.badStatus(lastStatus) }
+        throw OnlineCompletionError.unusableResponse
+    }
+
+    private static func audioFormat(fileName: String, mimeType: String) -> String {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if !ext.isEmpty { return ext }
+        switch mimeType.lowercased() {
+        case "audio/mpeg", "audio/mp3": return "mp3"
+        case "audio/wav", "audio/x-wav": return "wav"
+        case "audio/mp4", "audio/m4a": return "m4a"
+        case "audio/aac": return "aac"
+        case "audio/flac": return "flac"
+        case "audio/ogg": return "ogg"
+        case "audio/opus": return "opus"
+        default: return "mp3"
+        }
+    }
+
     static func extractText(_ data: Data, dialect: OnlineWireDialect) -> String? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         if dialect == .responses {
@@ -187,9 +359,15 @@ public struct OnlineCompletionClient: Sendable {
         }
         guard let choices = json["choices"] as? [[String: Any]],
               let first = choices.first,
-              let message = first["message"] as? [String: Any],
-              let content = message["content"] as? String else { return nil }
-        return content
+              let message = first["message"] as? [String: Any] else { return nil }
+        if let content = message["content"] as? String {
+            return content
+        }
+        if let parts = message["content"] as? [[String: Any]] {
+            let joined = parts.compactMap { $0["text"] as? String }.joined()
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
     }
 
     public enum GeneratedImagePayload: Sendable, Equatable {

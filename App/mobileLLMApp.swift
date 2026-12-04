@@ -698,6 +698,51 @@ struct MobileLLMApp: App {
                             }
                         }
                     },
+                    visionAnalysisBackend: { [weak container] in
+                        await MainActor.run { () -> VisionAnalysisBackend? in
+                            guard let container,
+                                  let service = container.settings.visionOnlineService,
+                                  let url = URL(string: service.baseURL),
+                                  let destination = try? AppToolV2Support.hostOnlyDestination(url)
+                            else { return nil }
+                            let credentials = container.openAICredentials
+                            let store = container.conversationStore
+                            let visionClient = webSearchClient
+                            return VisionAnalysisBackend(destination: destination) { [weak container] conversationID, args in
+                                guard let apiKey = try credentials.loadAPIKey(serviceID: service.id),
+                                      !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                    throw NSError(
+                                        domain: "mobileLLM.visionAnalysis",
+                                        code: 1,
+                                        userInfo: [
+                                            NSLocalizedDescriptionKey:
+                                                "Missing API key for vision service '\(service.name)'."
+                                        ]
+                                    )
+                                }
+                                let inMemoryMessages: [Message] = await MainActor.run {
+                                    container?.chat.conversations.first(where: { $0.id == conversationID })?.messagesAfterContextClear ?? []
+                                }
+                                let messages: [Message]
+                                if inMemoryMessages.isEmpty, let persisted = await store.load(conversationID) {
+                                    messages = persisted.messagesAfterContextClear
+                                } else {
+                                    messages = inMemoryMessages
+                                }
+                                let attachments = try await VisionAttachmentResolver.resolve(
+                                    messages: messages,
+                                    store: store,
+                                    requestedAttachment: args.attachment
+                                )
+                                return try await visionClient.analyzeAttachments(
+                                    service: service,
+                                    apiKey: apiKey,
+                                    prompt: args.prompt,
+                                    attachments: attachments
+                                )
+                            }
+                        }
+                    },
                     deepSeekAPIKey: { [weak container] serviceID in
                         try await MainActor.run {
                             guard let container,
@@ -1204,6 +1249,8 @@ func makeAgentSnapshot(
     }
     let toolsEnabled = conversation.toolPolicy?.masterEnabled ?? container.settings.toolsEnabled
     let suppressClientWebSearch = onlineService?.supportsNativeWebSearch == true
+    let onlineDirectVision = (onlineParts != nil) && (onlineService?.supportsVision == true)
+    let visionService = container.settings.visionOnlineService
     var localToolNames: [String]
     if let policy = conversation.toolPolicy {
         localToolNames = policy.allowedToolIDs
@@ -1213,13 +1260,26 @@ func makeAgentSnapshot(
     } else {
         localToolNames = container.settings.builtInToolConfig.enabled.map(\.rawValue).sorted()
     }
+    let visionToolUsesCloudModel = !onlineDirectVision
+        && toolsEnabled
+        && localToolNames.contains(ToolID.visionAnalysis.rawValue)
+        && visionService != nil
     if suppressClientWebSearch {
         localToolNames.removeAll { $0 == "web_search" }
     }
+    if !visionToolUsesCloudModel {
+        localToolNames.removeAll { $0 == ToolID.visionAnalysis.rawValue }
+    }
     let effectiveToolPolicy: ConversationToolPolicy?
-    if suppressClientWebSearch, let policy = conversation.toolPolicy {
+    if (suppressClientWebSearch || !visionToolUsesCloudModel), let policy = conversation.toolPolicy {
         let keep: (AgentToolLogicalID) -> Bool = {
-            !($0.providerID == "builtin" && $0.name == "web_search")
+            if $0.providerID == "builtin", suppressClientWebSearch, $0.name == "web_search" {
+                return false
+            }
+            if $0.providerID == "builtin", !visionToolUsesCloudModel, $0.name == ToolID.visionAnalysis.rawValue {
+                return false
+            }
+            return true
         }
         effectiveToolPolicy = (try? ConversationToolPolicy(
             masterEnabled: policy.masterEnabled,
@@ -1249,7 +1309,8 @@ func makeAgentSnapshot(
         historyMessages = active
         systemPrompt += "\n\n" + ContextCompactor.summaryBlock(summary)
     }
-    let turnText = conversation.messages.first(where: { $0.id == userTurnID })?.modelInputText ?? text
+    let turnText = conversation.messages.first(where: { $0.id == userTurnID })?
+        .modelInputText(delegateAttachmentsToVisionTool: visionToolUsesCloudModel) ?? text
     let deepSeekWebServiceID = container.settings.deepSeekWebServiceID
     return AgentRunRequestSnapshot(
         conversationID: conversationID,
@@ -1326,6 +1387,15 @@ func makeAgentSnapshot(
                 else { return [] }
                 return [destination]
             }
+        }(),
+        visionToolUsesCloudModel: visionToolUsesCloudModel,
+        visionAnalysisDestinations: {
+            guard visionToolUsesCloudModel,
+                  let service = visionService,
+                  let url = URL(string: service.baseURL),
+                  let destination = try? AppToolV2Support.hostOnlyDestination(url)
+            else { return [] }
+            return [destination]
         }(),
         toolPolicy: effectiveToolPolicy,
         onlineModelEnabled: onlineParts != nil,

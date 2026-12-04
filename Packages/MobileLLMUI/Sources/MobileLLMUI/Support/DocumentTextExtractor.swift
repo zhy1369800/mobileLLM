@@ -42,8 +42,12 @@ public enum DocumentTextExtractor {
     }
 
     public static let maximumRawPDFBytes: Int = 20 * 1024 * 1024
+    public static let maximumCloudVisionRawBytes: Int = 50 * 1024 * 1024
     public static let maxPDFOCRPages: Int = 5
     private static let maxOCRPageLongEdge: CGFloat = 1536
+
+    /// Broad content types presented when the cloud `vision_analysis` tool handles uploads directly.
+    public static let cloudVisionSupportedContentTypes: [UTType] = [.item]
 
     /// Content types presented by the system file picker for TXT / MD / code / PDF / audio / video uploads.
     public static let supportedContentTypes: [UTType] = [
@@ -79,6 +83,117 @@ public enum DocumentTextExtractor {
 
     public static func extract(from url: URL, maxCharacters: Int) throws -> FileAttachment {
         try extractWithRawData(from: url, maxCharacters: maxCharacters).attachment
+    }
+
+    /// Infers a standard MIME type from a file extension for cloud multimodal uploads.
+    public static func inferMIMEType(forExtension ext: String) -> String {
+        let lower = ext.lowercased()
+        if let mediaMime = MediaAttachmentExtractor.mimeType(forExtension: lower) {
+            return mediaMime
+        }
+        switch lower {
+        case "pdf": return "application/pdf"
+        case "doc": return "application/msword"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "xls": return "application/vnd.ms-excel"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "ppt": return "application/vnd.ms-powerpoint"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "rtf": return "application/rtf"
+        case "csv": return "text/csv"
+        case "md", "markdown": return "text/markdown"
+        case "txt", "log": return "text/plain"
+        case "json": return "application/json"
+        case "xml": return "application/xml"
+        case "html", "htm": return "text/html"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "gif": return "image/gif"
+        case "svg": return "image/svg+xml"
+        default:
+            if !lower.isEmpty, let mime = UTType(filenameExtension: lower)?.preferredMIMEType {
+                return mime
+            }
+            return "application/octet-stream"
+        }
+    }
+
+    /// Stages any user-selected file up to `maximumCloudVisionRawBytes` as a raw temporary file for
+    /// cloud `vision_analysis` without running on-device text truncation, PDF OCR, or speech transcription.
+    public static func stageRawFileForCloudVision(
+        from url: URL
+    ) throws -> (attachment: FileAttachment, stagedFileURL: URL) {
+        let fileName = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        let safeExt = ext.isEmpty ? "bin" : ext
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let id = UUID()
+        let stagedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mobilellm-staged-\(id.uuidString).\(safeExt)")
+
+        let maxMB = maximumCloudVisionRawBytes / (1024 * 1024)
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+            guard size > 0 else {
+                throw ExtractionError.emptyFile(fileName)
+            }
+            guard size <= maximumCloudVisionRawBytes else {
+                throw ExtractionError.fileTooLarge(fileName, maxMB: maxMB)
+            }
+        }
+
+        if FileManager.default.fileExists(atPath: stagedURL.path) {
+            try? FileManager.default.removeItem(at: stagedURL)
+        }
+        do {
+            try FileManager.default.copyItem(at: url, to: stagedURL)
+        } catch {
+            throw ExtractionError.unreadableFile(fileName)
+        }
+
+        let copiedSize = (try? stagedURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard copiedSize > 0 else {
+            try? FileManager.default.removeItem(at: stagedURL)
+            throw ExtractionError.emptyFile(fileName)
+        }
+        guard copiedSize <= maximumCloudVisionRawBytes else {
+            try? FileManager.default.removeItem(at: stagedURL)
+            throw ExtractionError.fileTooLarge(fileName, maxMB: maxMB)
+        }
+
+        let mediaKind: FileAttachment.MediaKind
+        if MediaAttachmentExtractor.isAudioExtension(ext) {
+            mediaKind = .audio
+        } else if MediaAttachmentExtractor.isVideoExtension(ext) {
+            mediaKind = .video
+        } else if FileAttachment.isImageExtension(ext) {
+            mediaKind = .image
+        } else {
+            mediaKind = .document
+        }
+
+        let attachment = FileAttachment(
+            id: id,
+            fileName: fileName,
+            fileExtension: ext,
+            extractedText: "",
+            originalCharCount: 0,
+            isTruncated: false,
+            retainedPercent: 100,
+            storedFileName: "\(id.uuidString).\(safeExt)",
+            rawByteCount: copiedSize,
+            mimeType: inferMIMEType(forExtension: ext),
+            mediaKind: mediaKind,
+            routedViaVisionTool: true
+        )
+        return (attachment, stagedURL)
     }
 
     public static func extractWithRawData(

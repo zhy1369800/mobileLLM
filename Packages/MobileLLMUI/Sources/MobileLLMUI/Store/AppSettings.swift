@@ -264,6 +264,9 @@ public final class AppSettings {
     public var imageGenCloudProtocol: ImageGenerationCloudProtocol { didSet { persist() } }
 
     // MARK: Download & Mirror
+    /// Selected online service id for the `vision_analysis` tool, or nil when using on-device extraction.
+    public var visionOnlineServiceID: String? { didSet { persist() } }
+
     /// Whether to use domestic mirror (hf-mirror.com) for Hugging Face downloads and community queries.
     public var useHuggingFaceMirror: Bool {
         didSet {
@@ -441,6 +444,7 @@ public final class AppSettings {
         // A deleted service must not leave web search pointing at nothing; revert visibly to built-in.
         if webSearchOnlineServiceID == id { webSearchOnlineServiceID = nil }
         if imageGenOnlineServiceID == id { imageGenOnlineServiceID = nil }
+        if visionOnlineServiceID == id { visionOnlineServiceID = nil }
     }
 
     private func modelID(of service: OnlineService) -> String {
@@ -629,7 +633,13 @@ public final class AppSettings {
         mcpServers = servers
         // Absent in pre-D2 snapshots → the default disabled set (privacy tools off), matching
         // `BuiltInToolConfig.defaultEnabled`, so an upgraded install behaves exactly like a fresh one.
-        disabledBuiltInTools = snap?.disabledBuiltInTools ?? Self.defaultDisabledBuiltInTools
+        var loadedDisabledTools = snap?.disabledBuiltInTools ?? Self.defaultDisabledBuiltInTools
+        var visionToolDefaultMigrated = false
+        if snap?.disabledBuiltInTools != nil, snap?.visionToolDefaultApplied != true {
+            loadedDisabledTools.insert(ToolID.visionAnalysis.rawValue)
+            visionToolDefaultMigrated = true
+        }
+        disabledBuiltInTools = loadedDisabledTools
         var loadedEngines = snap?.searchEngines
             ?? [.duckduckgo, .bing, .brave, .yahoo, .marginalia]
         // Upgrade: installs that predate the Brave fallback kept the legacy two-engine default. Adding
@@ -644,6 +654,7 @@ public final class AppSettings {
         imageGenMCPTool = snap?.imageGenMCPTool ?? ""
         imageGenOnlineServiceID = snap?.imageGenOnlineServiceID
         imageGenCloudProtocol = snap?.imageGenCloudProtocol ?? .imagesAPI
+        visionOnlineServiceID = snap?.visionOnlineServiceID
         deepSeekWebServiceID = snap?.deepSeekWebServiceID
         sandboxConnection = snap?.sandboxConnection
         sandboxEnabled = snap?.sandboxEnabled ?? false
@@ -716,7 +727,7 @@ public final class AppSettings {
         // First launch after an update: any plaintext token was just moved into the Keychain — re-persist
         // now so the scrubbed snapshot (no plaintext) replaces the one still on disk. The same pass
         // stamps the output-budget migration marker so a later explicit 4096 is never re-migrated.
-        if migrated || outputBudgetMigrated { persist() }
+        if migrated || outputBudgetMigrated || visionToolDefaultMigrated { persist() }
     }
 
     /// Decode the persisted MCP servers, moving any legacy plaintext token into the Keychain and hydrating
@@ -812,6 +823,23 @@ public final class AppSettings {
         return onlineServices.first { $0.id == id }
     }
 
+    /// The online multimodal service selected as the `vision_analysis` backend, or nil when on-device
+    /// file/image extraction is used.
+    public var visionOnlineService: OnlineService? {
+        guard let id = visionOnlineServiceID else { return nil }
+        return onlineServices.first { $0.id == id }
+    }
+
+    /// True when both the Tools master switch and the `vision_analysis` built-in switch are enabled.
+    public var isVisionToolEnabled: Bool {
+        toolsEnabled && !disabledBuiltInTools.contains(ToolID.visionAnalysis.rawValue)
+    }
+
+    /// True when the `vision_analysis` tool is enabled and bound to an existing online multimodal service.
+    public var hasConfiguredCloudVisionTool: Bool {
+        isVisionToolEnabled && visionOnlineService != nil
+    }
+
     /// Whether the model may use what it remembers about the user — the one gate the prompt injector, the
     /// memory screen, and the tools all read, written by both the Manage-tools "Memory" switch and the
     /// Memory screen's own. Keyed on `recall` because reading memory is what it authorizes: the
@@ -884,6 +912,8 @@ public final class AppSettings {
         var imageGenMCPTool: String? = nil
         var imageGenOnlineServiceID: String? = nil
         var imageGenCloudProtocol: ImageGenerationCloudProtocol? = nil
+        var visionOnlineServiceID: String? = nil
+        var visionToolDefaultApplied: Bool? = nil
         var deepSeekWebServiceID: String? = nil
         var sandboxConnection: OpenSandboxConnection? = nil
         var sandboxEnabled: Bool? = nil
@@ -960,6 +990,8 @@ public final class AppSettings {
                             imageGenMCPTool: imageGenMCPTool,
                             imageGenOnlineServiceID: imageGenOnlineServiceID,
                             imageGenCloudProtocol: imageGenCloudProtocol,
+                            visionOnlineServiceID: visionOnlineServiceID,
+                            visionToolDefaultApplied: true,
                             deepSeekWebServiceID: deepSeekWebServiceID,
                             sandboxConnection: sandboxConnection, sandboxEnabled: sandboxEnabled,
                             openAIBaseURL: defaultService?.baseURL,
@@ -1039,6 +1071,7 @@ public final class AppSettings {
         imageGenMCPTool = ""
         imageGenOnlineServiceID = nil
         imageGenCloudProtocol = .imagesAPI
+        visionOnlineServiceID = nil
         deepSeekWebServiceID = nil
         sandboxConnection = nil; sandboxEnabled = false; sandboxSessionKey = nil
         temperature = 0.7

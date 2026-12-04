@@ -53,6 +53,10 @@ public struct AgentRunRequestSnapshot: Sendable {
     public let webSearchOnlineServiceID: String?
     /// Authorized destination for `generate_image` (either MCP server or online cloud service).
     public let imageGenDestinations: [ExternalDestination]
+    /// True when attachments in this run are delegated to the cloud `vision_analysis` tool.
+    public let visionToolUsesCloudModel: Bool
+    /// Authorized destination for `vision_analysis` (the configured online multimodal service).
+    public let visionAnalysisDestinations: [ExternalDestination]
     /// The conversation-persistent tool policy (spec §14). App assembly snapshots the conversation's
     /// materialized policy; the runtime freezes it with the run.
     public let toolPolicy: ConversationToolPolicy?
@@ -117,6 +121,8 @@ public struct AgentRunRequestSnapshot: Sendable {
         webSearchDestinations: [ExternalDestination],
         webSearchOnlineServiceID: String? = nil,
         imageGenDestinations: [ExternalDestination] = [],
+        visionToolUsesCloudModel: Bool = false,
+        visionAnalysisDestinations: [ExternalDestination] = [],
         toolPolicy: ConversationToolPolicy?,
         onlineModelEnabled: Bool,
         onlineModelID: String?,
@@ -167,6 +173,8 @@ public struct AgentRunRequestSnapshot: Sendable {
         self.webSearchDestinations = webSearchDestinations
         self.webSearchOnlineServiceID = webSearchOnlineServiceID
         self.imageGenDestinations = imageGenDestinations
+        self.visionToolUsesCloudModel = visionToolUsesCloudModel
+        self.visionAnalysisDestinations = visionAnalysisDestinations
         self.toolPolicy = toolPolicy
         self.onlineModelEnabled = onlineModelEnabled
         self.onlineModelID = onlineModelID
@@ -225,6 +233,8 @@ extension AgentRunRequestSnapshot {
             webSearchDestinations: webSearchDestinations,
             webSearchOnlineServiceID: webSearchOnlineServiceID,
             imageGenDestinations: imageGenDestinations,
+            visionToolUsesCloudModel: visionToolUsesCloudModel,
+            visionAnalysisDestinations: visionAnalysisDestinations,
             // Candidate/repair generation is a pure source-compilation pass. When its caller turns
             // tools off, discard the conversation policy too; otherwise the frozen manifest could
             // still advertise policy entries from the parent even though its catalog is empty.
@@ -510,7 +520,7 @@ struct AppFrozenInputBuilder: Sendable {
                         messageID: MessageID(rawValue: message.id),
                         revision: "message.v1",
                         role: .assistant,
-                        content: message.modelHistoryText,
+                        content: message.modelHistoryText(delegateAttachmentsToVisionTool: snapshot.visionToolUsesCloudModel),
                         attachments: historyArtifacts[message.id] ?? []
                     ))
                 }
@@ -521,7 +531,7 @@ struct AppFrozenInputBuilder: Sendable {
                     messageID: MessageID(rawValue: message.id),
                     revision: "message.v1",
                     role: role,
-                    content: message.modelHistoryText,
+                    content: message.modelHistoryText(delegateAttachmentsToVisionTool: snapshot.visionToolUsesCloudModel),
                     attachments: historyArtifacts[message.id] ?? []
                 )]
             }
@@ -566,6 +576,17 @@ struct AppFrozenInputBuilder: Sendable {
         } else {
             policy = rawPolicy
         }
+        var explicitToolIDs = toolCatalog.descriptors.filter {
+            $0.id.logicalID.providerID == "sandbox" && policy.allowedToolIDs.contains($0.id.logicalID)
+        }.map(\.id.logicalID)
+        if snapshot.visionToolUsesCloudModel,
+           let visionLogicalID = try? AgentToolLogicalID(providerID: "builtin", name: "vision_analysis"),
+           policy.allowedToolIDs.contains(visionLogicalID),
+           (!snapshot.imageRefs.isEmpty || snapshot.messages.contains(where: {
+               !($0.attachments?.isEmpty ?? true) || !($0.fileAttachments?.isEmpty ?? true)
+           })) {
+            explicitToolIDs.append(visionLogicalID)
+        }
         return try FrozenAgentRunInputs(
             modelSelection: try selection(snapshot: snapshot),
             generationParameters: generationParameters,
@@ -583,9 +604,7 @@ struct AppFrozenInputBuilder: Sendable {
                 .networkRead, .localRead, .localWrite, .unknownExternal,
             ] + (snapshot.executionEnvironment != nil && snapshot.toolsEnabled ? [.codeExecution] : [])),
             activeSkillToolHints: [],
-            explicitlyRequestedToolIDs: toolCatalog.descriptors.filter {
-                $0.id.logicalID.providerID == "sandbox" && policy.allowedToolIDs.contains($0.id.logicalID)
-            }.map(\.id.logicalID),
+            explicitlyRequestedToolIDs: explicitToolIDs,
             maximumAdvertisedTools: UInt16(ContextPolicy.maximumAdvertisedTools(online: online)),
             contextPolicyVersion: 2,
             approvalPolicyVersion: 1,
@@ -628,7 +647,9 @@ struct AppFrozenInputBuilder: Sendable {
             .networkRead, .localRead, .localWrite, .unknownExternal,
             Self.workflowDelegationCapability,
         ])
-        var ceilingDestinations = snapshot.webSearchDestinations + snapshot.imageGenDestinations
+        var ceilingDestinations = snapshot.webSearchDestinations
+            + snapshot.imageGenDestinations
+            + snapshot.visionAnalysisDestinations
         if snapshot.memorySeamAvailable {
             ceilingDestinations.append(try ExternalDestination(
                 kind: .privateDataStore,
@@ -638,6 +659,7 @@ struct AppFrozenInputBuilder: Sendable {
         var ceilingDataCategories = [
             try AgentDataCategory(rawValue: "web.search"),
             try AgentDataCategory(rawValue: "image.generate"),
+            try AgentDataCategory(rawValue: "vision.analysis"),
             try AgentDataCategory(rawValue: "user.memory"),
             try AgentDataCategory(rawValue: "mcp.call"),
         ]

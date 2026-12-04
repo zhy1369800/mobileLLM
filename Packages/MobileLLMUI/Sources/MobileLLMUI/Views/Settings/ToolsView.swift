@@ -37,6 +37,7 @@ struct ToolsView: View {
                 }
                 searchEnginesSection
                 imageGenerationSection
+                visionAnalysisSection
                 section("Execution", icon: "terminal") {
                     Button { showExecution = true } label: {
                         HStack {
@@ -257,6 +258,80 @@ struct ToolsView: View {
     /// Web search is enabled iff the `web_search` tool isn't in the disabled set.
     private var webSearchOn: Bool { !settings.disabledBuiltInTools.contains(ToolID.webSearch.rawValue) }
     private var imageGenOn: Bool { !settings.disabledBuiltInTools.contains(ToolID.generateImage.rawValue) }
+    private var visionOn: Bool { !settings.disabledBuiltInTools.contains(ToolID.visionAnalysis.rawValue) }
+
+    // MARK: Vision & files
+
+    private var visionAnalysisSection: some View {
+        section("Vision & files", icon: "eye") {
+            HStack(spacing: Theme.Space.sm) {
+                Text("Backend")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Menu {
+                    Button {
+                        settings.visionOnlineServiceID = nil
+                    } label: {
+                        if settings.visionOnlineServiceID == nil {
+                            Label("Built-in (on-device)", systemImage: "checkmark")
+                        } else {
+                            Text("Built-in (on-device)")
+                        }
+                    }
+                    if !settings.onlineServices.isEmpty {
+                        Divider()
+                        ForEach(settings.onlineServices) { service in
+                            Button {
+                                settings.visionOnlineServiceID = service.id
+                            } label: {
+                                if settings.visionOnlineServiceID == service.id {
+                                    Label(serviceLabel(service), systemImage: "checkmark")
+                                } else {
+                                    Text(serviceLabel(service))
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(currentVisionServiceLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.accent)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                }
+            }
+            .disabled(!visionOn)
+            .opacity(visionOn ? 1 : 0.5)
+
+            Text(visionFootnote)
+                .font(.caption)
+                .foregroundStyle(Theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var currentVisionServiceLabel: String {
+        if let current = settings.visionOnlineService {
+            return serviceLabel(current)
+        }
+        return "Built-in (on-device)"
+    }
+
+    private var visionFootnote: String {
+        if !visionOn {
+            return "Turn on Vision & files below (with Tool access on) to show Upload File in chat. Online models with vision enabled still accept files directly."
+        }
+        if let service = settings.visionOnlineService {
+            return "Uploaded files and images are analyzed on demand by \(service.name) via the vision_analysis tool, bypassing local character limits."
+        }
+        return "Uses on-device text extraction, PDF OCR, and speech transcription. Select an online multimodal service above to analyze arbitrary files and images via tool calls."
+    }
 
     // MARK: Image generation
 
@@ -558,6 +633,9 @@ struct BuiltInToolRow: Identifiable {
         .init(id: "generate_image", title: "Image generation",
               subtitle: "Generate images via a configured MCP tool or cloud model.",
               icon: "photo.badge.plus", toolIDs: [.generateImage]),
+        .init(id: "vision_analysis", title: "Vision & files",
+              subtitle: "Allow file uploads; optionally route files and images to an online multimodal model.",
+              icon: "eye", toolIDs: [.visionAnalysis]),
         .init(id: "fetch_webpage", title: "Webpage reader",
               subtitle: "Open a link and read its main text over the network.",
               icon: "doc.text.magnifyingglass", toolIDs: [.fetchWebpage]),

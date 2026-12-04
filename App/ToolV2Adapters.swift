@@ -1351,3 +1351,208 @@ public final class AppImageGenerationToolAdapter: ToolV2, @unchecked Sendable {
         }
     }
 }
+
+// MARK: - Vision & File Analysis (networkRead, requires approval)
+
+/// Resolved online multimodal backend for `vision_analysis`.
+public struct VisionAnalysisBackend: Sendable {
+    public let destination: ExternalDestination
+    public let execute: @Sendable (UUID, VisionAnalysisArguments) async throws -> String
+
+    public init(
+        destination: ExternalDestination,
+        execute: @escaping @Sendable (UUID, VisionAnalysisArguments) async throws -> String
+    ) {
+        self.destination = destination
+        self.execute = execute
+    }
+}
+
+/// Adapts `VisionAnalysisTool` (`vision_analysis`) to Tool V2 with full authorization boundary gating.
+public final class AppVisionAnalysisToolAdapter: ToolV2, @unchecked Sendable {
+    public let descriptor: AgentToolDescriptor
+    private let tool: VisionAnalysisTool
+    private let frozenSchema: LLMCore.ToolSchema
+    private let maximumResponseBytes: UInt64
+    private let timeoutMilliseconds: UInt64
+    private let backendProvider: (@Sendable () async -> VisionAnalysisBackend?)?
+
+    public init(
+        tool: VisionAnalysisTool = VisionAnalysisTool(),
+        providerID: String = "builtin",
+        version: SemanticVersion = SemanticVersion("1.0.0")!,
+        trustRevision: String,
+        timeoutMilliseconds: UInt64 = 90_000,
+        maximumResponseBytes: UInt64 = 1 * 1_024 * 1_024,
+        backendProvider: (@Sendable () async -> VisionAnalysisBackend?)? = nil
+    ) throws {
+        let schema = tool.schema
+        let inputSchema = try AppToolV2Support.inputSchema(for: schema)
+        let logicalID = try AgentToolLogicalID(providerID: providerID, name: schema.name)
+        descriptor = try AgentToolDescriptor(
+            id: AgentToolDescriptorID(
+                logicalID: logicalID,
+                version: version,
+                schemaDigest: inputSchema.digest,
+                trustRevision: trustRevision
+            ),
+            title: schema.name,
+            summary: schema.description,
+            inputSchema: inputSchema,
+            outputSchema: nil,
+            effects: [.networkRead],
+            requiredCapabilities: AgentCapabilitySet([.networkRead]),
+            timeoutPolicy: ToolTimeoutPolicy(maximumMilliseconds: timeoutMilliseconds),
+            retryPolicy: .never,
+            idempotency: .pureRead,
+            supportsProgress: false,
+            supportsCancellation: true
+        )
+        self.tool = tool
+        self.frozenSchema = schema
+        self.maximumResponseBytes = maximumResponseBytes
+        self.timeoutMilliseconds = timeoutMilliseconds
+        self.backendProvider = backendProvider
+    }
+
+    public func prepare(
+        request: ToolExecutionRequest,
+        context: ToolPreparationContext
+    ) async throws -> PreparedToolInvocation {
+        guard request.descriptor == descriptor,
+              request.proposedCall.toolID == descriptor.id.logicalID,
+              tool.schema == frozenSchema
+        else { throw ToolV2ContractError.descriptorMismatch }
+
+        guard let backend = await backendProvider?() else {
+            throw AgentExecutionError.toolUnavailable(descriptor.id)
+        }
+        guard context.capabilityGrant.authority.destinations.contains(backend.destination) else {
+            throw AgentContractError.capabilityEscalation([])
+        }
+        let args = VisionAnalysisArguments.parse(from: request.sanitizedArguments.string)
+        let cleanedScalars = (args?.prompt ?? "").unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0) ? Unicode.Scalar(32 as UInt8) : $0
+        }
+        let cleanedPreview = String(String.UnicodeScalarView(cleanedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let previewPrompt = String(cleanedPreview.prefix(80))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let plan = try ExternalOperationPlan(
+            kind: .tool,
+            subjectID: descriptor.id.logicalID.description,
+            canonicalArguments: request.sanitizedArguments,
+            destination: backend.destination,
+            allowedFallbacks: [],
+            dataCategories: [try AgentDataCategory(rawValue: "vision.analysis")],
+            payloadDigest: request.sanitizedArguments.fingerprint,
+            effects: descriptor.effects,
+            requiredCapabilities: descriptor.requiredCapabilities,
+            maximumRequestBytes: request.maximumArgumentBytes,
+            maximumResponseBytes: maximumResponseBytes,
+            timeoutMilliseconds: timeoutMilliseconds,
+            retryPolicy: descriptor.retryPolicy,
+            idempotency: descriptor.idempotency,
+            userPreview: previewPrompt.isEmpty ? "Analyze attachment" : "Analyze attachment: \(previewPrompt)",
+            descriptorID: descriptor.id.description,
+            schemaDigest: descriptor.id.schemaDigest,
+            trustRevision: descriptor.id.trustRevision
+        )
+        return try PreparedToolInvocation(request: request, context: context, plan: plan)
+    }
+
+    public func execute(
+        prepared: AuthorizedToolInvocation,
+        context: ToolExecutionContext
+    ) -> AsyncThrowingStream<ToolExecutionEvent, Error> {
+        AsyncThrowingStream<ToolExecutionEvent, Error>(bufferingPolicy: .unbounded) { continuation in
+            let task = Task {
+                do {
+                    guard prepared.prepared.request.descriptor == descriptor,
+                          prepared.prepared.request.proposedCall.toolID == descriptor.id.logicalID,
+                          tool.schema == frozenSchema
+                    else { throw ToolV2ContractError.executingWrongDescriptor }
+
+                    guard let args = VisionAnalysisArguments.parse(
+                        from: prepared.prepared.request.sanitizedArguments.string
+                    ) else {
+                        continuation.yield(.failed(
+                            try AppToolV2Support.toolFailure(
+                                code: "tool.vision-analysis.missing-prompt",
+                                message: "vision_analysis requires a non-empty prompt."
+                            )
+                        ))
+                        continuation.finish()
+                        return
+                    }
+
+                    guard let backend = await backendProvider?(),
+                          prepared.prepared.externalOperation.plan.destination == backend.destination
+                    else {
+                        continuation.yield(.failed(
+                            try AppToolV2Support.toolFailure(
+                                code: "tool.vision-analysis.backend-unavailable",
+                                message: "Configured online multimodal service is unavailable."
+                            )
+                        ))
+                        continuation.finish()
+                        return
+                    }
+
+                    let conversationID = prepared.prepared.externalOperation.conversationID.rawValue
+                    let boundary = try await context.performBoundary(
+                        observation: ExternalOperationObservation(
+                            destination: backend.destination,
+                            dataCategories: [try AgentDataCategory(rawValue: "vision.analysis")],
+                            effects: [.networkRead],
+                            requestBytes: UInt64(
+                                prepared.prepared.request.sanitizedArguments.string.utf8.count
+                            ),
+                            responseBytesLimit: maximumResponseBytes,
+                            payloadDigest: prepared.prepared.request.sanitizedArguments.fingerprint,
+                            descriptorID: descriptor.id.description,
+                            schemaDigest: descriptor.id.schemaDigest,
+                            trustRevision: descriptor.id.trustRevision
+                        ),
+                        operation: { control in
+                            let text = try await backend.execute(conversationID, args)
+                            try await control.consumeResponseBytes(UInt64(text.utf8.count))
+                            return try AppToolV2Support.canonicalText(text)
+                        }
+                    )
+                    guard let text = try AppToolV2Support.textValue(boundary.value) else {
+                        throw AppToolV2Support.ToolAdapterError.invalidBoundaryResult
+                    }
+                    try Task.checkCancellation()
+                    let results = try ToolResultCollection([
+                        .text(try ToolTextResult(text)),
+                    ])
+                    continuation.yield(.completed(results))
+                    continuation.finish()
+                } catch is CancellationError {
+                    do {
+                        continuation.yield(.failed(try AppToolV2Support.cancelledFailure()))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                } catch let contract as AgentContractError {
+                    continuation.finish(throwing: contract)
+                } catch {
+                    do {
+                        continuation.yield(.failed(
+                            try AppToolV2Support.toolFailure(
+                                code: "tool.vision-analysis.failed",
+                                message: error.localizedDescription
+                            )
+                        ))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}

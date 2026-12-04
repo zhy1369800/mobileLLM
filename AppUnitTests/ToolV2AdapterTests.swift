@@ -1446,6 +1446,95 @@ final class ToolV2AdapterTests: XCTestCase {
     }
 
     @MainActor
+    func testVisionAnalysisAdapterAndSnapshotDelegation() async throws {
+        let suite = "agent-vision-adapter-\(UUID().uuidString)"
+        let directory = FileManager.default.temporaryDirectory.appending(component: suite)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let destination = try AppToolV2Support.hostOnlyDestination(URL(string: "https://api.openai.com/v1")!)
+        let backend = VisionAnalysisBackend(destination: destination) { _, args in
+            "Vision summary: \(args.prompt)"
+        }
+        let adapter = try AppVisionAnalysisToolAdapter(
+            trustRevision: "builtin.v1",
+            backendProvider: { backend }
+        )
+        let request = try makeRequest(
+            descriptor: adapter.descriptor,
+            arguments: ["prompt": .string("Read the chart"), "attachment": .string("chart.png")]
+        )
+        let preparation = try makePreparationContext(
+            destinations: [destination],
+            dataCategories: [try AgentDataCategory(rawValue: "vision.analysis")],
+            capabilities: AgentCapabilitySet([.networkRead])
+        )
+        let prepared = try await adapter.prepare(request: request, context: preparation)
+        XCTAssertEqual(prepared.externalOperation.plan.destination, destination)
+        XCTAssertEqual(prepared.externalOperation.plan.idempotency, .pureRead)
+        let outcome = try await execute(adapter, prepared: prepared)
+        guard case .completed(let results) = outcome,
+              case .text(let resultText) = results.first
+        else { return XCTFail("expected completed vision_analysis result, got \(outcome)") }
+        XCTAssertEqual(resultText.value, "Vision summary: Read the chart")
+
+        // Verify snapshot delegates attachments to vision_analysis for local text models when configured.
+        let settings = AppSettings(defaults: defaults)
+        settings.toolsEnabled = true
+        settings.disabledBuiltInTools = []
+        settings.upsertOnlineService(OnlineService(
+            id: "svc-vision",
+            name: "Cloud Vision",
+            baseURL: "https://api.openai.com/v1",
+            modelID: "gpt-4o",
+            supportsVision: true
+        ))
+        settings.visionOnlineServiceID = "svc-vision"
+        let (container, config) = makeSnapshotTestContainer(
+            directory: directory,
+            defaults: defaults,
+            settings: settings
+        )
+        let imageRef = ImageRef()
+        let file = FileAttachment(
+            fileName: "report.pdf",
+            fileExtension: "pdf",
+            extractedText: "",
+            originalCharCount: 0,
+            storedFileName: "stored.pdf",
+            rawByteCount: 512,
+            mimeType: "application/pdf",
+            mediaKind: .document,
+            routedViaVisionTool: true
+        )
+        let convo = Conversation(
+            modelID: LLMCatalog.bonsai8b.id,
+            variantID: LLMCatalog.bonsai8b.defaultVariantValue.id,
+            messages: [Message(role: .user, answer: "Analyze this", attachments: [imageRef], fileAttachments: [file])]
+        )
+        container.chat.conversations = [convo]
+        let snapshot = try XCTUnwrap(makeAgentSnapshot(
+            container: container,
+            conversationID: convo.id,
+            userTurnID: convo.messages[0].id,
+            text: "Analyze this",
+            imageRefs: [imageRef],
+            downloadBase: directory,
+            onlineConfigBox: config
+        ))
+        XCTAssertTrue(snapshot.visionToolUsesCloudModel)
+        XCTAssertEqual(snapshot.visionAnalysisDestinations, [destination])
+        XCTAssertTrue(snapshot.text.contains("<attached_file name=\"report.pdf\""))
+        XCTAssertTrue(snapshot.text.contains("<attached_image id=\"image_1\" />"))
+
+        let frozen = try AppFrozenInputBuilder(capabilityVersion: SemanticVersion("1.0.0")!)
+            .frozenInputs(snapshot: snapshot, artifactReferences: [])
+        let visionID = try AgentToolLogicalID(providerID: "builtin", name: "vision_analysis")
+        XCTAssertTrue(frozen.explicitlyRequestedToolIDs.contains(visionID))
+    }
+
+    @MainActor
     private func makeSnapshotTestContainer(
         directory: URL,
         defaults: UserDefaults,

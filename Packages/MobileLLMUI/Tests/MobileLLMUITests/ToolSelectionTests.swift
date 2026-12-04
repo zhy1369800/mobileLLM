@@ -48,9 +48,10 @@ final class ToolSelectionTests: XCTestCase {
     func testSummaryDistinguishesSelectedToolsFromMasterAccess() {
         let settings = AppSettings(defaults: defaults)
         settings.disabledBuiltInTools = Set(ToolID.allCases.map(\.rawValue))
+        let total = BuiltInToolRow.all.count
 
-        XCTAssertEqual(ToolsView.summary(for: settings), "Off · 0 of 10 built-in tools selected")
+        XCTAssertEqual(ToolsView.summary(for: settings), "Off · 0 of \(total) built-in tools selected")
         settings.toolsEnabled = true
-        XCTAssertEqual(ToolsView.summary(for: settings), "0 of 10 built-in tools selected")
+        XCTAssertEqual(ToolsView.summary(for: settings), "0 of \(total) built-in tools selected")
     }
 }

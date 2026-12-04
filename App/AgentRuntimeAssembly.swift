@@ -154,6 +154,10 @@ struct AppAgentArtifactResolver: Sendable {
                 case .audio:
                     mimeType = file.mimeType ?? MediaAttachmentExtractor.mimeType(forExtension: file.fileExtension) ?? "audio/mpeg"
                     semanticType = Self.mediaSemanticType(prefix: "audio-file:", fileName: file.fileName, fallback: "audio.\(file.fileExtension)")
+                case .image:
+                    guard onlineSupportsVision else { continue }
+                    mimeType = file.mimeType ?? DocumentTextExtractor.inferMIMEType(forExtension: file.fileExtension)
+                    semanticType = Self.mediaSemanticType(prefix: "image-file:", fileName: file.fileName, fallback: "image.\(file.fileExtension)")
                 case .video:
                     guard onlineSupportsVision else { continue }
                     mimeType = file.mimeType ?? MediaAttachmentExtractor.mimeType(forExtension: file.fileExtension) ?? "video/mp4"
@@ -338,26 +342,32 @@ struct AppAgentRunRequestBuilder: AgentRunRequestBuilding {
             if !AppFrozenInputBuilder.isOnline(snapshot: snapshot) {
                 try await localModels.register(frozenBuilder.registration(snapshot: snapshot))
             }
-            var artifactReferences = try await artifacts.resolveCurrent(
-                imageRefs,
-                conversationID: conversationID
-            )
-            if artifactReferences.isEmpty,
-               snapshot.onlineModelEnabled,
-               snapshot.onlineSupportsVision {
-                artifactReferences = try await artifacts.resolveLatestGeneratedImages(in: snapshot)
+            var artifactReferences = snapshot.visionToolUsesCloudModel
+                ? []
+                : try await artifacts.resolveCurrent(
+                    imageRefs,
+                    conversationID: conversationID
+                )
+            if !snapshot.visionToolUsesCloudModel {
+                if artifactReferences.isEmpty,
+                   snapshot.onlineModelEnabled,
+                   snapshot.onlineSupportsVision {
+                    artifactReferences = try await artifacts.resolveLatestGeneratedImages(in: snapshot)
+                }
+                let fileReferences = try await artifacts.resolveCurrentFileArtifacts(
+                    in: snapshot,
+                    userTurnID: userTurnID
+                )
+                artifactReferences.append(contentsOf: fileReferences)
             }
-            let fileReferences = try await artifacts.resolveCurrentFileArtifacts(
-                in: snapshot,
-                userTurnID: userTurnID
-            )
-            artifactReferences.append(contentsOf: fileReferences)
             let currentAttachmentBytes = artifactReferences.reduce(UInt64(0)) { $0 + $1.byteCount }
-            let historyArtifacts = try await artifacts.resolveHistory(
-                in: snapshot,
-                excluding: userTurnID,
-                currentAttachmentBytes: currentAttachmentBytes
-            )
+            let historyArtifacts = snapshot.visionToolUsesCloudModel
+                ? [:]
+                : try await artifacts.resolveHistory(
+                    in: snapshot,
+                    excluding: userTurnID,
+                    currentAttachmentBytes: currentAttachmentBytes
+                )
             let request = try frozenBuilder.request(
                 snapshot: snapshot,
                 artifactReferences: artifactReferences,
@@ -393,13 +403,15 @@ struct AppAgentRunInputFreezer: AgentRunInputFreezing {
         ) else {
             throw AgentExecutionError.internalInvariant("agent snapshot unavailable")
         }
-        let historyArtifacts = try await artifacts.resolveHistory(
-            in: snapshot,
-            excluding: request.userTurnID.rawValue
-        )
+        let historyArtifacts = snapshot.visionToolUsesCloudModel
+            ? [:]
+            : try await artifacts.resolveHistory(
+                in: snapshot,
+                excluding: request.userTurnID.rawValue
+            )
         return try frozenBuilder.frozenInputs(
             snapshot: snapshot,
-            artifactReferences: request.artifactReferences,
+            artifactReferences: snapshot.visionToolUsesCloudModel ? [] : request.artifactReferences,
             historyArtifacts: historyArtifacts
         )
     }
@@ -998,6 +1010,7 @@ public final class AgentRuntimeAssembly {
         onlineConfiguration: @escaping @Sendable (AgentModelSelection) -> ResponsesAPIConfiguration? = { _ in nil },
         remoteWebSearchBackend: (@Sendable () async -> RemoteWebSearchBackend?)? = nil,
         imageGenerationBackend: (@Sendable () async -> ImageGenerationBackend?)? = nil,
+        visionAnalysisBackend: (@Sendable () async -> VisionAnalysisBackend?)? = nil,
         deepSeekAPIKey: @escaping DeepSeekAPIKeyResolver = { _ in nil },
         sandboxCredentials: @escaping @Sendable (String) -> OpenSandboxCredentials? = { _ in nil }
     ) throws {
@@ -1131,6 +1144,7 @@ public final class AgentRuntimeAssembly {
             session: session,
             remoteWebSearchBackend: remoteWebSearchBackend,
             imageGenerationBackend: imageGenerationBackend,
+            visionAnalysisBackend: visionAnalysisBackend,
             deepSeekAPIKey: deepSeekAPIKey,
             workflowAgents: workflowAgents,
             sandboxTools: sandboxTools

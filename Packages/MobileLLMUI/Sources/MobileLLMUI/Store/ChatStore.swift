@@ -737,6 +737,23 @@ public final class ChatStore {
         guard isOnlineActive else { return false }
         return settings.onlineActiveService?.supportsVision ?? false
     }
+    /// True when the active online main model reads attachments natively (bypasses `vision_analysis`).
+    public var isOnlineDirectVisionActive: Bool {
+        isOnlineActive && onlineSupportsVision
+    }
+    /// True when both the Tools master switch and the `vision_analysis` sub-switch are enabled.
+    public var isVisionToolEnabled: Bool {
+        settings.isVisionToolEnabled
+    }
+    /// True when attachments should be delegated to the configured online `vision_analysis` tool
+    /// (i.e. not using an online main model with `supportsVision`, vision tool enabled, and service configured).
+    public var usesCloudVisionToolForAttachments: Bool {
+        !isOnlineDirectVisionActive && isVisionToolEnabled && settings.visionOnlineService != nil
+    }
+    /// Controls visibility of the Upload File menu item in the chat composer.
+    public var canShowUploadFile: Bool {
+        isOnlineDirectVisionActive || isVisionToolEnabled
+    }
     public var isShortcutsActive: Bool { settings.shortcutsModelActive }
 
     /// Reads `streamingMessageID` (changes only at start/stop) rather than the per-token `streaming`
@@ -852,9 +869,35 @@ public final class ChatStore {
     }
 
     /// Extracts text or media metadata/transcripts from user-selected files (TXT, MD, source code, PDF,
-    /// audio, video) and stages them for the next turn. Truncates oversized text and notifies via toast.
+    /// audio, video) and stages them for the next turn. When cloud `vision_analysis` is active, stages
+    /// raw files directly up to 50 MB without local truncation or OCR.
     public func attach(fileURLs urls: [URL]) {
         guard !conversationEraseInProgress, streamingMessageID == nil else { return }
+        if usesCloudVisionToolForAttachments {
+            var firstError: String?
+            var hitLimit = false
+            for url in urls {
+                guard pendingFiles.count < Self.maxAttachments else {
+                    hitLimit = true
+                    break
+                }
+                do {
+                    let staged = try DocumentTextExtractor.stageRawFileForCloudVision(from: url)
+                    pendingFiles.append(staged.attachment)
+                    pendingFileData[staged.attachment.id] = .fileURL(staged.stagedFileURL)
+                } catch {
+                    if firstError == nil {
+                        firstError = error.localizedDescription
+                    }
+                }
+            }
+            if let firstError {
+                showToast(Toast(firstError, kind: .warning, autoDismiss: 5))
+            } else if hitLimit {
+                showToast(Toast("You can attach up to \(Self.maxAttachments) files per message.", kind: .warning, autoDismiss: 4))
+            }
+            return
+        }
         let maxChars = DocumentTextExtractor.recommendedMaxCharacters(
             contextTokenCap: effectiveContextTokenCap,
             isOnline: isOnlineActive
@@ -1639,6 +1682,7 @@ public final class ChatStore {
         // and loses the user's staged image. Draft + images remain intact for a retry after switching.
         if !images.isEmpty,
            !isShortcutsActive,
+           !usesCloudVisionToolForAttachments,
            isOnlineActive ? !onlineSupportsVision : (activeModel?.variant.engine != .llamaCpp || activeModel?.variant.supportsVisionInput != true) {
             showToast(Toast("This model can't read images — switch to an image-capable model and try again.",
                             kind: .warning, autoDismiss: 5))
@@ -2681,7 +2725,9 @@ public final class ChatStore {
         // seconds for the FIRST image of a session (it's resident afterwards, so later ones only pay to
         // encode). Either way the pause is real and needs a reason on screen; without one it reads as a
         // hang. The note clears the moment tokens start.
-        if convo.messages.last(where: { $0.role == .user })?.attachments?.isEmpty == false,
+        let delegateVision = usesCloudVisionToolForAttachments
+        if !delegateVision,
+           convo.messages.last(where: { $0.role == .user })?.attachments?.isEmpty == false,
            activeModel?.variant.supportsVisionInput == true {
             state.warmingNote = "Reading image…"
         }
@@ -2740,8 +2786,10 @@ public final class ChatStore {
                 )
                 let dialect = ToolDialect(readyModel.model.architecture.promptTemplate)
                 // After switching an image-bearing thread to a text-only model, history degrades to text
-                // rather than being rejected by the newly resident engine.
-                let imageCapable = readyModel.variant.engine == .llamaCpp
+                // rather than being rejected by the newly resident engine. When delegating to the cloud
+                // `vision_analysis` tool, keep local vision off so images go through the tool instead.
+                let imageCapable = !delegateVision
+                    && readyModel.variant.engine == .llamaCpp
                     && readyModel.variant.supportsVisionInput
                 // Re-attach image bytes from disk for every image-bearing turn in THIS thread — the new
                 // turn AND earlier ones — so a follow-up question still sees the image context. Loaded only
@@ -2775,13 +2823,16 @@ public final class ChatStore {
                 )
                 let turns = Self.chatTurns(messages: history, systemPrompt: systemPrompt,
                                            cap: historyInputCap,
-                                           images: { imagesByMessage[$0.id] ?? [] })
+                                           images: { imagesByMessage[$0.id] ?? [] },
+                                           delegateAttachmentsToVisionTool: delegateVision)
                 if toolsOn {
                     // Agent loop: the model may call the local calculator/clock, a Wikipedia lookup, or any
                     // tool exposed by a configured MCP server before answering.
                     guard let registry = try await self?.toolRegistry(
                         config: turnToolConfig,
-                        servers: turnMCPServers
+                        servers: turnMCPServers,
+                        conversationID: conversationID,
+                        usesCloudVisionTool: delegateVision
                     ) else { return }
                     self?.streaming?.warmingNote = nil   // handshake done — the rest is plain prefill
                     let loop = ToolLoop(engine: engine, registry: registry, dialect: dialect)
@@ -2908,15 +2959,25 @@ public final class ChatStore {
     /// on top. Cached by a signature that covers BOTH the built-in config and the servers, so flipping any
     /// tool — a built-in toggle, a search engine, a muted MCP tool — takes effect on the next send, not the
     /// next launch.
-    private func toolRegistry(config: BuiltInToolConfig, servers: [MCPServer]) async throws -> ToolRegistry {
+    private func toolRegistry(
+        config: BuiltInToolConfig,
+        servers: [MCPServer],
+        conversationID: UUID? = nil,
+        usesCloudVisionTool: Bool = false
+    ) async throws -> ToolRegistry {
         try Task.checkCancellation()
         let remoteServiceID = settings.webSearchOnlineServiceID
         let remoteService = settings.webSearchOnlineService
+        let visionServiceID = usesCloudVisionTool ? settings.visionOnlineServiceID : nil
+        let visionService = usesCloudVisionTool ? settings.visionOnlineService : nil
         let signature = Self.registrySignature(
             config: config,
             servers: servers,
             webSearchServiceID: remoteServiceID,
-            webSearchService: remoteService
+            webSearchService: remoteService,
+            visionServiceID: visionServiceID,
+            visionService: visionService,
+            visionConversationID: usesCloudVisionTool ? conversationID : nil
         )
         if let cachedRegistry, cachedRegistrySignature == signature { return cachedRegistry }
 
@@ -2954,12 +3015,55 @@ public final class ChatStore {
             webSearchExecutor = nil
         }
 
+        let visionAnalysisExecutor: (@Sendable (VisionAnalysisArguments) async throws -> String)?
+        if usesCloudVisionTool, let service = visionService, let conversationID {
+            let credentials = openAICredentials
+            let dialects = compactionDialects
+            let store = self.store
+            visionAnalysisExecutor = { [weak self] args in
+                let apiKey = (try? credentials?.loadAPIKey(serviceID: service.id)) ?? ""
+                guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw NSError(
+                        domain: "mobileLLM.visionAnalysis",
+                        code: 1,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Missing API key for vision service '\(service.name)'."
+                        ]
+                    )
+                }
+                let messages: [Message] = await MainActor.run {
+                    self?.conversations.first(where: { $0.id == conversationID })?.messagesAfterContextClear ?? []
+                }
+                let resolvedMessages: [Message]
+                if messages.isEmpty, let loaded = await store.load(conversationID) {
+                    resolvedMessages = loaded.messagesAfterContextClear
+                } else {
+                    resolvedMessages = messages
+                }
+                let attachments = try await VisionAttachmentResolver.resolve(
+                    messages: resolvedMessages,
+                    store: store,
+                    requestedAttachment: args.attachment
+                )
+                return try await OnlineCompletionClient(dialects: dialects).analyzeAttachments(
+                    service: service,
+                    apiKey: apiKey,
+                    prompt: args.prompt,
+                    attachments: attachments
+                )
+            }
+        } else {
+            visionAnalysisExecutor = nil
+        }
+
         // The tools get the DURABLE store, not the book: they run inside the agent loop, off the main
         // actor, and the book is only the screen's (and the injector's) main-actor mirror of it.
         let builtIns = ToolRegistry.assemble(config: config, memoryStore: memoryBook?.store,
                                              eventStore: eventStore, locationProvider: locationProvider,
                                              shortcutExecutor: shortcutExecutor,
-                                             webSearchExecutor: webSearchExecutor)
+                                             webSearchExecutor: webSearchExecutor,
+                                             visionAnalysisExecutor: visionAnalysisExecutor)
         let registry: ToolRegistry
         if servers.isEmpty {
             registry = builtIns
@@ -2982,7 +3086,10 @@ public final class ChatStore {
         config: BuiltInToolConfig,
         servers: [MCPServer],
         webSearchServiceID: String? = nil,
-        webSearchService: OnlineService? = nil
+        webSearchService: OnlineService? = nil,
+        visionServiceID: String? = nil,
+        visionService: OnlineService? = nil,
+        visionConversationID: UUID? = nil
     ) -> String {
         let builtins = config.enabled.map(\.rawValue).sorted().joined(separator: "+")
         let engines = config.searchEngines.map(\.rawValue).joined(separator: "+")
@@ -2992,7 +3099,10 @@ public final class ChatStore {
         let remote = webSearchServiceID.map {
             "\($0)|\(webSearchService?.baseURL ?? "")|\(webSearchService?.modelID ?? "")"
         } ?? "builtin"
-        return "builtins:[\(builtins)];engines:[\(engines)];mcp:[\(mcp)];webSearch:[\(remote)]"
+        let vision = visionServiceID.map {
+            "\($0)|\(visionService?.baseURL ?? "")|\(visionService?.modelID ?? "")|\(visionConversationID?.uuidString ?? "")"
+        } ?? "none"
+        return "builtins:[\(builtins)];engines:[\(engines)];mcp:[\(mcp)];webSearch:[\(remote)];vision:[\(vision)]"
     }
 
     /// Map an agent-loop event onto the streaming state — reasoning/answer as usual, plus tool activity.

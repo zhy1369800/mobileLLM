@@ -67,9 +67,10 @@ struct ChatDetailView: View {
                              // available for both local and online models.
                              thinkingCapable: chat.isOnlineActive
                                 || (chat.activeModel?.model.architecture.thinkingCapable ?? true),
-                             canAttachImages: container.chat.isOnlineActive
+                             canAttachImages: (container.chat.isOnlineActive
                                 ? container.chat.onlineSupportsVision
-                                : container.models.activeSupportsImageInput,
+                                : container.models.activeSupportsImageInput)
+                                || container.chat.usesCloudVisionToolForAttachments,
                              isLoadingModel: container.models.switching,
                              onOpenModels: onOpenModels,
                              toolEventStore: container.toolEventStore,
@@ -219,7 +220,9 @@ struct ChatDetailView: View {
         .sheet(isPresented: $showSwitcher) {
             ModelSwitcherSheet(container: container, onOpenModels: onOpenModels)
         }
-        .sheet(isPresented: $showTools) {
+        .sheet(isPresented: $showTools, onDismiss: {
+            container.chat.applyCurrentToolSelectionToActiveConversation()
+        }) {
             NavigationStack {
                 ToolsView(settings: container.settings,
                           eventStore: container.toolEventStore,
