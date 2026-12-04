@@ -202,12 +202,18 @@ struct ThinkingDisclosure: View {
     /// Synchronously projects `timeline` against the current `phase` during `body` evaluation so that
     /// transitioning `.thinking -> .answered` collapses on the VERY SAME frame rather than flashing
     /// one frame of full unthrottled `s.reasoning` before `.onChange(of: phase)` fires.
-    private var effectiveTimeline: ThinkingTimeline {
-        guard !reasoning.isEmpty else { return timeline }
-        var updated = timeline
+    static func projectedTimeline(
+        _ current: ThinkingTimeline,
+        reasoning: String,
+        phase: Phase
+    ) -> ThinkingTimeline {
+        guard !reasoning.isEmpty else { return current }
+        var updated = current
         switch phase {
         case .thinking:
-            if !updated.hasReasoning { updated.onReasoning() }
+            // Always notify `onReasoning()` so a second thinking pass after a tool call re-opens
+            // the live "Thinking…" state and unfreezes duration for the eventual answer.
+            updated.onReasoning()
         case let .answered(seconds):
             if updated.hasReasoning {
                 updated.onAnswerStart(elapsed: seconds)
@@ -218,6 +224,10 @@ struct ThinkingDisclosure: View {
             }
         }
         return updated
+    }
+
+    private var effectiveTimeline: ThinkingTimeline {
+        Self.projectedTimeline(timeline, reasoning: reasoning, phase: phase)
     }
 
     static func bodyPresentation(

@@ -215,4 +215,44 @@ final class ThinkingTimelineTests: XCTestCase {
         XCTAssertEqual(ThinkingDisclosure.compactViewportHeight(contentHeight: 112), 112)
         XCTAssertEqual(ThinkingDisclosure.compactViewportHeight(contentHeight: 480), 112)
     }
+
+    func testDisclosureProjectedTimelineResumesThinkingAndUpdatesDurationAfterToolCall() {
+        var timeline = ThinkingTimeline()
+
+        // Pass 1: initial reasoning.
+        timeline = ThinkingDisclosure.projectedTimeline(
+            timeline,
+            reasoning: "First pass reasoning",
+            phase: .thinking
+        )
+        XCTAssertEqual(timeline.presentation, .thinking)
+        XCTAssertEqual(timeline.label, "Thinking…")
+
+        // Tool call starts: pauses clock at 1.5s.
+        timeline = ThinkingDisclosure.projectedTimeline(
+            timeline,
+            reasoning: "First pass reasoning",
+            phase: .answered(seconds: 1.5)
+        )
+        XCTAssertEqual(timeline.presentation, .collapsed(seconds: 1.5))
+        XCTAssertEqual(timeline.label, "Thought for 1.5s")
+
+        // Pass 2: model resumes reasoning after tool result -> must return to live Thinking…
+        timeline = ThinkingDisclosure.projectedTimeline(
+            timeline,
+            reasoning: "First pass reasoning\nSecond pass reasoning",
+            phase: .thinking
+        )
+        XCTAssertEqual(timeline.presentation, .thinking)
+        XCTAssertEqual(timeline.label, "Thinking…")
+
+        // Final answer starts: accumulated duration updates to 4.2s instead of staying frozen at 1.5s.
+        timeline = ThinkingDisclosure.projectedTimeline(
+            timeline,
+            reasoning: "First pass reasoning\nSecond pass reasoning",
+            phase: .answered(seconds: 4.2)
+        )
+        XCTAssertEqual(timeline.presentation, .collapsed(seconds: 4.2))
+        XCTAssertEqual(timeline.label, "Thought for 4.2s")
+    }
 }
