@@ -689,18 +689,21 @@ struct Composer: View {
                     focused = false
                     showPhotoPicker = true
                 } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
+                .disabled(!chat.canAttachMoreImages)
                 #if os(iOS)
                 if CameraPicker.isAvailable {
                     Button {
                         focused = false
                         openCamera()
                     } label: { Label("Take Photo", systemImage: "camera") }
+                    .disabled(!chat.canAttachMoreImages || isPreparingCamera)
                 }
                 #endif
                 Button {
                     focused = false
                     pasteImage()
                 } label: { Label("Paste Image", systemImage: "doc.on.clipboard") }
+                .disabled(!chat.canAttachMoreImages)
             }
         } label: {
             let active = chat.toolsEnabled
