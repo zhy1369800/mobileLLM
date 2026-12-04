@@ -140,6 +140,15 @@ struct ThinkingDisclosure: View {
         case answered(seconds: Double?)     // answer has begun (live) / a finished message (nil = unknown)
     }
 
+    enum BodyPresentation: Equatable {
+        case hidden
+        case compactPreview
+        case fullExpanded
+    }
+
+    private static let compactPreviewHeight: CGFloat = 112
+    private static let previewBottomID = "thinking.preview.bottom"
+
     let reasoning: String
     let phase: Phase
     let displayMode: ThinkingDisplayMode
@@ -149,6 +158,7 @@ struct ThinkingDisclosure: View {
     let isLive: Bool
 
     @State private var timeline: ThinkingTimeline
+    @State private var isLiveFullExpanded = false
 
     init(reasoning: String, phase: Phase, displayMode: ThinkingDisplayMode, isLive: Bool = false) {
         self.reasoning = reasoning
@@ -201,35 +211,42 @@ struct ThinkingDisclosure: View {
         return updated
     }
 
-    private var isExpanded: Bool {
-        displayMode == .alwaysExpand ? true : effectiveTimeline.isExpanded
+    static func bodyPresentation(
+        phase: Phase,
+        displayMode: ThinkingDisplayMode,
+        timelineExpanded: Bool,
+        isLiveFullExpanded: Bool
+    ) -> BodyPresentation {
+        switch displayMode {
+        case .hidden:
+            return .hidden
+        case .alwaysExpand:
+            return .fullExpanded
+        case .autoCollapse:
+            switch phase {
+            case .thinking:
+                return isLiveFullExpanded ? .fullExpanded : .compactPreview
+            case .answered:
+                return timelineExpanded ? .fullExpanded : .hidden
+            }
+        }
+    }
+
+    private var currentBodyPresentation: BodyPresentation {
+        Self.bodyPresentation(
+            phase: phase,
+            displayMode: displayMode,
+            timelineExpanded: effectiveTimeline.isExpanded,
+            isLiveFullExpanded: isLiveFullExpanded
+        )
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            header
-            if isExpanded {
-                let isStreaming = phase == .thinking
-                let chunks = IncrementalThinkingSplitter.split(text: reasoning, isStreaming: isStreaming)
-                let isDone = !isStreaming
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(chunks) { chunk in
-                        ThinkingChunkRow(text: chunk.text, selectable: isDone && !isLive)
-                            .equatable()
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, Theme.Space.md)
-                .overlay(alignment: .leading) {
-                    Capsule().fill(Theme.accentSoft).frame(width: 2)
-                }
-                // Expose the unformatted reasoning as one coherent value once completed. Besides improving
-                // VoiceOver, this gives physical-device tests a stable raw trace instead of a set of
-                // renderer-dependent text fragments.
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Assistant reasoning")
-                .accessibilityValue(isDone ? reasoning : "")
-                .accessibilityIdentifier("assistant.reasoning")
+        let presentation = currentBodyPresentation
+        return VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            header(presentation: presentation)
+            if presentation != .hidden {
+                reasoningBody(presentation: presentation)
             }
         }
         .padding(Theme.Space.md)
@@ -237,20 +254,107 @@ struct ThinkingDisclosure: View {
                     in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous))
     }
 
-    private var header: some View {
-        let current = effectiveTimeline
-        return Button {
-            var next = current
-            next.toggle()
-            if isLive {
-                // The turn is still running and the layout is changing under it (streaming flushes,
-                // tool rows, auto-scroll). Toggle in a single frame instead of stacking a spring on top.
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) { timeline = next }
-            } else {
-                withAnimation(Motion.spring) { timeline = next }
+    @ViewBuilder
+    private func reasoningBody(presentation: BodyPresentation) -> some View {
+        let isStreaming = phase == .thinking
+        let isDone = !isStreaming
+        let chunks = IncrementalThinkingSplitter.split(text: reasoning, isStreaming: isStreaming)
+        let chunkStack = VStack(alignment: .leading, spacing: 2) {
+            ForEach(chunks) { chunk in
+                ThinkingChunkRow(
+                    text: chunk.text,
+                    selectable: presentation == .fullExpanded && isDone && !isLive
+                )
+                .equatable()
             }
+            if presentation == .compactPreview {
+                Color.clear
+                    .frame(height: 1)
+                    .id(Self.previewBottomID)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        Group {
+            if presentation == .compactPreview {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        chunkStack
+                            .padding(.vertical, 6)
+                    }
+                    .allowsHitTesting(false)
+                    .frame(height: Self.compactPreviewHeight)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black, location: 0.16),
+                                .init(color: .black, location: 0.84),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .onAppear {
+                        proxy.scrollTo(Self.previewBottomID, anchor: .bottom)
+                    }
+                    .onChange(of: reasoning.utf8.count) { _, _ in
+                        proxy.scrollTo(Self.previewBottomID, anchor: .bottom)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    toggleDisclosure()
+                }
+            } else {
+                chunkStack
+            }
+        }
+        .padding(.leading, Theme.Space.md)
+        .overlay(alignment: .leading) {
+            Capsule().fill(Theme.accentSoft).frame(width: 2)
+        }
+        // Expose the unformatted reasoning as one coherent value once completed. Besides improving
+        // VoiceOver, this gives physical-device tests a stable raw trace instead of a set of
+        // renderer-dependent text fragments.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Assistant reasoning")
+        .accessibilityValue(presentation == .fullExpanded && isDone ? reasoning : "")
+        .accessibilityIdentifier("assistant.reasoning")
+    }
+
+    private func toggleDisclosure() {
+        let applyUpdate = {
+            if phase == .thinking {
+                isLiveFullExpanded.toggle()
+            } else {
+                var next = effectiveTimeline
+                next.toggle()
+                timeline = next
+            }
+        }
+        if isLive {
+            // The turn is still running and the layout is changing under it (streaming flushes,
+            // tool rows, auto-scroll). Toggle in a single frame instead of stacking a spring on top.
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { applyUpdate() }
+        } else {
+            withAnimation(Motion.spring) { applyUpdate() }
+        }
+    }
+
+    private func header(presentation: BodyPresentation) -> some View {
+        let current = effectiveTimeline
+        let isFullExpanded = presentation == .fullExpanded
+        let hint: String = if isFullExpanded {
+            phase == .thinking ? "Show compact preview" : "Collapse reasoning"
+        } else {
+            "Expand reasoning"
+        }
+        return Button {
+            toggleDisclosure()
         } label: {
             HStack(spacing: Theme.Space.xs) {
                 Image(systemName: "brain")
@@ -263,7 +367,7 @@ struct ThinkingDisclosure: View {
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.textTertiary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .rotationEffect(.degrees(isFullExpanded ? 90 : 0))
                 }
             }
             .contentShape(Rectangle())
@@ -271,7 +375,7 @@ struct ThinkingDisclosure: View {
         .buttonStyle(.plain)
         .disabled(displayMode == .alwaysExpand)
         .accessibilityLabel(current.label)
-        .accessibilityHint(isExpanded ? "Collapse reasoning" : "Expand reasoning")
+        .accessibilityHint(hint)
     }
 
     /// Drive the tested `ThinkingTimeline` from the current inputs.
@@ -279,6 +383,9 @@ struct ThinkingDisclosure: View {
         let updated = effectiveTimeline
         if updated != timeline {
             timeline = updated
+        }
+        if phase != .thinking, isLiveFullExpanded {
+            isLiveFullExpanded = false
         }
     }
 }

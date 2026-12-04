@@ -147,4 +147,66 @@ final class ThinkingTimelineTests: XCTestCase {
         timeline.toggle()
         XCTAssertTrue(timeline.isExpanded)
     }
+
+    func testDisclosureBodyPresentationTwoStateLiveAndFullHistoryExpand() {
+        // While thinking in autoCollapse: compactPreview <-> fullExpanded two-state toggle.
+        XCTAssertEqual(
+            ThinkingDisclosure.bodyPresentation(
+                phase: .thinking,
+                displayMode: .autoCollapse,
+                timelineExpanded: false,
+                isLiveFullExpanded: false
+            ),
+            .compactPreview
+        )
+        XCTAssertEqual(
+            ThinkingDisclosure.bodyPresentation(
+                phase: .thinking,
+                displayMode: .autoCollapse,
+                timelineExpanded: true,
+                isLiveFullExpanded: true
+            ),
+            .fullExpanded
+        )
+
+        // When answered in autoCollapse: collapsed single-row <-> fullExpanded directly.
+        XCTAssertEqual(
+            ThinkingDisclosure.bodyPresentation(
+                phase: .answered(seconds: 2.5),
+                displayMode: .autoCollapse,
+                timelineExpanded: false,
+                isLiveFullExpanded: false
+            ),
+            .hidden
+        )
+        XCTAssertEqual(
+            ThinkingDisclosure.bodyPresentation(
+                phase: .answered(seconds: 2.5),
+                displayMode: .autoCollapse,
+                timelineExpanded: true,
+                isLiveFullExpanded: false
+            ),
+            .fullExpanded
+        )
+
+        // Explicit display modes always override.
+        XCTAssertEqual(
+            ThinkingDisclosure.bodyPresentation(
+                phase: .thinking,
+                displayMode: .alwaysExpand,
+                timelineExpanded: false,
+                isLiveFullExpanded: false
+            ),
+            .fullExpanded
+        )
+        XCTAssertEqual(
+            ThinkingDisclosure.bodyPresentation(
+                phase: .thinking,
+                displayMode: .hidden,
+                timelineExpanded: true,
+                isLiveFullExpanded: true
+            ),
+            .hidden
+        )
+    }
 }
