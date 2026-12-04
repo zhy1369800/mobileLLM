@@ -297,7 +297,7 @@ struct ThinkingDisclosure: View {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         chunkStack
-                            .padding(.vertical, isOverflowing ? 6 : 2)
+                            .padding(.vertical, 4)
                             .background(
                                 GeometryReader { geo in
                                     Color.clear.preference(
@@ -420,8 +420,13 @@ struct ThinkingDisclosure: View {
         if updated != timeline {
             timeline = updated
         }
-        if phase != .thinking, isLiveFullExpanded {
-            isLiveFullExpanded = false
+        if phase != .thinking || reasoning.isEmpty {
+            if isLiveFullExpanded {
+                isLiveFullExpanded = false
+            }
+            if compactContentHeight != 0 {
+                compactContentHeight = 0
+            }
         }
     }
 }
