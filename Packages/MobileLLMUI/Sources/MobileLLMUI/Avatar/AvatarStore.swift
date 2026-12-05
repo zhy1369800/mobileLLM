@@ -23,6 +23,7 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
     public var name: String
     public let isBuiltin: Bool
     public var modelFilename: String?
+    public var modelDisplayName: String?
     public var thinkingVideoFilename: String?
     public var preferredVoiceID: String?
     public var preferredSkillID: UUID?
@@ -33,6 +34,7 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
         name: String,
         isBuiltin: Bool = false,
         modelFilename: String? = nil,
+        modelDisplayName: String? = nil,
         thinkingVideoFilename: String? = nil,
         preferredVoiceID: String? = nil,
         preferredSkillID: UUID? = nil,
@@ -42,6 +44,7 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
         self.name = name
         self.isBuiltin = isBuiltin
         self.modelFilename = modelFilename
+        self.modelDisplayName = modelDisplayName
         self.thinkingVideoFilename = thinkingVideoFilename
         self.preferredVoiceID = preferredVoiceID
         self.preferredSkillID = preferredSkillID
@@ -137,6 +140,7 @@ public final class AvatarStore {
     public func addProfile(
         name: String,
         modelSourceURL: URL? = nil,
+        modelDisplayName: String? = nil,
         thinkingVideoSourceURL: URL? = nil,
         preferredVoiceID: String? = nil,
         preferredSkillID: UUID? = nil
@@ -145,6 +149,9 @@ public final class AvatarStore {
         guard !trimmedName.isEmpty else { throw AvatarStoreError.emptyName }
 
         let copiedModelFilename = try modelSourceURL.map { try copyAsset($0, kind: .model) }
+        let resolvedModelDisplayName: String? = copiedModelFilename == nil
+            ? nil
+            : Self.resolvedDisplayName(explicit: modelDisplayName, sourceURL: modelSourceURL)
         var copiedVideoFilename: String?
         do {
             copiedVideoFilename = try thinkingVideoSourceURL.map { try copyAsset($0, kind: .video) }
@@ -152,6 +159,7 @@ public final class AvatarStore {
                 name: trimmedName,
                 isBuiltin: false,
                 modelFilename: copiedModelFilename,
+                modelDisplayName: resolvedModelDisplayName,
                 thinkingVideoFilename: copiedVideoFilename,
                 preferredVoiceID: preferredVoiceID,
                 preferredSkillID: preferredSkillID
@@ -194,13 +202,15 @@ public final class AvatarStore {
         try saveManifest()
     }
 
-    public func attachModel(profileID: String, sourceURL: URL) throws {
+    public func attachModel(profileID: String, sourceURL: URL, displayName: String? = nil) throws {
         guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else {
             throw AvatarStoreError.profileNotFound
         }
         let newFilename = try copyAsset(sourceURL, kind: .model)
         let oldFilename = profiles[idx].modelFilename
+        let oldDisplayName = profiles[idx].modelDisplayName
         profiles[idx].modelFilename = newFilename
+        profiles[idx].modelDisplayName = Self.resolvedDisplayName(explicit: displayName, sourceURL: sourceURL)
         do {
             try saveManifest()
             if let oldFilename, oldFilename != newFilename {
@@ -208,6 +218,7 @@ public final class AvatarStore {
             }
         } catch {
             profiles[idx].modelFilename = oldFilename
+            profiles[idx].modelDisplayName = oldDisplayName
             try? FileManager.default.removeItem(at: directory.appending(component: newFilename))
             throw error
         }
@@ -219,10 +230,21 @@ public final class AvatarStore {
         }
         let oldFilename = profiles[idx].modelFilename
         profiles[idx].modelFilename = nil
+        profiles[idx].modelDisplayName = nil
         try saveManifest()
         if let oldFilename {
             try? FileManager.default.removeItem(at: directory.appending(component: oldFilename))
         }
+    }
+
+    private static func resolvedDisplayName(explicit: String?, sourceURL: URL?) -> String? {
+        if let explicit = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        guard let last = sourceURL?.lastPathComponent, !last.hasPrefix("avatar-stage-") else {
+            return nil
+        }
+        return last
     }
 
     public func attachThinkingVideo(profileID: String, sourceURL: URL) throws {

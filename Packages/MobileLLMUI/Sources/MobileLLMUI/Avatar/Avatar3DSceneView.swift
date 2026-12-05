@@ -300,9 +300,6 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
             let generation = loadGeneration
 
             if let modelURL {
-                if view.scene == nil {
-                    installRig(Procedural3DAvatarRig(), in: view)
-                }
                 loadTask = Task { @MainActor [weak self, weak view] in
                     self?.onDiagnostic(nil)
                     let loadedRig: (any Avatar3DRig)? = await Task.detached(priority: .userInitiated) {

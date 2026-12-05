@@ -353,7 +353,7 @@ struct AvatarManageSheet: View {
                                 statusError = error.localizedDescription
                             }
                         } label: {
-                            Text("恢复内置 3D")
+                            Text("重置")
                                 .font(.caption)
                         }
                         .buttonStyle(.plain)
@@ -408,7 +408,12 @@ struct AvatarManageSheet: View {
     private func profileSubtitle(_ profile: AvatarProfile) -> String {
         var parts: [String] = []
         if is3DEngine {
-            parts.append(profile.hasCustom3DModel ? "已绑定自定义 3D (.usdz)" : "内置程序化 3D 头像")
+            if profile.hasCustom3DModel {
+                let displayName = profile.modelDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                parts.append((displayName?.isEmpty == false ? displayName : nil) ?? "已绑定自定义 3D (.usdz)")
+            } else {
+                parts.append("内置程序化 3D 头像")
+            }
         } else {
             parts.append("角色配置（当前模式不使用 3D 模型）")
         }
@@ -561,6 +566,7 @@ struct AvatarManageSheet: View {
             let profile = try store.addProfile(
                 name: draftName,
                 modelSourceURL: is3DEngine ? stagedModelURL : nil,
+                modelDisplayName: is3DEngine ? stagedModelDisplayName : nil,
                 thinkingVideoSourceURL: stagedVideoURL,
                 preferredVoiceID: selectedVoiceID.isEmpty ? nil : selectedVoiceID,
                 preferredSkillID: selectedSkillID
@@ -640,7 +646,7 @@ struct AvatarManageSheet: View {
                     stagedVideoDisplayName = originalName
                 case .existingModel(let id):
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
-                    try store.attachModel(profileID: id, sourceURL: stagedURL)
+                    try store.attachModel(profileID: id, sourceURL: stagedURL, displayName: originalName)
                 case .existingThinkingVideo(let id):
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
                     try store.attachThinkingVideo(profileID: id, sourceURL: stagedURL)
