@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import AVFoundation
 import XCTest
 @testable import MobileLLMUI
 
@@ -48,5 +49,29 @@ final class VoiceLipSyncAnalyzerTests: XCTestCase {
         let active = VoiceLipSyncAnalyzer.fallbackViseme(level: 0.6, time: 0.4, sentence: "你好呀")
         XCTAssertGreaterThan(active.jawOpen, 0.1)
         XCTAssertGreaterThan(active.energy, 0.5)
+    }
+
+    func testBufferAnalysisMatchesSampleAnalysisWithoutInterleavedDrift() throws {
+        let sampleRate = 24_000.0
+        let frameCount = 1024
+        let samples = (0..<frameCount).map { idx -> Float in
+            let t = Double(idx) / sampleRate
+            return Float(0.25 * sin(2.0 * Double.pi * 320.0 * t))
+        }
+
+        let monoFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
+        )
+        let monoBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(frameCount)))
+        monoBuffer.frameLength = AVAudioFrameCount(frameCount)
+        let monoPtr = try XCTUnwrap(monoBuffer.floatChannelData?[0])
+        for i in 0..<frameCount {
+            monoPtr[i] = samples[i]
+        }
+
+        let expected = VoiceLipSyncAnalyzer.analyze(samples: samples, sampleRate: sampleRate)
+        let combined = VoiceLipSyncAnalyzer.analyzeWithNormalizedRMS(buffer: monoBuffer)
+        XCTAssertEqual(combined.viseme, expected)
+        XCTAssertGreaterThan(combined.level, 0.2)
     }
 }

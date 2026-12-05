@@ -63,6 +63,7 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
     case emptyName
     case unsupportedModelFormat(String)
     case unsupportedVideoFormat(String)
+    case fileTooLarge(limitMB: Int)
     case profileNotFound
     case cannotDeleteBuiltin
 
@@ -74,6 +75,8 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
             return "不支持的 3D 模型格式「.\(ext)」，请导入 .usdz、.scn 或 .usd 文件。"
         case .unsupportedVideoFormat(let ext):
             return "不支持的视频格式「.\(ext)」，请导入 .mp4、.mov 或 .m4v 文件。"
+        case .fileTooLarge(let limitMB):
+            return "所选文件超出体积限制（上限 \(limitMB) MB）。"
         case .profileNotFound:
             return "未找到该数字人形象。"
         case .cannotDeleteBuiltin:
@@ -89,6 +92,8 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
 public final class AvatarStore {
     public static let supportedModelExtensions: Set<String> = ["usdz", "scn", "usd"]
     public static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    public static let maxModelBytes: Int64 = 100 * 1024 * 1024
+    public static let maxVideoBytes: Int64 = 50 * 1024 * 1024
 
     public let directory: URL
     public private(set) var profiles: [AvatarProfile] = [AvatarProfile.builtinDefault]
@@ -140,8 +145,9 @@ public final class AvatarStore {
         guard !trimmedName.isEmpty else { throw AvatarStoreError.emptyName }
 
         let copiedModelFilename = try modelSourceURL.map { try copyAsset($0, kind: .model) }
+        var copiedVideoFilename: String?
         do {
-            let copiedVideoFilename = try thinkingVideoSourceURL.map { try copyAsset($0, kind: .video) }
+            copiedVideoFilename = try thinkingVideoSourceURL.map { try copyAsset($0, kind: .video) }
             let profile = AvatarProfile(
                 name: trimmedName,
                 isBuiltin: false,
@@ -153,11 +159,19 @@ public final class AvatarStore {
             // Keep built-in default pinned first; insert custom profiles right after it.
             let insertIndex = profiles.first?.isBuiltin == true ? 1 : 0
             profiles.insert(profile, at: insertIndex)
-            try saveManifest()
+            do {
+                try saveManifest()
+            } catch {
+                profiles.remove(at: insertIndex)
+                throw error
+            }
             return profile
         } catch {
             if let copiedModelFilename {
                 try? FileManager.default.removeItem(at: directory.appending(component: copiedModelFilename))
+            }
+            if let copiedVideoFilename {
+                try? FileManager.default.removeItem(at: directory.appending(component: copiedVideoFilename))
             }
             throw error
         }
@@ -269,22 +283,71 @@ public final class AvatarStore {
 
     // MARK: - Persistence & Asset Copying
 
-    private enum AssetKind {
+    public enum ImportedAssetKind: Sendable {
         case model
         case video
     }
 
-    private func copyAsset(_ sourceURL: URL, kind: AssetKind) throws -> String {
+    /// Validates extension/size and copies a security-scoped File Provider URL into a durable temp file
+    /// off the main actor immediately after picker dismissal.
+    public nonisolated static func stageImportedFile(
+        _ sourceURL: URL,
+        kind: ImportedAssetKind
+    ) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let ext = sourceURL.pathExtension.lowercased()
+            let maxBytes: Int64
+            switch kind {
+            case .model:
+                guard supportedModelExtensions.contains(ext) else {
+                    throw AvatarStoreError.unsupportedModelFormat(ext)
+                }
+                maxBytes = maxModelBytes
+            case .video:
+                guard supportedVideoExtensions.contains(ext) else {
+                    throw AvatarStoreError.unsupportedVideoFormat(ext)
+                }
+                maxBytes = maxVideoBytes
+            }
+
+            let scoped = sourceURL.startAccessingSecurityScopedResource()
+            defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
+            try validateFileSize(at: sourceURL, maxBytes: maxBytes)
+
+            let fm = FileManager.default
+            let stagedURL = fm.temporaryDirectory
+                .appending(component: "avatar-stage-\(UUID().uuidString).\(ext)")
+            if fm.fileExists(atPath: stagedURL.path) {
+                try fm.removeItem(at: stagedURL)
+            }
+            try fm.copyItem(at: sourceURL, to: stagedURL)
+            return stagedURL
+        }.value
+    }
+
+    private nonisolated static func validateFileSize(at url: URL, maxBytes: Int64) throws {
+        let resourceSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        let attrSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+        if let byteCount = resourceSize ?? attrSize, byteCount > maxBytes {
+            throw AvatarStoreError.fileTooLarge(limitMB: Int(maxBytes / (1024 * 1024)))
+        }
+    }
+
+    private func copyAsset(_ sourceURL: URL, kind: ImportedAssetKind) throws -> String {
         let ext = sourceURL.pathExtension.lowercased()
+        let maxBytes: Int64
         switch kind {
         case .model:
             guard Self.supportedModelExtensions.contains(ext) else {
                 throw AvatarStoreError.unsupportedModelFormat(ext)
             }
+            maxBytes = Self.maxModelBytes
         case .video:
             guard Self.supportedVideoExtensions.contains(ext) else {
                 throw AvatarStoreError.unsupportedVideoFormat(ext)
             }
+            maxBytes = Self.maxVideoBytes
         }
 
         let fm = FileManager.default
@@ -295,6 +358,7 @@ public final class AvatarStore {
 
         let scoped = sourceURL.startAccessingSecurityScopedResource()
         defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+        try Self.validateFileSize(at: sourceURL, maxBytes: maxBytes)
         if fm.fileExists(atPath: destination.path) {
             try fm.removeItem(at: destination)
         }

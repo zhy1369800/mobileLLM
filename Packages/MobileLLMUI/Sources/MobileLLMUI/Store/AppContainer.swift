@@ -250,6 +250,12 @@ public final class AppContainer {
                               workflowStore: self.workflowStore,
                               openAICredentials: self.openAICredentials,
                               speech: speechCoordinator)
+        self.chat.avatarExpressionExecutor = { [weak avatarCtrl] command in
+            await MainActor.run {
+                guard let avatarCtrl else { return "Error: avatar controller unavailable." }
+                return avatarCtrl.handleToolCommand(command)
+            }
+        }
         let voiceSession = VoiceChatSession(chat: self.chat, speech: speechCoordinator, settings: settings)
         self.voiceChat = voiceSession
         self.chat.onBeforeDictation = { [weak voiceSession] in

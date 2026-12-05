@@ -19,6 +19,8 @@ struct AvatarManageSheet: View {
     @State private var activeImporterTarget: ImporterTarget?
     @State private var showFileImporter = false
     @State private var importerTypes: [UTType] = [.usdz]
+    @State private var isImportingFile = false
+    @State private var importTask: Task<Void, Never>?
     @State private var statusError: String?
 
     private enum ImporterTarget {
@@ -80,6 +82,12 @@ struct AvatarManageSheet: View {
             Button("好", role: .cancel) { statusError = nil }
         } message: {
             Text(statusError ?? "")
+        }
+        .onDisappear {
+            importTask?.cancel()
+            importTask = nil
+            cleanupStagedModel()
+            cleanupStagedVideo()
         }
     }
 
@@ -404,7 +412,7 @@ struct AvatarManageSheet: View {
                     .buttonStyle(.bordered)
 
                     if stagedModelURL != nil {
-                        Button { stagedModelURL = nil } label: {
+                        Button { cleanupStagedModel() } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(Theme.textTertiary)
                         }
@@ -428,11 +436,21 @@ struct AvatarManageSheet: View {
                     .buttonStyle(.bordered)
 
                     if stagedVideoURL != nil {
-                        Button { stagedVideoURL = nil } label: {
+                        Button { cleanupStagedVideo() } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(Theme.textTertiary)
                         }
                         .buttonStyle(.plain)
+                    }
+                }
+
+                if isImportingFile {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在导入资源文件…")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
                     }
                 }
 
@@ -467,8 +485,8 @@ struct AvatarManageSheet: View {
                         .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .opacity(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
+                .disabled(isImportingFile || draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity((isImportingFile || draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.45 : 1.0)
             }
             .studioCard()
         }
@@ -487,12 +505,26 @@ struct AvatarManageSheet: View {
             )
             controller.selectProfile(profile.id, chat: container.chat)
             draftName = ""
-            stagedModelURL = nil
-            stagedVideoURL = nil
+            cleanupStagedModel()
+            cleanupStagedVideo()
             selectedVoiceID = ""
             selectedSkillID = nil
         } catch {
             statusError = error.localizedDescription
+        }
+    }
+
+    private func cleanupStagedModel() {
+        if let url = stagedModelURL {
+            try? FileManager.default.removeItem(at: url)
+            stagedModelURL = nil
+        }
+    }
+
+    private func cleanupStagedVideo() {
+        if let url = stagedVideoURL {
+            try? FileManager.default.removeItem(at: url)
+            stagedVideoURL = nil
         }
     }
 
@@ -505,27 +537,43 @@ struct AvatarManageSheet: View {
         }
         guard let target = activeImporterTarget else { return }
 
-        do {
-            switch target {
-            case .newModel:
-                let ext = url.pathExtension.lowercased()
-                guard AvatarStore.supportedModelExtensions.contains(ext) else {
-                    throw AvatarStoreError.unsupportedModelFormat(ext)
+        let kind: AvatarStore.ImportedAssetKind
+        switch target {
+        case .newModel, .existingModel:
+            kind = .model
+        case .newThinkingVideo, .existingThinkingVideo:
+            kind = .video
+        }
+
+        importTask?.cancel()
+        isImportingFile = true
+        importTask = Task { @MainActor in
+            defer { isImportingFile = false }
+            do {
+                let stagedURL = try await AvatarStore.stageImportedFile(url, kind: kind)
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: stagedURL)
+                    return
                 }
-                stagedModelURL = url
-            case .newThinkingVideo:
-                let ext = url.pathExtension.lowercased()
-                guard AvatarStore.supportedVideoExtensions.contains(ext) else {
-                    throw AvatarStoreError.unsupportedVideoFormat(ext)
+                switch target {
+                case .newModel:
+                    cleanupStagedModel()
+                    stagedModelURL = stagedURL
+                case .newThinkingVideo:
+                    cleanupStagedVideo()
+                    stagedVideoURL = stagedURL
+                case .existingModel(let id):
+                    defer { try? FileManager.default.removeItem(at: stagedURL) }
+                    try store.attachModel(profileID: id, sourceURL: stagedURL)
+                case .existingThinkingVideo(let id):
+                    defer { try? FileManager.default.removeItem(at: stagedURL) }
+                    try store.attachThinkingVideo(profileID: id, sourceURL: stagedURL)
                 }
-                stagedVideoURL = url
-            case .existingModel(let id):
-                try store.attachModel(profileID: id, sourceURL: url)
-            case .existingThinkingVideo(let id):
-                try store.attachThinkingVideo(profileID: id, sourceURL: url)
+            } catch is CancellationError {
+                return
+            } catch {
+                statusError = error.localizedDescription
             }
-        } catch {
-            statusError = error.localizedDescription
         }
     }
 }

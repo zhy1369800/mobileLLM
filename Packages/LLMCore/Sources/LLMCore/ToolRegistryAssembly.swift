@@ -40,7 +40,6 @@ public struct BuiltInToolConfig: Sendable {
     /// prompt for system permission, so the UI turns them on only after the user opts in.
     public static let defaultEnabled: Set<ToolID> = [
         .calculator, .currentDatetime, .wikipedia, .webSearch, .fetchWebpage, .remember, .recall,
-        .setAvatarExpression,
     ]
 
     public static let `default` = BuiltInToolConfig()

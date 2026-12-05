@@ -226,6 +226,7 @@ public struct AvatarStageRenderContext {
     public let modelURL: URL?
     public let voiceState: VoiceChatState
     public let isPaused: Bool
+    public let preferredFPS: Int
     public let remoteBaseURL: String
     public let remoteModelID: String
     public let localLipSyncModelPath: String
@@ -240,6 +241,7 @@ public struct AvatarStageRenderContext {
         modelURL: URL?,
         voiceState: VoiceChatState,
         isPaused: Bool,
+        preferredFPS: Int = 60,
         remoteBaseURL: String,
         remoteModelID: String,
         localLipSyncModelPath: String,
@@ -253,6 +255,7 @@ public struct AvatarStageRenderContext {
         self.modelURL = modelURL
         self.voiceState = voiceState
         self.isPaused = isPaused
+        self.preferredFPS = preferredFPS
         self.remoteBaseURL = remoteBaseURL
         self.remoteModelID = remoteModelID
         self.localLipSyncModelPath = localLipSyncModelPath

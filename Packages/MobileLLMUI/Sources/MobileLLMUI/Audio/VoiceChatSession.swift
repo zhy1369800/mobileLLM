@@ -1694,19 +1694,33 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             bufferToSchedule = converted
         }
 
-        if !player.isPlaying {
-            player.play()
-        }
         let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * 0.08, 1024))
         let chunks = Self.sliceFloat32Buffer(bufferToSchedule, maxFrames: maxChunkFrames)
         let gen = playbackGeneration
-        for chunk in chunks {
-            let chunkLevel = Self.computeChunkNormalizedRMS(from: chunk)
-            let chunkViseme = VoiceLipSyncAnalyzer.analyze(buffer: chunk)
-            scheduledChunkLevels.append(chunkLevel)
-            scheduledChunkVisemes.append(chunkViseme)
+        lock.unlock()
+
+        let analyzed = chunks.map { chunk -> (buffer: AVAudioPCMBuffer, level: Float, viseme: AvatarVisemeFrame) in
+            let analysis = VoiceLipSyncAnalyzer.analyzeWithNormalizedRMS(buffer: chunk)
+            return (chunk, analysis.level, analysis.viseme)
+        }
+
+        lock.lock()
+        guard let activePlayer = player,
+              activePlayer.engine?.isRunning == true,
+              playbackGeneration == gen,
+              expectedGeneration == nil || expectedGeneration == playbackGeneration
+        else {
+            lock.unlock()
+            return
+        }
+        if !activePlayer.isPlaying {
+            activePlayer.play()
+        }
+        for item in analyzed {
+            scheduledChunkLevels.append(item.level)
+            scheduledChunkVisemes.append(item.viseme)
             pendingBuffers += 1
-            player.scheduleBuffer(chunk, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            activePlayer.scheduleBuffer(item.buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 self?.handleBufferCompleted(generation: gen)
             }
         }
@@ -1864,39 +1878,6 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             offset += count
         }
         return chunks
-    }
-
-    private static func computeChunkNormalizedRMS(from buffer: AVAudioPCMBuffer) -> Float {
-        let frameLength = Int(buffer.frameLength)
-        let channelCount = max(Int(buffer.format.channelCount), 1)
-        guard frameLength > 0,
-              buffer.format.commonFormat == .pcmFormatFloat32,
-              let channels = buffer.floatChannelData
-        else { return 0 }
-
-        var sum: Float = 0
-        if buffer.format.isInterleaved {
-            let sampleCount = frameLength * channelCount
-            let ptr = channels[0]
-            for i in 0..<sampleCount {
-                let raw = ptr[i]
-                let safe = raw.isFinite ? raw : 0
-                sum += safe * safe
-            }
-            let rms = sqrt(sum / Float(sampleCount))
-            return VoiceBargeInDetector.normalizeRMS(rms)
-        } else {
-            for ch in 0..<channelCount {
-                let ptr = channels[ch]
-                for i in 0..<frameLength {
-                    let raw = ptr[i]
-                    let safe = raw.isFinite ? raw : 0
-                    sum += safe * safe
-                }
-            }
-            let rms = sqrt(sum / Float(frameLength * channelCount))
-            return VoiceBargeInDetector.normalizeRMS(rms)
-        }
     }
 
     static func encodedAudioFileExtension(for data: Data) -> String {

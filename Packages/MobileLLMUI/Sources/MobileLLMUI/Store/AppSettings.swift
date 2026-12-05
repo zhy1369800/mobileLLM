@@ -659,6 +659,11 @@ public final class AppSettings {
             loadedDisabledTools.insert(ToolID.visionAnalysis.rawValue)
             visionToolDefaultMigrated = true
         }
+        var avatarExpressionToolDefaultMigrated = false
+        if snap?.disabledBuiltInTools != nil, snap?.avatarExpressionToolDefaultApplied != true {
+            loadedDisabledTools.insert(ToolID.setAvatarExpression.rawValue)
+            avatarExpressionToolDefaultMigrated = true
+        }
         disabledBuiltInTools = loadedDisabledTools
         var loadedEngines = snap?.searchEngines
             ?? [.duckduckgo, .bing, .brave, .yahoo, .marginalia]
@@ -747,7 +752,7 @@ public final class AppSettings {
         // First launch after an update: any plaintext token was just moved into the Keychain — re-persist
         // now so the scrubbed snapshot (no plaintext) replaces the one still on disk. The same pass
         // stamps the output-budget migration marker so a later explicit 4096 is never re-migrated.
-        if migrated || outputBudgetMigrated || visionToolDefaultMigrated { persist() }
+        if migrated || outputBudgetMigrated || visionToolDefaultMigrated || avatarExpressionToolDefaultMigrated { persist() }
     }
 
     /// Decode the persisted MCP servers, moving any legacy plaintext token into the Keychain and hydrating
@@ -940,6 +945,7 @@ public final class AppSettings {
         var imageGenCloudProtocol: ImageGenerationCloudProtocol? = nil
         var visionOnlineServiceID: String? = nil
         var visionToolDefaultApplied: Bool? = nil
+        var avatarExpressionToolDefaultApplied: Bool? = nil
         var deepSeekWebServiceID: String? = nil
         var sandboxConnection: OpenSandboxConnection? = nil
         var sandboxEnabled: Bool? = nil
@@ -1024,6 +1030,7 @@ public final class AppSettings {
                             imageGenCloudProtocol: imageGenCloudProtocol,
                             visionOnlineServiceID: visionOnlineServiceID,
                             visionToolDefaultApplied: true,
+                            avatarExpressionToolDefaultApplied: true,
                             deepSeekWebServiceID: deepSeekWebServiceID,
                             sandboxConnection: sandboxConnection, sandboxEnabled: sandboxEnabled,
                             openAIBaseURL: defaultService?.baseURL,

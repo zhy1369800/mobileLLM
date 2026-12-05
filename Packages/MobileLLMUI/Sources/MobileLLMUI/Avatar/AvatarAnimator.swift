@@ -23,6 +23,7 @@ public final class AvatarAnimator {
     private var nextBlinkAt: TimeInterval
     private var blinkProgress: TimeInterval?
     private let blinkDuration: TimeInterval = 0.16
+    private var workingShapes: [ARKitBlendShape: Float] = Dictionary(minimumCapacity: 32)
 
     public init(initialTime: TimeInterval = 0) {
         self.nextBlinkAt = initialTime + 2.8
@@ -40,6 +41,7 @@ public final class AvatarAnimator {
         smoothedBlush = 0
         blinkProgress = nil
         nextBlinkAt = now + 2.8
+        workingShapes.removeAll(keepingCapacity: true)
     }
 
     public func step(
@@ -65,9 +67,9 @@ public final class AvatarAnimator {
         smoothedSmileViseme = smoothApproach(smoothedSmileViseme, target: speakingViseme.mouthSmile, dt: dt, attack: 24, release: 16)
 
         // 3. Base pose & state channel
-        var shapes: [ARKitBlendShape: Float] = [:]
-        shapes[.eyeBlinkLeft] = autoBlink
-        shapes[.eyeBlinkRight] = autoBlink
+        workingShapes.removeAll(keepingCapacity: true)
+        workingShapes[.eyeBlinkLeft] = clamp01(autoBlink)
+        workingShapes[.eyeBlinkRight] = clamp01(autoBlink)
 
         var targetPitch: Float = Float(sin(now * 1.1)) * 0.015
         var targetYaw: Float = Float(sin(now * 0.55)) * 0.025
@@ -78,46 +80,46 @@ public final class AvatarAnimator {
         case .listening:
             let nodWave = clampedLevel > 0.12 ? Float(sin(now * 4.5)) * 0.045 * clampedLevel : 0
             targetPitch += 0.015 + nodWave
-            shapes[.mouthSmileLeft] = 0.12
-            shapes[.mouthSmileRight] = 0.12
-            shapes[.eyeWideLeft] = 0.08
-            shapes[.eyeWideRight] = 0.08
+            workingShapes[.mouthSmileLeft] = 0.12
+            workingShapes[.mouthSmileRight] = 0.12
+            workingShapes[.eyeWideLeft] = 0.08
+            workingShapes[.eyeWideRight] = 0.08
             targetBlush = 0.12
 
         case .thinking:
             targetPitch += -0.05 + Float(sin(now * 1.4)) * 0.02
             targetYaw += 0.11 + Float(sin(now * 0.7)) * 0.03
             targetRoll += -0.09
-            shapes[.eyeLookUpLeft] = 0.45
-            shapes[.eyeLookUpRight] = 0.45
-            shapes[.eyeLookOutRight] = 0.25
-            shapes[.eyeLookInLeft] = 0.25
-            shapes[.browInnerUp] = 0.35
-            shapes[.mouthPressLeft] = 0.30
-            shapes[.mouthPressRight] = 0.30
+            workingShapes[.eyeLookUpLeft] = 0.45
+            workingShapes[.eyeLookUpRight] = 0.45
+            workingShapes[.eyeLookOutRight] = 0.25
+            workingShapes[.eyeLookInLeft] = 0.25
+            workingShapes[.browInnerUp] = 0.35
+            workingShapes[.mouthPressLeft] = 0.30
+            workingShapes[.mouthPressRight] = 0.30
 
         case .speaking:
             let cadence = 0.4 + 0.6 * clampedLevel
             targetPitch += Float(sin(now * 3.1)) * 0.035 * cadence
             targetYaw += Float(sin(now * 1.7)) * 0.05 * cadence
             targetRoll += Float(cos(now * 2.1)) * 0.03 * cadence
-            shapes[.browOuterUpLeft] = min(0.35, smoothedJawOpen * 0.35)
-            shapes[.browOuterUpRight] = min(0.35, smoothedJawOpen * 0.35)
+            workingShapes[.browOuterUpLeft] = clamp01(smoothedJawOpen * 0.35)
+            workingShapes[.browOuterUpRight] = clamp01(smoothedJawOpen * 0.35)
             targetBlush = 0.14
 
         case .idle, .denied, .unavailable:
-            shapes[.mouthSmileLeft] = 0.06
-            shapes[.mouthSmileRight] = 0.06
+            workingShapes[.mouthSmileLeft] = 0.06
+            workingShapes[.mouthSmileRight] = 0.06
         }
 
         // Apply speech lip-sync weights
-        shapes[.jawOpen] = smoothedJawOpen
-        shapes[.mouthFunnel] = smoothedFunnel
-        shapes[.mouthPucker] = smoothedPucker
-        shapes[.mouthStretchLeft] = smoothedStretch
-        shapes[.mouthStretchRight] = smoothedStretch
-        shapes[.mouthSmileLeft] = max(shapes[.mouthSmileLeft] ?? 0, smoothedSmileViseme)
-        shapes[.mouthSmileRight] = max(shapes[.mouthSmileRight] ?? 0, smoothedSmileViseme)
+        workingShapes[.jawOpen] = clamp01(smoothedJawOpen)
+        workingShapes[.mouthFunnel] = clamp01(smoothedFunnel)
+        workingShapes[.mouthPucker] = clamp01(smoothedPucker)
+        workingShapes[.mouthStretchLeft] = clamp01(smoothedStretch)
+        workingShapes[.mouthStretchRight] = clamp01(smoothedStretch)
+        raiseShape(&workingShapes, .mouthSmileLeft, smoothedSmileViseme)
+        raiseShape(&workingShapes, .mouthSmileRight, smoothedSmileViseme)
 
         // 4. Micro-expression overlay channel
         if let req = expression {
@@ -128,7 +130,7 @@ public final class AvatarAnimator {
                     req.expression,
                     weight: weight,
                     isSpeaking: voiceState == .speaking,
-                    shapes: &shapes,
+                    shapes: &workingShapes,
                     pitch: &targetPitch,
                     yaw: &targetYaw,
                     roll: &targetRoll,
@@ -145,7 +147,7 @@ public final class AvatarAnimator {
         let breathingOffset = Float(sin(now * 1.7)) * 0.008
 
         return AvatarPoseFrame(
-            blendShapes: shapes.mapValues { min(max($0, 0), 1) },
+            blendShapes: workingShapes,
             headPitch: smoothedPitch,
             headYaw: smoothedYaw,
             headRoll: smoothedRoll,
@@ -275,6 +277,17 @@ public final class AvatarAnimator {
             roll += -0.09 * weight
             yaw += 0.12 * weight
         }
+    }
+
+    private func clamp01(_ value: Float) -> Float {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 1)
+    }
+
+    private func raiseShape(_ shapes: inout [ARKitBlendShape: Float], _ key: ARKitBlendShape, _ value: Float) {
+        let clamped = clamp01(value)
+        if let existing = shapes[key], existing >= clamped { return }
+        shapes[key] = clamped
     }
 
     private func smoothApproach(

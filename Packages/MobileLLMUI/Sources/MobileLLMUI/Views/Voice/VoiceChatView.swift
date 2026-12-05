@@ -44,7 +44,9 @@ public struct VoiceChatView: View {
     }
 
     public var body: some View {
-        let showingExpandedSubtitle = isSubtitleExpanded
+        let isAvatarMode = container.settings.avatarPresentationMode == .avatar
+        let showingExpandedSubtitle = !isAvatarMode
+            && isSubtitleExpanded
             && container.settings.showVoiceSubtitles
             && subtitleSource != .none
 
@@ -53,7 +55,7 @@ public struct VoiceChatView: View {
             Theme.bg
                 .ignoresSafeArea()
 
-            if container.settings.avatarPresentationMode == .avatar {
+            if isAvatarMode {
                 avatarCompanionLayout
             } else {
                 RadialGradient(
@@ -65,17 +67,17 @@ public struct VoiceChatView: View {
                 .ignoresSafeArea()
 
                 orbMainLayout(showingExpandedSubtitle: showingExpandedSubtitle)
-            }
-        }
-        .onChange(of: subtitleSource) { _, newSource in
-            if newSource == .none {
-                isSubtitleExpanded = false
-                subtitleUserScrolledUp = false
-                subtitleAtBottom = true
-                subtitleMatchCursor = 0
-                lastAutoScrolledLine = nil
-                subtitleContentHeight = 0
-                subtitleViewportHeight = 0
+                    .onChange(of: subtitleSource) { _, newSource in
+                        if newSource == .none {
+                            isSubtitleExpanded = false
+                            subtitleUserScrolledUp = false
+                            subtitleAtBottom = true
+                            subtitleMatchCursor = 0
+                            lastAutoScrolledLine = nil
+                            subtitleContentHeight = 0
+                            subtitleViewportHeight = 0
+                        }
+                    }
             }
         }
         #if os(iOS)
@@ -1029,7 +1031,7 @@ public struct VoiceChatView: View {
                         .padding(.top, Theme.Space.xs)
                 }
 
-                avatarChatFeed
+                VoiceAvatarChatFeedView(chat: chat, session: session)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if let agentRuns = container.agentRuns, let activeID = chat.activeID {
@@ -1043,19 +1045,39 @@ public struct VoiceChatView: View {
                         .padding(.top, Theme.Space.sm)
                         .padding(.bottom, 18)
                 } else {
-                    Text(statusHintText)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(Theme.textTertiary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, Theme.Space.lg)
-                        .padding(.top, Theme.Space.xs)
-                        .padding(.bottom, 14)
+                    VoiceAvatarStatusFooterView(
+                        session: session,
+                        settings: container.settings,
+                        hasModel: chat.hasModel
+                    )
                 }
             }
         }
     }
 
-    private var avatarChatFeed: some View {
+    // MARK: - Interactions
+
+    private func handleOrbTap() {
+        switch session.state {
+        case .speaking, .thinking:
+            session.interruptAndListen()
+        case .idle, .denied, .unavailable:
+            if chat.hasModel {
+                session.start()
+            } else {
+                showModelSwitcher = true
+            }
+        case .listening:
+            break
+        }
+    }
+}
+
+private struct VoiceAvatarChatFeedView: View {
+    let chat: ChatStore
+    let session: VoiceChatSession
+
+    var body: some View {
         let history = (chat.activeConversation?.messagesAfterContextClear ?? []).filter { msg in
             guard msg.role != .system else { return false }
             if msg.id == chat.streamingMessageID { return false }
@@ -1068,7 +1090,7 @@ public struct VoiceChatView: View {
         let liveUser = session.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let showLiveUser = session.state == .listening && !liveUser.isEmpty
 
-        return ScrollViewReader { proxy in
+        ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Theme.Space.sm) {
                     if history.isEmpty && !showLiveAssistant && !showLiveUser {
@@ -1133,21 +1155,52 @@ public struct VoiceChatView: View {
             }
         }
     }
+}
 
-    // MARK: - Interactions
+private struct VoiceAvatarStatusFooterView: View {
+    let session: VoiceChatSession
+    let settings: AppSettings
+    let hasModel: Bool
 
-    private func handleOrbTap() {
+    var body: some View {
+        Text(statusText)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(Theme.textTertiary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.top, Theme.Space.xs)
+            .padding(.bottom, 14)
+    }
+
+    private var statusText: String {
         switch session.state {
-        case .speaking, .thinking:
-            session.interruptAndListen()
-        case .idle, .denied, .unavailable:
-            if chat.hasModel {
-                session.start()
-            } else {
-                showModelSwitcher = true
-            }
+        case .idle:
+            return hasModel ? "点击开始语音对话" : "请先选择或加载一个模型"
         case .listening:
-            break
+            return session.liveUserTranscript.isEmpty ? "我在听…" : "停顿后自动发送"
+        case .thinking:
+            return "让我想想…（点击舞台可打断）"
+        case .speaking:
+            if session.isVerifyingBargeInKeyword {
+                return "正在识别打断词…"
+            }
+            switch settings.voiceBargeInMode {
+            case .free:
+                return "随时打断（开口说话或点击舞台）"
+            case .keyword:
+                let keywords = settings.parsedVoiceBargeInKeywords
+                if keywords.isEmpty {
+                    return "仅手动打断（点击舞台）"
+                } else if keywords.count <= 2 {
+                    return "说「\(keywords.joined(separator: "」「"))」或点击舞台打断"
+                } else {
+                    return "说「\(keywords.prefix(2).joined(separator: "」「"))」等关键词或点击舞台打断"
+                }
+            }
+        case .denied:
+            return "请在系统设置中允许麦克风与语音识别权限"
+        case .unavailable:
+            return "当前语言或设备暂不支持离线语音识别"
         }
     }
 }

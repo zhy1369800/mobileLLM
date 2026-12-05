@@ -57,51 +57,91 @@ public struct AvatarVisemeFrame: Equatable, Sendable {
     }
 }
 
-/// Lightweight 3-band spectral energy analyzer turning Float32 PCM chunks into lip-sync visemes.
+/// Lightweight 3-band spectral energy analyzer turning Float32 PCM chunks into lip-sync visemes
+/// in a single zero-allocation pass.
 public enum VoiceLipSyncAnalyzer: Sendable {
     private static let noiseFloorRMS: Float = 0.006
 
-    /// Extracts a viseme frame from an `AVAudioPCMBuffer`. Returns `.silent` for empty/non-Float32 buffers.
+    /// Extracts a viseme frame from an `AVAudioPCMBuffer` without heap allocations.
     public static func analyze(buffer: AVAudioPCMBuffer) -> AvatarVisemeFrame {
+        analyzeWithNormalizedRMS(buffer: buffer).viseme
+    }
+
+    /// Computes both normalized playback RMS (for audio-level meters/barge-in) and lip-sync viseme
+    /// in a single pass over `buffer.floatChannelData` with zero intermediate array allocations.
+    public static func analyzeWithNormalizedRMS(buffer: AVAudioPCMBuffer) -> (level: Float, viseme: AvatarVisemeFrame) {
         let frameLength = Int(buffer.frameLength)
         let channelCount = max(Int(buffer.format.channelCount), 1)
         guard frameLength > 0,
               buffer.format.commonFormat == .pcmFormatFloat32,
               let channels = buffer.floatChannelData
         else {
-            return .silent
+            return (0, .silent)
         }
 
-        var mono = [Float](repeating: 0, count: frameLength)
+        let invChannels = 1.0 / Float(channelCount)
         if buffer.format.isInterleaved {
             let ptr = channels[0]
-            let invChannels = 1.0 / Float(channelCount)
-            for i in 0..<frameLength {
+            var rawSumSq: Float = 0
+            let viseme = analyzeStream(frameCount: frameLength, sampleRate: buffer.format.sampleRate) { i in
                 var sum: Float = 0
                 let base = i * channelCount
                 for ch in 0..<channelCount {
                     let s = ptr[base + ch]
-                    sum += s.isFinite ? s : 0
+                    let safe = s.isFinite ? s : 0
+                    rawSumSq += safe * safe
+                    sum += safe
                 }
-                mono[i] = sum * invChannels
+                return sum * invChannels
             }
+            let level = VoiceBargeInDetector.normalizeRMS(sqrt(rawSumSq / Float(frameLength * channelCount)))
+            return (level, viseme)
+        } else if channelCount == 1 {
+            let ptr = channels[0]
+            var rawSumSq: Float = 0
+            let viseme = analyzeStream(frameCount: frameLength, sampleRate: buffer.format.sampleRate) { i in
+                let s = ptr[i]
+                let safe = s.isFinite ? s : 0
+                rawSumSq += safe * safe
+                return safe
+            }
+            let level = VoiceBargeInDetector.normalizeRMS(sqrt(rawSumSq / Float(frameLength)))
+            return (level, viseme)
         } else {
-            let invChannels = 1.0 / Float(channelCount)
-            for ch in 0..<channelCount {
-                let ptr = channels[ch]
-                for i in 0..<frameLength {
-                    let s = ptr[i]
-                    mono[i] += (s.isFinite ? s : 0) * invChannels
+            var rawSumSq: Float = 0
+            let viseme = analyzeStream(frameCount: frameLength, sampleRate: buffer.format.sampleRate) { i in
+                var sum: Float = 0
+                for ch in 0..<channelCount {
+                    let s = channels[ch][i]
+                    let safe = s.isFinite ? s : 0
+                    rawSumSq += safe * safe
+                    sum += safe
                 }
+                return sum * invChannels
             }
+            let level = VoiceBargeInDetector.normalizeRMS(sqrt(rawSumSq / Float(frameLength * channelCount)))
+            return (level, viseme)
         }
-
-        return analyze(samples: mono, sampleRate: buffer.format.sampleRate)
     }
 
     /// Analyzes mono Float32 samples into low (~150-650Hz), mid (~650-2200Hz), and high (>2200Hz) bands.
     public static func analyze(samples: [Float], sampleRate: Double) -> AvatarVisemeFrame {
         guard !samples.isEmpty else { return .silent }
+        return samples.withUnsafeBufferPointer { buf in
+            analyzeStream(frameCount: buf.count, sampleRate: sampleRate) { i in
+                let raw = buf[i]
+                return raw.isFinite ? raw : 0
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func analyzeStream(
+        frameCount: Int,
+        sampleRate: Double,
+        sampleAt: (Int) -> Float
+    ) -> AvatarVisemeFrame {
+        guard frameCount > 0 else { return .silent }
         let sr = max(sampleRate.isFinite ? sampleRate : 24_000, 8_000)
 
         // Single-pole crossovers for fast, deterministic O(N) band separation without FFT sizing constraints.
@@ -122,8 +162,8 @@ public enum VoiceLipSyncAnalyzer: Sendable {
         var sumMidSq: Float = 0
         var sumHighSq: Float = 0
 
-        for raw in samples {
-            let x = raw.isFinite ? raw : 0
+        for i in 0..<frameCount {
+            let x = sampleAt(i)
             let hp = alphaHP * (prevHP + x - prevIn)
             prevIn = x
             prevHP = hp
@@ -141,7 +181,7 @@ public enum VoiceLipSyncAnalyzer: Sendable {
             sumHighSq += high * high
         }
 
-        let invCount = 1.0 / Float(samples.count)
+        let invCount = 1.0 / Float(frameCount)
         let totalRMS = sqrt(sumTotalSq * invCount)
         guard totalRMS > noiseFloorRMS else { return .silent }
 

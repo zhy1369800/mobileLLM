@@ -36,6 +36,7 @@ public final class Builtin3DAvatarEngine: AvatarEngine {
                 modelURL: context.modelURL,
                 voiceState: context.voiceState,
                 isPaused: context.isPaused,
+                preferredFPS: context.preferredFPS,
                 hasSpokenSentence: !context.spokenSentenceProvider()
                     .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 visemeProvider: context.visemeProvider,
@@ -53,6 +54,7 @@ public struct Avatar3DSceneView: View {
     public let modelURL: URL?
     public let voiceState: VoiceChatState
     public let isPaused: Bool
+    public let preferredFPS: Int
     public let hasSpokenSentence: Bool
     public let visemeProvider: @Sendable () -> AvatarVisemeFrame
     public let levelProvider: @Sendable () -> Float
@@ -63,6 +65,7 @@ public struct Avatar3DSceneView: View {
         modelURL: URL?,
         voiceState: VoiceChatState,
         isPaused: Bool = false,
+        preferredFPS: Int = 60,
         hasSpokenSentence: Bool = false,
         visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
         levelProvider: @escaping @Sendable () -> Float,
@@ -72,6 +75,7 @@ public struct Avatar3DSceneView: View {
         self.modelURL = modelURL
         self.voiceState = voiceState
         self.isPaused = isPaused
+        self.preferredFPS = preferredFPS
         self.hasSpokenSentence = hasSpokenSentence
         self.visemeProvider = visemeProvider
         self.levelProvider = levelProvider
@@ -84,6 +88,7 @@ public struct Avatar3DSceneView: View {
             modelURL: modelURL,
             voiceState: voiceState,
             isPaused: isPaused,
+            preferredFPS: preferredFPS,
             hasSpokenSentence: hasSpokenSentence,
             visemeProvider: visemeProvider,
             levelProvider: levelProvider,
@@ -138,6 +143,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
     let modelURL: URL?
     let voiceState: VoiceChatState
     let isPaused: Bool
+    let preferredFPS: Int
     let hasSpokenSentence: Bool
     let visemeProvider: @Sendable () -> AvatarVisemeFrame
     let levelProvider: @Sendable () -> Float
@@ -154,46 +160,58 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
     #if os(iOS)
     func makeUIView(context: Context) -> SCNView {
         let view = makeConfiguredSCNView(coordinator: context.coordinator)
-        context.coordinator.configure(view: view, modelURL: modelURL)
         context.coordinator.snapshotBox.update(
             voiceState: voiceState,
             isPaused: isPaused,
             hasSpokenSentence: hasSpokenSentence
         )
+        context.coordinator.configure(view: view, modelURL: modelURL)
         return view
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         applyUpdates(to: uiView, coordinator: context.coordinator)
     }
+
+    static func dismantleUIView(_ uiView: SCNView, coordinator: Coordinator) {
+        coordinator.tearDown(view: uiView)
+    }
     #elseif os(macOS)
     func makeNSView(context: Context) -> SCNView {
         let view = makeConfiguredSCNView(coordinator: context.coordinator)
         view.wantsLayer = true
         view.layer?.backgroundColor = NSColor.clear.cgColor
-        context.coordinator.configure(view: view, modelURL: modelURL)
         context.coordinator.snapshotBox.update(
             voiceState: voiceState,
             isPaused: isPaused,
             hasSpokenSentence: hasSpokenSentence
         )
+        context.coordinator.configure(view: view, modelURL: modelURL)
         return view
     }
 
     func updateNSView(_ nsView: SCNView, context: Context) {
         applyUpdates(to: nsView, coordinator: context.coordinator)
     }
+
+    static func dismantleNSView(_ nsView: SCNView, coordinator: Coordinator) {
+        coordinator.tearDown(view: nsView)
+    }
     #endif
 
     private func makeConfiguredSCNView(coordinator: Coordinator) -> SCNView {
         let view = SCNView(frame: .zero)
         view.backgroundColor = .clear
+        #if os(iOS)
+        view.antialiasingMode = .multisampling2X
+        #else
         view.antialiasingMode = .multisampling4X
-        view.preferredFramesPerSecond = 60
+        #endif
+        view.preferredFramesPerSecond = preferredFPS
         view.autoenablesDefaultLighting = false
         view.allowsCameraControl = false
-        view.isPlaying = true
-        view.rendersContinuously = true
+        view.isPlaying = !isPaused
+        view.rendersContinuously = !isPaused
         view.delegate = coordinator
         return view
     }
@@ -204,8 +222,15 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
             isPaused: isPaused,
             hasSpokenSentence: hasSpokenSentence
         )
-        scnView.rendersContinuously = !isPaused
-        scnView.isPlaying = !isPaused
+        if scnView.preferredFramesPerSecond != preferredFPS {
+            scnView.preferredFramesPerSecond = preferredFPS
+        }
+        if scnView.rendersContinuously != !isPaused {
+            scnView.rendersContinuously = !isPaused
+        }
+        if scnView.isPlaying != !isPaused {
+            scnView.isPlaying = !isPaused
+        }
         coordinator.reloadModelIfNeeded(in: scnView, modelURL: modelURL)
     }
 
@@ -218,8 +243,11 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
         private let renderLock = NSLock()
         private let animator = AvatarAnimator(initialTime: ProcessInfo.processInfo.systemUptime)
         private var activeRig: any Avatar3DRig = Procedural3DAvatarRig()
-        private var loadedModelURL: URL?
         private var lastUpdateTime: TimeInterval?
+
+        @MainActor private var requestedModelURL: URL?
+        @MainActor private var loadGeneration: UInt64 = 0
+        @MainActor private var loadTask: Task<Void, Never>?
 
         init(
             visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
@@ -233,23 +261,65 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
 
         @MainActor
         func configure(view: SCNView, modelURL: URL?) {
-            let rig = Self.buildRig(for: modelURL)
+            requestedModelURL = modelURL
+            loadTask?.cancel()
+            loadTask = nil
+            loadGeneration &+= 1
+            let generation = loadGeneration
+
+            if let modelURL {
+                if view.scene == nil {
+                    installRig(Procedural3DAvatarRig(), in: view)
+                }
+                loadTask = Task { @MainActor [weak self, weak view] in
+                    let loadedRig: (any Avatar3DRig)? = await Task.detached(priority: .userInitiated) {
+                        CustomUSDZAvatarRig(url: modelURL)
+                    }.value
+                    guard !Task.isCancelled,
+                          let self,
+                          let view,
+                          self.loadGeneration == generation else { return }
+                    let resolvedRig = loadedRig ?? Procedural3DAvatarRig()
+                    self.installRig(resolvedRig, in: view)
+                    self.loadTask = nil
+                }
+            } else {
+                installRig(Procedural3DAvatarRig(), in: view)
+            }
+        }
+
+        @MainActor
+        func reloadModelIfNeeded(in view: SCNView, modelURL: URL?) {
+            guard modelURL != requestedModelURL else { return }
+            configure(view: view, modelURL: modelURL)
+        }
+
+        @MainActor
+        func tearDown(view: SCNView) {
+            loadTask?.cancel()
+            loadTask = nil
+            loadGeneration &+= 1
+            requestedModelURL = nil
+
+            view.rendersContinuously = false
+            view.isPlaying = false
+            view.delegate = nil
+            view.scene = nil
+
             renderLock.lock()
-            loadedModelURL = modelURL
+            activeRig = Procedural3DAvatarRig()
+            lastUpdateTime = nil
+            renderLock.unlock()
+        }
+
+        @MainActor
+        private func installRig(_ rig: any Avatar3DRig, in view: SCNView) {
+            renderLock.lock()
             activeRig = rig
             animator.reset(now: ProcessInfo.processInfo.systemUptime)
             lastUpdateTime = nil
             renderLock.unlock()
             view.scene = rig.scene
-        }
-
-        @MainActor
-        func reloadModelIfNeeded(in view: SCNView, modelURL: URL?) {
-            renderLock.lock()
-            let needsReload = loadedModelURL != modelURL
-            renderLock.unlock()
-            guard needsReload else { return }
-            configure(view: view, modelURL: modelURL)
         }
 
         func renderer(_ renderer: any SCNSceneRenderer, updateAtTime time: TimeInterval) {
@@ -290,19 +360,12 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
             activeRig.apply(pose: pose)
             renderLock.unlock()
         }
-
-        private static func buildRig(for modelURL: URL?) -> any Avatar3DRig {
-            if let modelURL, let customRig = CustomUSDZAvatarRig(url: modelURL) {
-                return customRig
-            }
-            return Procedural3DAvatarRig()
-        }
     }
 }
 
 // MARK: - 3D Rig Abstraction
 
-private protocol Avatar3DRig: AnyObject {
+private protocol Avatar3DRig: AnyObject, Sendable {
     var scene: SCNScene { get }
     func apply(pose: AvatarPoseFrame)
 }
@@ -349,7 +412,7 @@ private func installStudioLightingAndCamera(in scene: SCNScene, cameraDistance: 
 
 // MARK: - Custom ARKit .usdz / .scn Rig
 
-private final class CustomUSDZAvatarRig: Avatar3DRig {
+private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
     let scene: SCNScene
     private let morphTargets: [ARKitBlendShape: [(morpher: SCNMorpher, index: Int)]]
     private let headNode: SCNNode?
@@ -471,7 +534,7 @@ private final class CustomUSDZAvatarRig: Avatar3DRig {
 
 // MARK: - Built-in Procedural Stylized 3D Avatar Rig
 
-private final class Procedural3DAvatarRig: Avatar3DRig {
+private final class Procedural3DAvatarRig: Avatar3DRig, @unchecked Sendable {
     let scene: SCNScene
 
     private let bustPivot = SCNNode()

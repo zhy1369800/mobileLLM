@@ -102,12 +102,19 @@ struct VoiceAvatarStageView: View {
         let controller = container.avatarController
         let session = container.voiceChat
         let settings = container.settings
+        let hasActiveExpression = controller.currentExpression != nil
+        let isStageIdle = !session.isActive && !hasActiveExpression
+        let isStagePaused = !isVisible || !isSceneActive || activeThinkingClipURL != nil || isStageIdle
 
         let context = AvatarStageRenderContext(
             profile: controller.activeProfile,
             modelURL: controller.activeModelURL,
             voiceState: session.state,
-            isPaused: !isVisible || !isSceneActive,
+            isPaused: isStagePaused,
+            preferredFPS: adaptivePreferredFPS(
+                voiceState: session.state,
+                hasActiveExpression: hasActiveExpression
+            ),
             remoteBaseURL: settings.remoteAvatarBaseURL,
             remoteModelID: settings.remoteAvatarModelID,
             localLipSyncModelPath: settings.localLipSyncModelPath,
@@ -121,6 +128,23 @@ struct VoiceAvatarStageView: View {
             onTap: onTapStage
         )
         return controller.activeEngine.makeStageView(context: context)
+    }
+
+    private func adaptivePreferredFPS(voiceState: VoiceChatState, hasActiveExpression: Bool) -> Int {
+        let info = ProcessInfo.processInfo
+        let thermal = info.thermalState
+        let highMotion = voiceState == .speaking || hasActiveExpression
+        if thermal == .serious || thermal == .critical || info.isLowPowerModeEnabled {
+            return highMotion ? 24 : 20
+        }
+        #if os(iOS)
+        if highMotion {
+            return thermal == .fair ? 30 : 60
+        }
+        return 30
+        #else
+        return highMotion ? 60 : 30
+        #endif
     }
 
     private var engineFallbackBadge: some View {

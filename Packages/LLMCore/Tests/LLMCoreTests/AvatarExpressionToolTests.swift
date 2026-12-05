@@ -52,11 +52,27 @@ final class AvatarExpressionToolTests: XCTestCase {
         XCTAssertTrue(result.contains("puff_cheeks"))
     }
 
-    func testToolRegistryDefaultAssembleIncludesAvatarExpressionTool() async {
-        let registry = ToolRegistry.assemble()
-        let tool = registry.tool(named: "set_avatar_expression")
+    func testDisabledByDefaultAndRequiresExecutorWhenInvoked() async {
+        XCTAssertFalse(
+            BuiltInToolConfig.defaultEnabled.contains(.setAvatarExpression),
+            "set_avatar_expression must be opt-in so text chat does not advertise it by default"
+        )
+
+        let unconfiguredRegistry = ToolRegistry.assemble()
+        XCTAssertNil(unconfiguredRegistry.tool(named: "set_avatar_expression"))
+
+        let unconfiguredTool = AvatarExpressionTool()
+        let unconfiguredResult = await unconfiguredTool.execute(argumentsJSON: #"{"expression":"smile"}"#)
+        XCTAssertTrue(unconfiguredResult.hasPrefix("Error:"))
+
+        let recorder = ExpressionCommandRecorder()
+        let enabledConfig = BuiltInToolConfig(enabled: [.setAvatarExpression])
+        let enabledRegistry = ToolRegistry.assemble(config: enabledConfig) { command in
+            await recorder.record(command)
+        }
+        let tool = enabledRegistry.tool(named: "set_avatar_expression")
         XCTAssertNotNil(tool)
         let output = await tool?.execute(argumentsJSON: #"{"expression":"smile"}"#)
-        XCTAssertTrue(output?.contains("smile") == true)
+        XCTAssertEqual(output, "Applied smile")
     }
 }

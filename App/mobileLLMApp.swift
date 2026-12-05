@@ -1278,9 +1278,13 @@ func makeAgentSnapshot(
     let visionToolUsesCloudModel = !onlineDirectVision
         && container.settings.isVisionToolEnabled
         && visionService != nil
+    let suppressAvatarExpressionTool = !(container.settings.avatarPresentationMode == .avatar && container.voiceChat.isActive)
     let effectiveToolsEnabled = toolsEnabled || visionToolUsesCloudModel
     if suppressClientWebSearch {
         localToolNames.removeAll { $0 == "web_search" }
+    }
+    if suppressAvatarExpressionTool {
+        localToolNames.removeAll { $0 == ToolID.setAvatarExpression.rawValue }
     }
     if visionToolUsesCloudModel {
         if !localToolNames.contains(ToolID.visionAnalysis.rawValue) {
@@ -1303,14 +1307,20 @@ func makeAgentSnapshot(
             if $0.providerID == "builtin", !visionToolUsesCloudModel, $0.name == ToolID.visionAnalysis.rawValue {
                 return false
             }
+            if $0.providerID == "builtin", suppressAvatarExpressionTool, $0.name == ToolID.setAvatarExpression.rawValue {
+                return false
+            }
             return true
         }
         var allowed = policy.allowedToolIDs.filter(keep)
         if visionToolUsesCloudModel, let visionLogicalID, !allowed.contains(visionLogicalID) {
             allowed.append(visionLogicalID)
         }
+        let hasFilteredAvatarTool = suppressAvatarExpressionTool
+            && policy.allowedToolIDs.contains { $0.providerID == "builtin" && $0.name == ToolID.setAvatarExpression.rawValue }
         let needsPolicyRewrite = suppressClientWebSearch
             || !visionToolUsesCloudModel
+            || hasFilteredAvatarTool
             || (visionToolUsesCloudModel && (!policy.masterEnabled || (visionLogicalID.map { !policy.allowedToolIDs.contains($0) } ?? false)))
         if needsPolicyRewrite {
             effectiveToolPolicy = (try? ConversationToolPolicy(

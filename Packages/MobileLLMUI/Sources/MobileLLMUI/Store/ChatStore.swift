@@ -155,6 +155,8 @@ public final class ChatStore {
     /// creates the reserved parent run, persists the running message record, and drives the
     /// orchestrator to completion.
     public var workflowLaunch: (@MainActor (String, UUID, UUID, UUID) async throws -> Void)?
+    /// Optional executor for triggering 3D avatar micro-expressions when the legacy in-process tool loop runs.
+    public var avatarExpressionExecutor: (@Sendable (AvatarExpressionCommand) async -> String)?
     /// Lifecycle admission gate (spec §19.1): while backgrounded, no new user turn enters the run
     /// pipeline. Owned by `LifecycleCoordinator`.
     public private(set) var acceptingNewActions = true
@@ -3089,7 +3091,8 @@ public final class ChatStore {
                                              eventStore: eventStore, locationProvider: locationProvider,
                                              shortcutExecutor: shortcutExecutor,
                                              webSearchExecutor: webSearchExecutor,
-                                             visionAnalysisExecutor: visionAnalysisExecutor)
+                                             visionAnalysisExecutor: visionAnalysisExecutor,
+                                             avatarExpressionExecutor: avatarExpressionExecutor)
         let registry: ToolRegistry
         if servers.isEmpty {
             registry = builtIns

@@ -359,7 +359,7 @@ public struct AvatarExpressionTool: Tool {
         if let executor {
             return await executor(command)
         }
-        return "Avatar expression set to \(canonical) (intensity \(String(format: "%.2f", clampedIntensity)), duration \(String(format: "%.1f", clampedDuration))s)."
+        return "Error: avatar expression controller is not available in this context."
     }
 
     private static func parseNumber(key: String, from argumentsJSON: String) -> Double? {

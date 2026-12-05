@@ -100,13 +100,17 @@ public final class AvatarController {
         settings.selectedAvatarProfileID = resolved.id
 
         if let voiceID = resolved.preferredVoiceID, !voiceID.isEmpty {
-            switch settings.ttsEngineKind {
-            case .localMLX:
+            if ClonedVoiceProfile.isClonedVoiceID(voiceID) {
                 settings.localMLXVoiceID = voiceID
-            case .cloudOpenAI:
-                settings.cloudTTSVoice = voiceID
-            case .appleSystem:
-                settings.ttsVoiceIdentifier = voiceID
+            } else {
+                switch settings.ttsEngineKind {
+                case .localMLX:
+                    settings.localMLXVoiceID = voiceID
+                case .cloudOpenAI:
+                    settings.cloudTTSVoice = voiceID
+                case .appleSystem:
+                    settings.ttsVoiceIdentifier = voiceID
+                }
             }
         }
 

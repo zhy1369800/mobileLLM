@@ -103,4 +103,46 @@ final class AvatarStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.remoteAvatarModelID, "")
         XCTAssertEqual(reloaded.localLipSyncModelPath, "")
     }
+
+    func testSelectProfileDoesNotOverwriteCloudOrSystemVoiceWithClonedID() throws {
+        let suite = "avatar-voice-binding-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(defaults: defaults, fallbackDefaultModelID: "bonsai-8b", keychain: nil)
+        settings.ttsEngineKind = .cloudOpenAI
+        settings.cloudTTSVoice = "nova"
+        settings.ttsVoiceIdentifier = "com.apple.voice.compact.zh-CN.Tingting"
+
+        let store = AvatarStore(directory: tempRoot.appending(component: "avatars"))
+        let clonedVoiceID = ClonedVoiceProfile.voiceIDPrefix + UUID().uuidString
+        let profile = try store.addProfile(
+            name: "主播",
+            preferredVoiceID: clonedVoiceID
+        )
+
+        let controller = AvatarController(store: store, settings: settings)
+        controller.selectProfile(profile.id)
+
+        XCTAssertEqual(settings.localMLXVoiceID, clonedVoiceID)
+        XCTAssertEqual(settings.cloudTTSVoice, "nova")
+
+        settings.ttsEngineKind = .appleSystem
+        controller.selectProfile(profile.id)
+        XCTAssertEqual(settings.ttsVoiceIdentifier, "com.apple.voice.compact.zh-CN.Tingting")
+    }
+
+    func testOversizedVideoIsRejectedBeforeCopy() throws {
+        let oversizedURL = tempRoot.appending(component: "huge.mp4")
+        FileManager.default.createFile(atPath: oversizedURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: oversizedURL)
+        try handle.truncate(atOffset: UInt64(AvatarStore.maxVideoBytes) + 1024)
+        try handle.close()
+
+        let store = AvatarStore(directory: tempRoot.appending(component: "avatars"))
+        XCTAssertThrowsError(try store.addProfile(name: "Huge", thinkingVideoSourceURL: oversizedURL)) { error in
+            XCTAssertEqual(error as? AvatarStoreError, .fileTooLarge(limitMB: 50))
+        }
+    }
 }
