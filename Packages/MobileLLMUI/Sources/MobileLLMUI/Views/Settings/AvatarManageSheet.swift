@@ -503,7 +503,7 @@ struct AvatarManageSheet: View {
                     }
 
                     if !container.voiceClones.profiles.isEmpty {
-                        Picker("绑定克隆音色", selection: $selectedVoiceID) {
+                        Picker("专属音色", selection: $selectedVoiceID) {
                             Text("跟随当前设置").tag("")
                             ForEach(container.voiceClones.profiles) { clone in
                                 Text(clone.name).tag(clone.id)
@@ -513,7 +513,7 @@ struct AvatarManageSheet: View {
                     }
 
                     if !container.skills.skills.isEmpty {
-                        Picker("绑定人设 Skill", selection: $selectedSkillID) {
+                        Picker("专属人设", selection: $selectedSkillID) {
                             Text("不自动切换").tag(UUID?.none)
                             ForEach(container.skills.skills) { skill in
                                 Text("\(skill.emoji) \(skill.name)").tag(Optional(skill.id))
