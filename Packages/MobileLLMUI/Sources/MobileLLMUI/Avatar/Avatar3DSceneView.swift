@@ -472,34 +472,16 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
             container.addChildNode(child)
         }
 
-        // Frame the imported character cleanly in portrait upper-bust view.
-        let (minBound, maxBound) = container.boundingBox
-        let sizeX = Double(maxBound.x - minBound.x)
-        let sizeY = Double(maxBound.y - minBound.y)
-        let sizeZ = Double(maxBound.z - minBound.z)
-        let maxDim = max(sizeX, max(sizeY, sizeZ))
-        let scaleFactor: Double = maxDim > 0.001 ? 1.45 / maxDim : 1.0
-        container.scale = SCNVector3(SceneScalar(scaleFactor), SceneScalar(scaleFactor), SceneScalar(scaleFactor))
-
-        let centerX = Double(minBound.x + maxBound.x) * 0.5 * scaleFactor
-        let centerZ = Double(minBound.z + maxBound.z) * 0.5 * scaleFactor
-        // Bias vertically toward the upper 70% (head & shoulders) if full-body model is loaded.
-        let focusY = (Double(minBound.y) + sizeY * 0.68) * scaleFactor
-        let containerY = SceneScalar(-focusY)
-        container.position = SCNVector3(SceneScalar(-centerX), containerY, SceneScalar(-centerZ))
-
-        let scene = SCNScene()
-        scene.background.contents = PlatformColor.clear
-        scene.rootNode.addChildNode(container)
-        installStudioLightingAndCamera(in: scene, cameraDistance: 2.1, targetY: 0.05)
-
         var discoveredTargets: [ARKitBlendShape: [(morpher: SCNMorpher, index: Int)]] = [:]
         var discoveredHead: SCNNode?
+        var geometryBounds: (min: SCNVector3, max: SCNVector3)?
+        var smallestFaceBounds: (bounds: (min: SCNVector3, max: SCNVector3), height: Double)?
 
         container.enumerateChildNodes { node, _ in
             if discoveredHead == nil, let name = node.name?.lowercased(), Self.isHeadNodeName(name) {
                 discoveredHead = node
             }
+            var nodeHasMatchedMorph = false
             if let morpher = node.morpher {
                 for (index, target) in morpher.targets.enumerated() {
                     guard let rawName = target.name,
@@ -507,9 +489,60 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
                         continue
                     }
                     discoveredTargets[shape, default: []].append((morpher, index))
+                    nodeHasMatchedMorph = true
+                }
+            }
+            if node.geometry != nil,
+               let worldBox = Self.convertedBoundingBox(of: node, in: container) {
+                geometryBounds = Self.unionBounds(geometryBounds, worldBox)
+                if nodeHasMatchedMorph {
+                    let h = Double(worldBox.max.y - worldBox.min.y)
+                    if h > 0.001, smallestFaceBounds == nil || h < smallestFaceBounds!.height {
+                        smallestFaceBounds = (worldBox, h)
+                    }
                 }
             }
         }
+
+        // Frame the imported character cleanly in portrait upper-bust view, ignoring oversized
+        // invisible armature/helper bones (e.g. VRoid rigs) that would shrink and push the face off-screen.
+        let resolvedBounds = geometryBounds ?? container.boundingBox
+        let minBound = resolvedBounds.min
+        let maxBound = resolvedBounds.max
+        let sizeX = Double(maxBound.x - minBound.x)
+        let sizeY = Double(maxBound.y - minBound.y)
+        let sizeZ = Double(maxBound.z - minBound.z)
+        let maxDim = max(sizeX, max(sizeY, sizeZ))
+
+        let scaleFactor: Double
+        let centerX: Double
+        let centerZ: Double
+        let focusY: Double
+
+        if let face = smallestFaceBounds, sizeY > 0.001, face.height < sizeY * 0.45 {
+            // Full-body character with a dedicated head/face mesh: frame around head + upper shoulders.
+            let targetSpan = face.height * 2.35
+            scaleFactor = targetSpan > 0.001 ? 0.72 / targetSpan : 1.0
+            centerX = Double(face.bounds.min.x + face.bounds.max.x) * 0.5 * scaleFactor
+            centerZ = Double(face.bounds.min.z + face.bounds.max.z) * 0.5 * scaleFactor
+            let faceMidY = Double(face.bounds.min.y + face.bounds.max.y) * 0.5
+            focusY = (faceMidY - face.height * 0.22) * scaleFactor
+        } else {
+            scaleFactor = maxDim > 0.001 ? 1.15 / maxDim : 1.0
+            centerX = Double(minBound.x + maxBound.x) * 0.5 * scaleFactor
+            centerZ = Double(minBound.z + maxBound.z) * 0.5 * scaleFactor
+            let bias = sizeY > max(sizeX, sizeZ) * 1.15 ? 0.76 : 0.52
+            focusY = (Double(minBound.y) + sizeY * bias) * scaleFactor
+        }
+
+        container.scale = SCNVector3(SceneScalar(scaleFactor), SceneScalar(scaleFactor), SceneScalar(scaleFactor))
+        let containerY = SceneScalar(-focusY)
+        container.position = SCNVector3(SceneScalar(-centerX), containerY, SceneScalar(-centerZ))
+
+        let scene = SCNScene()
+        scene.background.contents = PlatformColor.clear
+        scene.rootNode.addChildNode(container)
+        installStudioLightingAndCamera(in: scene, cameraDistance: 2.1, targetY: 0.05)
 
         self.scene = scene
         self.morphTargets = discoveredTargets
@@ -548,6 +581,67 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
         let candidates = ["head", "mixamorig:head", "j_bip_c_head", "cc_base_head", "bip01_head"]
         if candidates.contains(lowercased) { return true }
         return lowercased.hasSuffix("_head") || lowercased.hasSuffix(":head") || lowercased.hasSuffix(".head")
+    }
+
+    private static func convertedBoundingBox(
+        of node: SCNNode,
+        in container: SCNNode
+    ) -> (min: SCNVector3, max: SCNVector3)? {
+        let (localMin, localMax) = node.boundingBox
+        let dx = Double(localMax.x - localMin.x)
+        let dy = Double(localMax.y - localMin.y)
+        let dz = Double(localMax.z - localMin.z)
+        guard dx.isFinite, dy.isFinite, dz.isFinite, (dx > 0 || dy > 0 || dz > 0) else {
+            return nil
+        }
+        let corners = [
+            SCNVector3(localMin.x, localMin.y, localMin.z),
+            SCNVector3(localMax.x, localMin.y, localMin.z),
+            SCNVector3(localMin.x, localMax.y, localMin.z),
+            SCNVector3(localMax.x, localMax.y, localMin.z),
+            SCNVector3(localMin.x, localMin.y, localMax.z),
+            SCNVector3(localMax.x, localMin.y, localMax.z),
+            SCNVector3(localMin.x, localMax.y, localMax.z),
+            SCNVector3(localMax.x, localMax.y, localMax.z),
+        ]
+        var minX = Double.infinity
+        var minY = Double.infinity
+        var minZ = Double.infinity
+        var maxX = -Double.infinity
+        var maxY = -Double.infinity
+        var maxZ = -Double.infinity
+        for corner in corners {
+            let p = node.convertPosition(corner, to: container)
+            minX = min(minX, Double(p.x))
+            minY = min(minY, Double(p.y))
+            minZ = min(minZ, Double(p.z))
+            maxX = max(maxX, Double(p.x))
+            maxY = max(maxY, Double(p.y))
+            maxZ = max(maxZ, Double(p.z))
+        }
+        return (
+            SCNVector3(SceneScalar(minX), SceneScalar(minY), SceneScalar(minZ)),
+            SCNVector3(SceneScalar(maxX), SceneScalar(maxY), SceneScalar(maxZ))
+        )
+    }
+
+    private static func unionBounds(
+        _ lhs: (min: SCNVector3, max: SCNVector3)?,
+        _ rhs: (min: SCNVector3, max: SCNVector3)
+    ) -> (min: SCNVector3, max: SCNVector3) {
+        guard let lhs else { return rhs }
+        return (
+            SCNVector3(
+                min(lhs.min.x, rhs.min.x),
+                min(lhs.min.y, rhs.min.y),
+                min(lhs.min.z, rhs.min.z)
+            ),
+            SCNVector3(
+                max(lhs.max.x, rhs.max.x),
+                max(lhs.max.y, rhs.max.y),
+                max(lhs.max.z, rhs.max.z)
+            )
+        )
     }
 }
 
