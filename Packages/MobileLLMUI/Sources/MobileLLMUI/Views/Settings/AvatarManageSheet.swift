@@ -10,6 +10,7 @@ struct AvatarManageSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var container: AppContainer
 
+    @State private var showCreateForm = false
     @State private var draftName: String = ""
     @State private var stagedModelURL: URL?
     @State private var stagedModelDisplayName: String?
@@ -49,11 +50,15 @@ struct AvatarManageSheet: View {
         .movie,
     ]
 
+    private var is3DEngine: Bool { settings.avatarEngineKind == .builtin3D }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 engineSection
-                expressionPreviewSection
+                if is3DEngine {
+                    expressionPreviewSection
+                }
                 profilesSection
                 createProfileSection
             }
@@ -184,6 +189,13 @@ struct AvatarManageSheet: View {
                         .autocorrectionDisabled()
                     }
                 }
+
+                if !currentEngine.isReady {
+                    Text("当前模式为扩展预留槽位，需先接入对应推理后端才能驱动数字人舞台；如需立即体验请切回「原生 3D」。")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.fitAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .studioCard()
         }
@@ -308,36 +320,38 @@ struct AvatarManageSheet: View {
             Divider().background(Theme.hairline)
 
             HStack(spacing: Theme.Space.sm) {
-                Button {
-                    activeImporterTarget = .existingModel(profile.id)
-                    importerTypes = Self.modelContentTypes
-                    showFileImporter = true
-                } label: {
-                    Label(
-                        profile.hasCustom3DModel ? "替换 .usdz 模型" : "导入 .usdz 模型",
-                        systemImage: "cube"
-                    )
-                    .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .disabled(isImportingFile)
-
-                if profile.hasCustom3DModel {
+                if is3DEngine {
                     Button {
-                        do {
-                            try store.removeCustomModel(profileID: profile.id)
-                        } catch {
-                            statusError = error.localizedDescription
-                        }
+                        activeImporterTarget = .existingModel(profile.id)
+                        importerTypes = Self.modelContentTypes
+                        showFileImporter = true
                     } label: {
-                        Text("恢复内置 3D")
-                            .font(.caption)
+                        Label(
+                            profile.hasCustom3DModel ? "替换 .usdz 模型" : "导入 .usdz 模型",
+                            systemImage: "cube"
+                        )
+                        .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Theme.textSecondary)
-                }
+                    .buttonStyle(.bordered)
+                    .disabled(isImportingFile)
 
-                Spacer()
+                    if profile.hasCustom3DModel {
+                        Button {
+                            do {
+                                try store.removeCustomModel(profileID: profile.id)
+                            } catch {
+                                statusError = error.localizedDescription
+                            }
+                        } label: {
+                            Text("恢复内置 3D")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    Spacer()
+                }
 
                 Button {
                     activeImporterTarget = .existingThinkingVideo(profile.id)
@@ -368,6 +382,10 @@ struct AvatarManageSheet: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("移除思考视频")
                 }
+
+                if !is3DEngine {
+                    Spacer()
+                }
             }
         }
         .studioCard()
@@ -379,7 +397,11 @@ struct AvatarManageSheet: View {
 
     private func profileSubtitle(_ profile: AvatarProfile) -> String {
         var parts: [String] = []
-        parts.append(profile.hasCustom3DModel ? "已绑定自定义 3D (.usdz)" : "内置程序化 3D 头像")
+        if is3DEngine {
+            parts.append(profile.hasCustom3DModel ? "已绑定自定义 3D (.usdz)" : "内置程序化 3D 头像")
+        } else {
+            parts.append("角色配置（当前模式不使用 3D 模型）")
+        }
         if profile.hasThinkingVideo {
             parts.append("含思考情境视频")
         }
@@ -390,112 +412,145 @@ struct AvatarManageSheet: View {
 
     private var createProfileSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("NEW AVATAR")
-                .font(.caption2.weight(.bold))
-                .tracking(0.6)
-                .foregroundStyle(Theme.textTertiary)
+            if showCreateForm {
+                HStack {
+                    Text("NEW AVATAR")
+                        .font(.caption2.weight(.bold))
+                        .tracking(0.6)
+                        .foregroundStyle(Theme.textTertiary)
+                    Spacer()
+                    Button("收起") {
+                        withAnimation(Motion.select) {
+                            showCreateForm = false
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .buttonStyle(.plain)
+                }
                 .padding(.horizontal, 4)
 
-            VStack(alignment: .leading, spacing: Theme.Space.md) {
-                TextField("角色名称（如：林溪、工作搭子）", text: $draftName)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.subheadline)
+                VStack(alignment: .leading, spacing: Theme.Space.md) {
+                    TextField("角色名称（如：林溪、工作搭子）", text: $draftName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline)
 
-                HStack(spacing: Theme.Space.sm) {
+                    if is3DEngine {
+                        HStack(spacing: Theme.Space.sm) {
+                            Button {
+                                activeImporterTarget = .newModel
+                                importerTypes = Self.modelContentTypes
+                                showFileImporter = true
+                            } label: {
+                                Label(
+                                    stagedModelDisplayName ?? "选择 ARKit .usdz 模型（可选）",
+                                    systemImage: "cube"
+                                )
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isImportingFile)
+
+                            if stagedModelURL != nil {
+                                Button { cleanupStagedModel() } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(Theme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: Theme.Space.sm) {
+                        Button {
+                            activeImporterTarget = .newThinkingVideo
+                            importerTypes = Self.videoContentTypes
+                            showFileImporter = true
+                        } label: {
+                            Label(
+                                stagedVideoDisplayName ?? "选择思考/工作短视频（可选 .mp4）",
+                                systemImage: "film"
+                            )
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isImportingFile)
+
+                        if stagedVideoURL != nil {
+                            Button { cleanupStagedVideo() } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(Theme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if isImportingFile {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在导入资源文件…")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+
+                    if !container.voiceClones.profiles.isEmpty {
+                        Picker("绑定克隆音色", selection: $selectedVoiceID) {
+                            Text("跟随当前设置").tag("")
+                            ForEach(container.voiceClones.profiles) { clone in
+                                Text(clone.name).tag(clone.id)
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+
+                    if !container.skills.skills.isEmpty {
+                        Picker("绑定人设 Skill", selection: $selectedSkillID) {
+                            Text("不自动切换").tag(UUID?.none)
+                            ForEach(container.skills.skills) { skill in
+                                Text("\(skill.emoji) \(skill.name)").tag(Optional(skill.id))
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+
                     Button {
-                        activeImporterTarget = .newModel
-                        importerTypes = Self.modelContentTypes
-                        showFileImporter = true
+                        createProfile()
                     } label: {
-                        Label(
-                            stagedModelDisplayName ?? "选择 ARKit .usdz 模型（可选）",
-                            systemImage: "cube"
-                        )
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
+                        Text("添加并启用数字人")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(isImportingFile)
-
-                    if stagedModelURL != nil {
-                        Button { cleanupStagedModel() } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(Theme.textTertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .buttonStyle(.plain)
+                    .disabled(isImportingFile || draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .opacity((isImportingFile || draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.45 : 1.0)
                 }
-
-                HStack(spacing: Theme.Space.sm) {
-                    Button {
-                        activeImporterTarget = .newThinkingVideo
-                        importerTypes = Self.videoContentTypes
-                        showFileImporter = true
-                    } label: {
-                        Label(
-                            stagedVideoDisplayName ?? "选择思考/工作短视频（可选 .mp4）",
-                            systemImage: "film"
-                        )
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isImportingFile)
-
-                    if stagedVideoURL != nil {
-                        Button { cleanupStagedVideo() } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(Theme.textTertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if isImportingFile {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("正在导入资源文件…")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                }
-
-                if !container.voiceClones.profiles.isEmpty {
-                    Picker("绑定克隆音色", selection: $selectedVoiceID) {
-                        Text("跟随当前设置").tag("")
-                        ForEach(container.voiceClones.profiles) { clone in
-                            Text(clone.name).tag(clone.id)
-                        }
-                    }
-                    .font(.subheadline)
-                }
-
-                if !container.skills.skills.isEmpty {
-                    Picker("绑定人设 Skill", selection: $selectedSkillID) {
-                        Text("不自动切换").tag(UUID?.none)
-                        ForEach(container.skills.skills) { skill in
-                            Text("\(skill.emoji) \(skill.name)").tag(Optional(skill.id))
-                        }
-                    }
-                    .font(.subheadline)
-                }
-
+                .studioCard()
+            } else {
                 Button {
-                    createProfile()
+                    withAnimation(Motion.select) {
+                        showCreateForm = true
+                    }
                 } label: {
-                    Text("添加并启用数字人")
+                    Label("新建数字人角色", systemImage: "plus.circle.fill")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.onAccent)
+                        .foregroundStyle(Theme.accent)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .padding(.vertical, 12)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
+                                .strokeBorder(Theme.hairline)
+                        )
                 }
                 .buttonStyle(.plain)
-                .disabled(isImportingFile || draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .opacity((isImportingFile || draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.45 : 1.0)
             }
-            .studioCard()
         }
     }
 
@@ -505,7 +560,7 @@ struct AvatarManageSheet: View {
         do {
             let profile = try store.addProfile(
                 name: draftName,
-                modelSourceURL: stagedModelURL,
+                modelSourceURL: is3DEngine ? stagedModelURL : nil,
                 thinkingVideoSourceURL: stagedVideoURL,
                 preferredVoiceID: selectedVoiceID.isEmpty ? nil : selectedVoiceID,
                 preferredSkillID: selectedSkillID
@@ -516,6 +571,9 @@ struct AvatarManageSheet: View {
             cleanupStagedVideo()
             selectedVoiceID = ""
             selectedSkillID = nil
+            withAnimation(Motion.select) {
+                showCreateForm = false
+            }
         } catch {
             statusError = error.localizedDescription
         }
