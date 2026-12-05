@@ -188,6 +188,38 @@ public enum ARKitBlendShape: String, CaseIterable, Sendable {
     case cheekSquintRight
     case noseSneerLeft
     case noseSneerRight
+
+    private static let lowercaseLookup: [String: ARKitBlendShape] = Dictionary(
+        uniqueKeysWithValues: allCases.map { ($0.rawValue.lowercased(), $0) }
+    )
+
+    /// Matches a SceneKit/USDZ morpher target name (case-insensitive, stripping common mesh prefixes
+    /// and Blender-generated numeric deduplication suffixes such as `jawOpen3` or `jawOpen.001`).
+    public static func matching(_ rawName: String) -> ARKitBlendShape? {
+        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = lowercaseLookup[lower] { return exact }
+        let trimmedDigits = lower.replacingOccurrences(
+            of: #"(?:[._]?\d+)$"#,
+            with: "",
+            options: .regularExpression
+        )
+        if let match = lowercaseLookup[trimmedDigits] { return match }
+        for candidate in [lower, trimmedDigits] {
+            for separator in [".", ":", "/"] {
+                if let suffix = candidate.split(separator: Character(separator)).last,
+                   let match = lowercaseLookup[String(suffix)] {
+                    return match
+                }
+            }
+            if let underscoreRange = candidate.range(of: "_", options: .backwards) {
+                let suffix = String(candidate[underscoreRange.upperBound...])
+                if let match = lowercaseLookup[suffix] {
+                    return match
+                }
+            }
+        }
+        return nil
+    }
 }
 
 /// Evaluated per-frame facial weights and head pose emitted by `AvatarAnimator`.

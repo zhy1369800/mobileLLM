@@ -130,4 +130,13 @@ final class AvatarAnimatorTests: XCTestCase {
         }
         XCTAssertGreaterThan(maxBlink, 0.7)
     }
+
+    func testBlendShapeMatchingHandlesExactPrefixesAndBlenderNumericSuffixes() {
+        XCTAssertEqual(ARKitBlendShape.matching("jawOpen"), .jawOpen)
+        XCTAssertEqual(ARKitBlendShape.matching("jawOpen3"), .jawOpen)
+        XCTAssertEqual(ARKitBlendShape.matching("eyeBlinkLeft.001"), .eyeBlinkLeft)
+        XCTAssertEqual(ARKitBlendShape.matching("Wolf3D_Head:mouthFunnel4"), .mouthFunnel)
+        XCTAssertEqual(ARKitBlendShape.matching("face_mouthSmileLeft_2"), .mouthSmileLeft)
+        XCTAssertNil(ARKitBlendShape.matching("viseme_sil3"))
+    }
 }

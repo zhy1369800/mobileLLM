@@ -496,10 +496,6 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
         var discoveredTargets: [ARKitBlendShape: [(morpher: SCNMorpher, index: Int)]] = [:]
         var discoveredHead: SCNNode?
 
-        let lookupTable: [String: ARKitBlendShape] = Dictionary(
-            uniqueKeysWithValues: ARKitBlendShape.allCases.map { ($0.rawValue.lowercased(), $0) }
-        )
-
         container.enumerateChildNodes { node, _ in
             if discoveredHead == nil, let name = node.name?.lowercased(), Self.isHeadNodeName(name) {
                 discoveredHead = node
@@ -507,7 +503,7 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
             if let morpher = node.morpher {
                 for (index, target) in morpher.targets.enumerated() {
                     guard let rawName = target.name,
-                          let shape = Self.matchBlendShape(rawName, lookup: lookupTable) else {
+                          let shape = ARKitBlendShape.matching(rawName) else {
                         continue
                     }
                     discoveredTargets[shape, default: []].append((morpher, index))
@@ -552,25 +548,6 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
         let candidates = ["head", "mixamorig:head", "j_bip_c_head", "cc_base_head", "bip01_head"]
         if candidates.contains(lowercased) { return true }
         return lowercased.hasSuffix("_head") || lowercased.hasSuffix(":head") || lowercased.hasSuffix(".head")
-    }
-
-    private static func matchBlendShape(
-        _ rawName: String,
-        lookup: [String: ARKitBlendShape]
-    ) -> ARKitBlendShape? {
-        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let exact = lookup[lower] { return exact }
-        for separator in [".", ":", "/"] {
-            if let suffix = lower.split(separator: Character(separator)).last,
-               let match = lookup[String(suffix)] {
-                return match
-            }
-        }
-        if let underscoreRange = lower.range(of: "_", options: .backwards) {
-            let suffix = String(lower[underscoreRange.upperBound...])
-            if let match = lookup[suffix] { return match }
-        }
-        return nil
     }
 }
 
