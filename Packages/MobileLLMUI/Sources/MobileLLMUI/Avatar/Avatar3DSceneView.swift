@@ -97,15 +97,34 @@ public struct Avatar3DSceneView: View {
         )
     }
 
+    @State private var morphDiagnosticBadge: String?
+
     public var body: some View {
-        AvatarSCNRepresentable(
-            modelURL: modelURL,
-            voiceState: voiceState,
-            isPaused: isPaused,
-            preferredFPS: preferredFPS,
-            hasSpokenSentence: hasSpokenSentence,
-            signalProviders: signalProviders
-        )
+        ZStack(alignment: .topLeading) {
+            AvatarSCNRepresentable(
+                modelURL: modelURL,
+                voiceState: voiceState,
+                isPaused: isPaused,
+                preferredFPS: preferredFPS,
+                hasSpokenSentence: hasSpokenSentence,
+                signalProviders: signalProviders,
+                onDiagnostic: { message in
+                    morphDiagnosticBadge = message
+                }
+            )
+            if let morphDiagnosticBadge {
+                Text(morphDiagnosticBadge)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Theme.fitAmber)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.surface.opacity(0.9), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline))
+                    .padding(.top, 10)
+                    .padding(.leading, 14)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture {
             onTap()
@@ -158,9 +177,10 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
     let preferredFPS: Int
     let hasSpokenSentence: Bool
     let signalProviders: AvatarSceneSignalProviders
+    let onDiagnostic: @MainActor (String?) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(signalProviders: signalProviders)
+        Coordinator(signalProviders: signalProviders, onDiagnostic: onDiagnostic)
     }
 
     #if os(iOS)
@@ -249,6 +269,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
     final class Coordinator: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
         let snapshotBox = AvatarRenderSnapshotBox()
         private let signalProviders: AvatarSceneSignalProviders
+        private let onDiagnostic: @MainActor (String?) -> Void
 
         private let renderLock = NSLock()
         private let animator = AvatarAnimator(initialTime: ProcessInfo.processInfo.systemUptime)
@@ -260,8 +281,12 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
         @MainActor private var loadTask: Task<Void, Never>?
         @MainActor private var wasPaused: Bool = true
 
-        init(signalProviders: AvatarSceneSignalProviders) {
+        init(
+            signalProviders: AvatarSceneSignalProviders,
+            onDiagnostic: @escaping @MainActor (String?) -> Void
+        ) {
             self.signalProviders = signalProviders
+            self.onDiagnostic = onDiagnostic
         }
 
         @MainActor
@@ -284,12 +309,18 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
                           let self,
                           let view,
                           self.loadGeneration == generation else { return }
-                    let resolvedRig = loadedRig ?? Procedural3DAvatarRig()
-                    self.installRig(resolvedRig, in: view)
+                    if let loadedRig {
+                        self.installRig(loadedRig, in: view)
+                        self.onDiagnostic(loadedRig.diagnosticMessage)
+                    } else {
+                        self.installRig(Procedural3DAvatarRig(), in: view)
+                        self.onDiagnostic("无法加载 3D 模型，已回退默认头像")
+                    }
                     self.loadTask = nil
                 }
             } else {
                 installRig(Procedural3DAvatarRig(), in: view)
+                onDiagnostic(nil)
             }
         }
 
@@ -409,7 +440,12 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
 
 private protocol Avatar3DRig: AnyObject, Sendable {
     var scene: SCNScene { get }
+    var diagnosticMessage: String? { get }
     func apply(pose: AvatarPoseFrame)
+}
+
+private extension Avatar3DRig {
+    var diagnosticMessage: String? { nil }
 }
 
 private func installStudioLightingAndCamera(in scene: SCNScene, cameraDistance: SceneScalar = 2.65, targetY: SceneScalar = 0.08) {
@@ -456,6 +492,7 @@ private func installStudioLightingAndCamera(in scene: SCNScene, cameraDistance: 
 
 private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
     let scene: SCNScene
+    let diagnosticMessage: String?
     private let morphTargets: [ARKitBlendShape: [(morpher: SCNMorpher, index: Int)]]
     private let headNode: SCNNode?
     private let headRestEuler: SCNVector3
@@ -467,22 +504,35 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
             return nil
         }
 
+        // Clear any baked/idle SkelAnimation tracks so they cannot overwrite live morpher or head poses.
+        loaded.rootNode.removeAllAnimations()
+        loaded.rootNode.enumerateChildNodes { node, _ in
+            node.removeAllAnimations()
+        }
+
         let container = SCNNode()
         for child in loaded.rootNode.childNodes {
             container.addChildNode(child)
         }
 
         var discoveredTargets: [ARKitBlendShape: [(morpher: SCNMorpher, index: Int)]] = [:]
-        var discoveredHead: SCNNode?
+        var totalMorphTargetCount = 0
+        var discoveredBoneHead: SCNNode?
+        var discoveredMeshHead: SCNNode?
         var geometryBounds: (min: SCNVector3, max: SCNVector3)?
         var smallestFaceBounds: (bounds: (min: SCNVector3, max: SCNVector3), height: Double)?
 
         container.enumerateChildNodes { node, _ in
-            if discoveredHead == nil, let name = node.name?.lowercased(), Self.isHeadNodeName(name) {
-                discoveredHead = node
+            if let name = node.name?.lowercased(), Self.isHeadNodeName(name) {
+                if node.geometry == nil {
+                    if discoveredBoneHead == nil { discoveredBoneHead = node }
+                } else if discoveredMeshHead == nil {
+                    discoveredMeshHead = node
+                }
             }
             var nodeHasMatchedMorph = false
             if let morpher = node.morpher {
+                totalMorphTargetCount += morpher.targets.count
                 for (index, target) in morpher.targets.enumerated() {
                     guard let rawName = target.name,
                           let shape = ARKitBlendShape.matching(rawName) else {
@@ -544,12 +594,16 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
         scene.rootNode.addChildNode(container)
         installStudioLightingAndCamera(in: scene, cameraDistance: 2.1, targetY: 0.05)
 
+        let resolvedHead = discoveredBoneHead ?? discoveredMeshHead
         self.scene = scene
         self.morphTargets = discoveredTargets
-        self.headNode = discoveredHead
-        self.headRestEuler = discoveredHead?.eulerAngles ?? SCNVector3(0, 0, 0)
+        self.headNode = resolvedHead
+        self.headRestEuler = resolvedHead?.eulerAngles ?? SCNVector3(0, 0, 0)
         self.avatarContainer = container
         self.baseContainerY = containerY
+        self.diagnosticMessage = discoveredTargets.isEmpty
+            ? "未识别到 ARKit 表情通道 (targets=\(totalMorphTargetCount))"
+            : nil
     }
 
     func apply(pose: AvatarPoseFrame) {
