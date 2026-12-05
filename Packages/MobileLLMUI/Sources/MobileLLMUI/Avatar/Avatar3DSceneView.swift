@@ -165,6 +165,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
             isPaused: isPaused,
             hasSpokenSentence: hasSpokenSentence
         )
+        context.coordinator.setInitialPaused(isPaused)
         context.coordinator.configure(view: view, modelURL: modelURL)
         return view
     }
@@ -186,6 +187,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
             isPaused: isPaused,
             hasSpokenSentence: hasSpokenSentence
         )
+        context.coordinator.setInitialPaused(isPaused)
         context.coordinator.configure(view: view, modelURL: modelURL)
         return view
     }
@@ -217,11 +219,15 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
     }
 
     private func applyUpdates(to scnView: SCNView, coordinator: Coordinator) {
+        let transitionedToPaused = coordinator.consumePauseTransition(isPaused: isPaused)
         coordinator.snapshotBox.update(
             voiceState: voiceState,
             isPaused: isPaused,
             hasSpokenSentence: hasSpokenSentence
         )
+        if transitionedToPaused {
+            coordinator.resetToNeutralFrame(in: scnView)
+        }
         if scnView.preferredFramesPerSecond != preferredFPS {
             scnView.preferredFramesPerSecond = preferredFPS
         }
@@ -248,6 +254,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
         @MainActor private var requestedModelURL: URL?
         @MainActor private var loadGeneration: UInt64 = 0
         @MainActor private var loadTask: Task<Void, Never>?
+        @MainActor private var wasPaused: Bool = true
 
         init(
             visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
@@ -310,6 +317,43 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
             activeRig = Procedural3DAvatarRig()
             lastUpdateTime = nil
             renderLock.unlock()
+        }
+
+        @MainActor
+        func setInitialPaused(_ paused: Bool) {
+            wasPaused = paused
+        }
+
+        @MainActor
+        func consumePauseTransition(isPaused: Bool) -> Bool {
+            let transitioned = !wasPaused && isPaused
+            wasPaused = isPaused
+            return transitioned
+        }
+
+        @MainActor
+        func resetToNeutralFrame(in view: SCNView) {
+            let neutralPose = AvatarPoseFrame(
+                blendShapes: [
+                    .mouthSmileLeft: 0.06,
+                    .mouthSmileRight: 0.06,
+                ],
+                blushAmount: 0.08
+            )
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0
+            renderLock.lock()
+            animator.reset(now: ProcessInfo.processInfo.systemUptime)
+            lastUpdateTime = nil
+            activeRig.apply(pose: neutralPose)
+            renderLock.unlock()
+            SCNTransaction.commit()
+
+            #if os(iOS)
+            view.setNeedsDisplay()
+            #elseif os(macOS)
+            view.needsDisplay = true
+            #endif
         }
 
         @MainActor

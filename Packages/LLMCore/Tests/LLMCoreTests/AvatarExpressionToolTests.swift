@@ -67,9 +67,12 @@ final class AvatarExpressionToolTests: XCTestCase {
 
         let recorder = ExpressionCommandRecorder()
         let enabledConfig = BuiltInToolConfig(enabled: [.setAvatarExpression])
-        let enabledRegistry = ToolRegistry.assemble(config: enabledConfig) { command in
-            await recorder.record(command)
-        }
+        let enabledRegistry = ToolRegistry.assemble(
+            config: enabledConfig,
+            avatarExpressionExecutor: { command in
+                await recorder.record(command)
+            }
+        )
         let tool = enabledRegistry.tool(named: "set_avatar_expression")
         XCTAssertNotNil(tool)
         let output = await tool?.execute(argumentsJSON: #"{"expression":"smile"}"#)

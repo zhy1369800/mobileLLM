@@ -356,13 +356,25 @@ public final class AvatarStore {
         let filename = "\(UUID().uuidString).\(ext)"
         let destination = directory.appending(component: filename)
 
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        let isTempStaged = sourceURL.lastPathComponent.hasPrefix("avatar-stage-")
+            && sourceURL.standardizedFileURL.path.hasPrefix(fm.temporaryDirectory.standardizedFileURL.path)
+
+        let scoped = isTempStaged ? false : sourceURL.startAccessingSecurityScopedResource()
         defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
         try Self.validateFileSize(at: sourceURL, maxBytes: maxBytes)
         if fm.fileExists(atPath: destination.path) {
             try fm.removeItem(at: destination)
         }
-        try fm.copyItem(at: sourceURL, to: destination)
+        if isTempStaged {
+            do {
+                try fm.moveItem(at: sourceURL, to: destination)
+            } catch {
+                try fm.copyItem(at: sourceURL, to: destination)
+                try? fm.removeItem(at: sourceURL)
+            }
+        } else {
+            try fm.copyItem(at: sourceURL, to: destination)
+        }
         return filename
     }
 

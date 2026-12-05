@@ -12,7 +12,9 @@ struct AvatarManageSheet: View {
 
     @State private var draftName: String = ""
     @State private var stagedModelURL: URL?
+    @State private var stagedModelDisplayName: String?
     @State private var stagedVideoURL: URL?
+    @State private var stagedVideoDisplayName: String?
     @State private var selectedVoiceID: String = ""
     @State private var selectedSkillID: UUID?
 
@@ -20,6 +22,7 @@ struct AvatarManageSheet: View {
     @State private var showFileImporter = false
     @State private var importerTypes: [UTType] = [.usdz]
     @State private var isImportingFile = false
+    @State private var importGeneration: UInt64 = 0
     @State private var importTask: Task<Void, Never>?
     @State private var statusError: String?
 
@@ -317,6 +320,7 @@ struct AvatarManageSheet: View {
                     .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
+                .disabled(isImportingFile)
 
                 if profile.hasCustom3DModel {
                     Button {
@@ -347,6 +351,7 @@ struct AvatarManageSheet: View {
                     .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
+                .disabled(isImportingFile)
 
                 if profile.hasThinkingVideo {
                     Button {
@@ -403,13 +408,14 @@ struct AvatarManageSheet: View {
                         showFileImporter = true
                     } label: {
                         Label(
-                            stagedModelURL?.lastPathComponent ?? "选择 ARKit .usdz 模型（可选）",
+                            stagedModelDisplayName ?? "选择 ARKit .usdz 模型（可选）",
                             systemImage: "cube"
                         )
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(isImportingFile)
 
                     if stagedModelURL != nil {
                         Button { cleanupStagedModel() } label: {
@@ -427,13 +433,14 @@ struct AvatarManageSheet: View {
                         showFileImporter = true
                     } label: {
                         Label(
-                            stagedVideoURL?.lastPathComponent ?? "选择思考/工作短视频（可选 .mp4）",
+                            stagedVideoDisplayName ?? "选择思考/工作短视频（可选 .mp4）",
                             systemImage: "film"
                         )
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(isImportingFile)
 
                     if stagedVideoURL != nil {
                         Button { cleanupStagedVideo() } label: {
@@ -519,6 +526,7 @@ struct AvatarManageSheet: View {
             try? FileManager.default.removeItem(at: url)
             stagedModelURL = nil
         }
+        stagedModelDisplayName = nil
     }
 
     private func cleanupStagedVideo() {
@@ -526,6 +534,7 @@ struct AvatarManageSheet: View {
             try? FileManager.default.removeItem(at: url)
             stagedVideoURL = nil
         }
+        stagedVideoDisplayName = nil
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
@@ -545,13 +554,20 @@ struct AvatarManageSheet: View {
             kind = .video
         }
 
+        let originalName = url.lastPathComponent
         importTask?.cancel()
+        importGeneration &+= 1
+        let generation = importGeneration
         isImportingFile = true
         importTask = Task { @MainActor in
-            defer { isImportingFile = false }
+            defer {
+                if importGeneration == generation {
+                    isImportingFile = false
+                }
+            }
             do {
                 let stagedURL = try await AvatarStore.stageImportedFile(url, kind: kind)
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, importGeneration == generation else {
                     try? FileManager.default.removeItem(at: stagedURL)
                     return
                 }
@@ -559,9 +575,11 @@ struct AvatarManageSheet: View {
                 case .newModel:
                     cleanupStagedModel()
                     stagedModelURL = stagedURL
+                    stagedModelDisplayName = originalName
                 case .newThinkingVideo:
                     cleanupStagedVideo()
                     stagedVideoURL = stagedURL
+                    stagedVideoDisplayName = originalName
                 case .existingModel(let id):
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
                     try store.attachModel(profileID: id, sourceURL: stagedURL)
@@ -572,7 +590,9 @@ struct AvatarManageSheet: View {
             } catch is CancellationError {
                 return
             } catch {
-                statusError = error.localizedDescription
+                if importGeneration == generation {
+                    statusError = error.localizedDescription
+                }
             }
         }
     }

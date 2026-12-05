@@ -22,7 +22,6 @@ struct VoiceAvatarStageView: View {
 
     private var session: VoiceChatSession { container.voiceChat }
     private var controller: AvatarController { container.avatarController }
-    private var activeProfile: AvatarProfile { controller.activeProfile }
 
     private var isThinkingOrWorking: Bool {
         session.state == .thinking || session.activeToolRuns.contains(where: { $0.result == nil })
@@ -87,10 +86,15 @@ struct VoiceAvatarStageView: View {
             .padding(.top, Theme.Space.sm)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-            // Bottom-center character name & live activity capsule
+            // Bottom-center character name & live activity capsule (isolated so speech transcripts do not re-render 3D stage)
             VStack(spacing: 6) {
                 Spacer()
-                nameAndStatusCapsule
+                VoiceAvatarStatusCapsuleView(
+                    session: session,
+                    controller: controller,
+                    hasModel: container.chat.hasModel,
+                    isThinkingOrWorking: isThinkingOrWorking
+                )
             }
             .padding(.bottom, Theme.Space.sm)
             .allowsHitTesting(false)
@@ -243,10 +247,17 @@ struct VoiceAvatarStageView: View {
             return "waveform"
         }
     }
+}
 
-    private var nameAndStatusCapsule: some View {
+private struct VoiceAvatarStatusCapsuleView: View {
+    let session: VoiceChatSession
+    let controller: AvatarController
+    let hasModel: Bool
+    let isThinkingOrWorking: Bool
+
+    var body: some View {
         VStack(spacing: 4) {
-            Text(activeProfile.name)
+            Text(controller.activeProfile.name)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .padding(.horizontal, 12)
@@ -288,7 +299,7 @@ struct VoiceAvatarStageView: View {
         case .speaking:
             return "说话中"
         case .idle:
-            return container.chat.hasModel ? "点击开始通话" : "请先选择模型"
+            return hasModel ? "点击开始通话" : "请先选择模型"
         case .denied:
             return "需要麦克风与语音识别权限"
         case .unavailable:
