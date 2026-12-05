@@ -109,7 +109,9 @@ public struct Avatar3DSceneView: View {
                 hasSpokenSentence: hasSpokenSentence,
                 signalProviders: signalProviders,
                 onDiagnostic: { message in
-                    morphDiagnosticBadge = message
+                    if morphDiagnosticBadge != message {
+                        morphDiagnosticBadge = message
+                    }
                 }
             )
             if let morphDiagnosticBadge {
@@ -302,6 +304,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
                     installRig(Procedural3DAvatarRig(), in: view)
                 }
                 loadTask = Task { @MainActor [weak self, weak view] in
+                    self?.onDiagnostic(nil)
                     let loadedRig: (any Avatar3DRig)? = await Task.detached(priority: .userInitiated) {
                         CustomUSDZAvatarRig(url: modelURL)
                     }.value
@@ -320,7 +323,10 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
                 }
             } else {
                 installRig(Procedural3DAvatarRig(), in: view)
-                onDiagnostic(nil)
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadGeneration == generation else { return }
+                    self.onDiagnostic(nil)
+                }
             }
         }
 
@@ -520,7 +526,7 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
         var discoveredBoneHead: SCNNode?
         var discoveredMeshHead: SCNNode?
         var geometryBounds: (min: SCNVector3, max: SCNVector3)?
-        var smallestFaceBounds: (bounds: (min: SCNVector3, max: SCNVector3), height: Double)?
+        var faceCandidates: [(bounds: (min: SCNVector3, max: SCNVector3), height: Double, matchedCount: Int)] = []
 
         container.enumerateChildNodes { node, _ in
             if let name = node.name?.lowercased(), Self.isHeadNodeName(name) {
@@ -530,7 +536,7 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
                     discoveredMeshHead = node
                 }
             }
-            var nodeHasMatchedMorph = false
+            var nodeMatchedMorphCount = 0
             if let morpher = node.morpher {
                 totalMorphTargetCount += morpher.targets.count
                 for (index, target) in morpher.targets.enumerated() {
@@ -539,16 +545,16 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
                         continue
                     }
                     discoveredTargets[shape, default: []].append((morpher, index))
-                    nodeHasMatchedMorph = true
+                    nodeMatchedMorphCount += 1
                 }
             }
             if node.geometry != nil,
                let worldBox = Self.convertedBoundingBox(of: node, in: container) {
                 geometryBounds = Self.unionBounds(geometryBounds, worldBox)
-                if nodeHasMatchedMorph {
+                if nodeMatchedMorphCount > 0 {
                     let h = Double(worldBox.max.y - worldBox.min.y)
-                    if h > 0.001, smallestFaceBounds == nil || h < smallestFaceBounds!.height {
-                        smallestFaceBounds = (worldBox, h)
+                    if h > 0.001 {
+                        faceCandidates.append((worldBox, h, nodeMatchedMorphCount))
                     }
                 }
             }
@@ -569,7 +575,18 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
         let centerZ: Double
         let focusY: Double
 
-        if let face = smallestFaceBounds, sizeY > 0.001, face.height < sizeY * 0.45 {
+        let primaryFace = sizeY > 0.001
+            ? faceCandidates
+                .filter { $0.height < sizeY * 0.45 && $0.height >= sizeY * 0.06 }
+                .max { lhs, rhs in
+                    if lhs.matchedCount != rhs.matchedCount {
+                        return lhs.matchedCount < rhs.matchedCount
+                    }
+                    return lhs.height < rhs.height
+                }
+            : nil
+
+        if let face = primaryFace {
             // Full-body character with a dedicated head/face mesh: frame around head + upper shoulders.
             let targetSpan = face.height * 2.35
             scaleFactor = targetSpan > 0.001 ? 0.72 / targetSpan : 1.0
