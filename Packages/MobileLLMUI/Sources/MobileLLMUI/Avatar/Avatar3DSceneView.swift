@@ -538,6 +538,12 @@ private final class CustomUSDZAvatarRig: Avatar3DRig, @unchecked Sendable {
             }
             var nodeMatchedMorphCount = 0
             if let morpher = node.morpher {
+                // SceneKit drops USDZ morph-target meshes whose materials bind a normal map without morphed tangents.
+                if let materials = node.geometry?.materials {
+                    for material in materials where material.normal.contents != nil {
+                        material.normal.contents = nil
+                    }
+                }
                 totalMorphTargetCount += morpher.targets.count
                 for (index, target) in morpher.targets.enumerated() {
                     guard let rawName = target.name,
