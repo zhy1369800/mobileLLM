@@ -1643,9 +1643,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         guard buffer.frameLength > 0 else { return }
 
         lock.lock()
-        guard let player,
+        guard let initialPlayer = self.player,
               let targetFormat,
-              player.engine?.isRunning == true,
+              initialPlayer.engine?.isRunning == true,
               expectedGeneration == nil || expectedGeneration == playbackGeneration
         else {
             lock.unlock()
@@ -1705,7 +1705,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         }
 
         lock.lock()
-        guard let activePlayer = player,
+        guard let activePlayer = self.player,
               activePlayer.engine?.isRunning == true,
               playbackGeneration == gen,
               expectedGeneration == nil || expectedGeneration == playbackGeneration
