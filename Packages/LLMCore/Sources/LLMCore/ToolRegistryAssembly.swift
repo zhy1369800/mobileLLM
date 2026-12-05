@@ -21,6 +21,7 @@ public enum ToolID: String, Sendable, Codable, Hashable, CaseIterable {
     case shortcutAutomation   = "shortcut_automation_tool"
     case generateImage        = "generate_image"
     case visionAnalysis       = "vision_analysis"
+    case setAvatarExpression  = "set_avatar_expression"
 }
 
 /// Which built-in tools to assemble and how to configure them. `enabled` is the UI-persisted toggle set;
@@ -39,6 +40,7 @@ public struct BuiltInToolConfig: Sendable {
     /// prompt for system permission, so the UI turns them on only after the user opts in.
     public static let defaultEnabled: Set<ToolID> = [
         .calculator, .currentDatetime, .wikipedia, .webSearch, .fetchWebpage, .remember, .recall,
+        .setAvatarExpression,
     ]
 
     public static let `default` = BuiltInToolConfig()
@@ -61,6 +63,7 @@ public extension ToolRegistry {
                          shortcutExecutor: (any ShortcutAutomationExecuting)? = nil,
                          webSearchExecutor: (@Sendable (String) async throws -> String)? = nil,
                          visionAnalysisExecutor: (@Sendable (VisionAnalysisArguments) async throws -> String)? = nil,
+                         avatarExpressionExecutor: (@Sendable (AvatarExpressionCommand) async -> String)? = nil,
                          session: URLSession = .shared) -> ToolRegistry {
         var tools: [Tool] = []
         func on(_ id: ToolID) -> Bool { config.enabled.contains(id) }
@@ -94,6 +97,9 @@ public extension ToolRegistry {
         }
         if let visionAnalysisExecutor, on(.visionAnalysis) {
             tools.append(VisionAnalysisTool(executor: visionAnalysisExecutor))
+        }
+        if on(.setAvatarExpression) {
+            tools.append(AvatarExpressionTool(executor: avatarExpressionExecutor))
         }
         return ToolRegistry(tools)
     }

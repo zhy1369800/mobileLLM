@@ -254,3 +254,127 @@ public struct DateTimeTool: Tool {
         return f.string(from: Date())
     }
 }
+
+/// Normalized command emitted by `AvatarExpressionTool` for the UI/avatar controller.
+public struct AvatarExpressionCommand: Sendable, Equatable {
+    public let expression: String
+    public let intensity: Double
+    public let duration: Double
+
+    public static let supportedExpressions = [
+        "neutral", "smile", "wink", "pout", "puff_cheeks", "shy", "surprised", "thinking",
+    ]
+
+    public init(expression: String, intensity: Double = 0.85, duration: Double = 3.0) {
+        self.expression = expression
+        self.intensity = intensity
+        self.duration = duration
+    }
+
+    public static func canonicalExpression(for raw: String) -> String? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        if supportedExpressions.contains(normalized) {
+            return normalized
+        }
+        switch normalized {
+        case "cute", "blink", "wink_left", "eye_wink":
+            return "wink"
+        case "cheek_puff", "puff", "puffed_cheeks", "blow_cheeks", "鼓腮", "鼓腮帮子":
+            return "puff_cheeks"
+        case "happy", "laugh", "grin", "微笑", "笑":
+            return "smile"
+        case "kiss", "duck", "sulky", "嘟嘴":
+            return "pout"
+        case "blush", "embarrassed", "bashful", "害羞", "脸红":
+            return "shy"
+        case "shock", "wow", "amazed", "惊讶":
+            return "surprised"
+        case "ponder", "hmm", "思考":
+            return "thinking"
+        case "calm", "reset", "normal", "自然":
+            return "neutral"
+        default:
+            return nil
+        }
+    }
+}
+
+/// Triggers a real-time 3D digital human facial micro-expression during conversation.
+public struct AvatarExpressionTool: Tool {
+    private let executor: (@Sendable (AvatarExpressionCommand) async -> String)?
+
+    public init(executor: (@Sendable (AvatarExpressionCommand) async -> String)? = nil) {
+        self.executor = executor
+    }
+
+    public var schema: ToolSchema {
+        ToolSchema(
+            name: "set_avatar_expression",
+            description: "Trigger a real-time facial micro-expression on the 3D digital human avatar (e.g. smile, wink, pout, puff_cheeks, shy, surprised, thinking, neutral). Use naturally when the user asks for an expression or when reacting playfully.",
+            parameters: [
+                ToolParam(
+                    name: "expression",
+                    kind: .string,
+                    description: "One of: neutral, smile, wink, pout, puff_cheeks, shy, surprised, thinking."
+                ),
+                ToolParam(
+                    name: "intensity",
+                    kind: .number,
+                    description: "Expression strength from 0.1 to 1.0 (default 0.85).",
+                    required: false
+                ),
+                ToolParam(
+                    name: "duration",
+                    kind: .number,
+                    description: "Duration in seconds from 0.5 to 10.0 (default 3.0).",
+                    required: false
+                ),
+            ]
+        )
+    }
+
+    public func execute(argumentsJSON: String) async -> String {
+        guard let rawExpression = ToolCall(name: "set_avatar_expression", argumentsJSON: argumentsJSON).arg("expression"),
+              !rawExpression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: missing required 'expression' argument. Supported values: \(AvatarExpressionCommand.supportedExpressions.joined(separator: ", "))."
+        }
+        guard let canonical = AvatarExpressionCommand.canonicalExpression(for: rawExpression) else {
+            return "Error: unsupported expression '\(rawExpression)'. Supported values: \(AvatarExpressionCommand.supportedExpressions.joined(separator: ", "))."
+        }
+
+        let intensity = Self.parseNumber(key: "intensity", from: argumentsJSON) ?? 0.85
+        let duration = Self.parseNumber(key: "duration", from: argumentsJSON) ?? 3.0
+        let clampedIntensity = min(max(intensity.isFinite ? intensity : 0.85, 0.1), 1.0)
+        let clampedDuration = min(max(duration.isFinite ? duration : 3.0, 0.5), 10.0)
+
+        let command = AvatarExpressionCommand(
+            expression: canonical,
+            intensity: clampedIntensity,
+            duration: clampedDuration
+        )
+        if let executor {
+            return await executor(command)
+        }
+        return "Avatar expression set to \(canonical) (intensity \(String(format: "%.2f", clampedIntensity)), duration \(String(format: "%.1f", clampedDuration))s)."
+    }
+
+    private static func parseNumber(key: String, from argumentsJSON: String) -> Double? {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let value = obj[key] else {
+            return nil
+        }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+            return number.doubleValue
+        }
+        if let text = value as? String {
+            return Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+}

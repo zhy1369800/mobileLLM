@@ -233,6 +233,20 @@ public final class AppSettings {
     /// Whether voice call subtitles automatically scroll to follow live speech/generation.
     public var autoFollowVoiceSubtitles: Bool { didSet { persist() } }
 
+    // MARK: Digital Human Avatar
+    /// Visual stage shown inside `VoiceChatView` (`.orb` vs `.avatar`).
+    public var avatarPresentationMode: AvatarPresentationMode { didSet { persist() } }
+    /// Pluggable rendering backend (`.builtin3D`, `.localLipSync`, `.remoteStream`).
+    public var avatarEngineKind: AvatarEngineKind { didSet { persist() } }
+    /// Active avatar profile ID persisted across launches.
+    public var selectedAvatarProfileID: String { didSet { persist() } }
+    /// Endpoint base URL for future remote streaming/API avatar backends.
+    public var remoteAvatarBaseURL: String { didSet { persist() } }
+    /// Model or character identifier for remote avatar APIs.
+    public var remoteAvatarModelID: String { didSet { persist() } }
+    /// Local CoreML / MLX model path slot for future on-device lip-sync backends.
+    public var localLipSyncModelPath: String { didSet { persist() } }
+
     public nonisolated static let cloudTTSKeychainServiceID = "mobilellm.cloud-tts"
     /// Remote MCP servers whose tools join the agent's tool set when tools are on. Bearer tokens are kept
     /// in the Keychain, not this snapshot (A2.9) — the didSet reconciles them on every change.
@@ -629,6 +643,12 @@ public final class AppSettings {
         voiceBargeInKeywords = snap?.voiceBargeInKeywords ?? ""
         showVoiceSubtitles = snap?.showVoiceSubtitles ?? snap?.voiceSubtitlesEnabled ?? true
         autoFollowVoiceSubtitles = snap?.autoFollowVoiceSubtitles ?? true
+        avatarPresentationMode = snap?.avatarPresentationMode ?? .orb
+        avatarEngineKind = snap?.avatarEngineKind ?? .builtin3D
+        selectedAvatarProfileID = snap?.selectedAvatarProfileID ?? AvatarProfile.builtinDefaultID
+        remoteAvatarBaseURL = snap?.remoteAvatarBaseURL ?? ""
+        remoteAvatarModelID = snap?.remoteAvatarModelID ?? ""
+        localLipSyncModelPath = snap?.localLipSyncModelPath ?? ""
         let (servers, migrated) = Self.loadMCPServers(from: snap, keychain: keychain)
         mcpServers = servers
         // Absent in pre-D2 snapshots → the default disabled set (privacy tools off), matching
@@ -899,6 +919,12 @@ public final class AppSettings {
         var voiceSubtitlesEnabled: Bool? = nil
         var showVoiceSubtitles: Bool? = nil
         var autoFollowVoiceSubtitles: Bool? = nil
+        var avatarPresentationMode: AvatarPresentationMode? = nil
+        var avatarEngineKind: AvatarEngineKind? = nil
+        var selectedAvatarProfileID: String? = nil
+        var remoteAvatarBaseURL: String? = nil
+        var remoteAvatarModelID: String? = nil
+        var localLipSyncModelPath: String? = nil
         var mcpServers: [MCPServer]? = []
         /// Ids of servers whose bearer token lives in the Keychain (A2.9). Absent in pre-migration
         /// snapshots — the loader then treats any inline `token` as legacy plaintext to migrate.
@@ -983,6 +1009,12 @@ public final class AppSettings {
                             voiceBargeInKeywords: voiceBargeInKeywords,
                             showVoiceSubtitles: showVoiceSubtitles,
                             autoFollowVoiceSubtitles: autoFollowVoiceSubtitles,
+                            avatarPresentationMode: avatarPresentationMode,
+                            avatarEngineKind: avatarEngineKind,
+                            selectedAvatarProfileID: selectedAvatarProfileID,
+                            remoteAvatarBaseURL: remoteAvatarBaseURL,
+                            remoteAvatarModelID: remoteAvatarModelID,
+                            localLipSyncModelPath: localLipSyncModelPath,
                             mcpServers: scrubbed, mcpTokenMarkers: markers,
                             disabledBuiltInTools: disabledBuiltInTools, searchEngines: searchEngines,
                             webSearchOnlineServiceID: webSearchOnlineServiceID,
@@ -1061,6 +1093,12 @@ public final class AppSettings {
         voiceBargeInKeywords = ""
         showVoiceSubtitles = true
         autoFollowVoiceSubtitles = true
+        avatarPresentationMode = .orb
+        avatarEngineKind = .builtin3D
+        selectedAvatarProfileID = AvatarProfile.builtinDefaultID
+        remoteAvatarBaseURL = ""
+        remoteAvatarModelID = ""
+        localLipSyncModelPath = ""
         mcpServers = []
         onlineServices = []
         shortcutsServices = [ShortcutsService(name: "豆包", shortcutName: "发消息问豆包", isEnabled: false)]

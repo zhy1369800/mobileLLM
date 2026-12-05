@@ -34,7 +34,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         deepSeekWebServiceID: String? = nil,
         sandboxConnection: OpenSandboxConnection? = nil
     ) throws -> ToolCatalogSnapshot {
-        let builtIns = ToolRegistry.standard.tools + [ImageGenerationTool(), VisionAnalysisTool()]
+        let builtIns = ToolRegistry.standard.tools + [ImageGenerationTool(), VisionAnalysisTool(), AvatarExpressionTool()]
         var descriptors: [AgentToolDescriptor] = []
         var unavailable: [UnavailableTool] = []
         for tool in builtIns {
@@ -182,6 +182,7 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         imageGenerationBackend: (@Sendable () async -> ImageGenerationBackend?)? = nil,
         visionAnalysisBackend: (@Sendable () async -> VisionAnalysisBackend?)? = nil,
         deepSeekAPIKey: @escaping DeepSeekAPIKeyResolver = { _ in nil },
+        avatarExpressionExecutor: (@Sendable (AvatarExpressionCommand) async -> String)? = nil,
         workflowAgents: WorkflowAgentToolService? = nil,
         sandboxTools: OpenSandboxToolService? = nil
     ) throws {
@@ -203,6 +204,13 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
         if enabled.contains("current_datetime") {
             try register(LegacyLocalToolAdapter(
                 tool: DateTimeTool(),
+                providerID: "builtin",
+                trustRevision: "builtin.v1"
+            ))
+        }
+        if enabled.contains("set_avatar_expression") {
+            try register(LegacyLocalToolAdapter(
+                tool: AvatarExpressionTool(executor: avatarExpressionExecutor),
                 providerID: "builtin",
                 trustRevision: "builtin.v1"
             ))

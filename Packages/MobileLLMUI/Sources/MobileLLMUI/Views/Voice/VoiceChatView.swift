@@ -19,6 +19,7 @@ public struct VoiceChatView: View {
     @State private var showSkillPicker = false
     @State private var showSkillsManage = false
     @State private var showBargeInSettings = false
+    @State private var showAvatarManager = false
     @State private var isSubtitleExpanded = false
     @State private var subtitleUserScrolledUp = false
     @State private var subtitleAtBottom = true
@@ -52,64 +53,18 @@ public struct VoiceChatView: View {
             Theme.bg
                 .ignoresSafeArea()
 
-            RadialGradient(
-                colors: [Theme.surface.opacity(0.45), .clear],
-                center: .center,
-                startRadius: 20,
-                endRadius: 340
-            )
-            .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                if !chat.activeSkills.isEmpty {
-                    activeSkillChips
-                        .padding(.horizontal, Theme.Space.lg)
-                        .padding(.top, Theme.Space.xs)
-                }
-
-                if showingExpandedSubtitle {
-                    Color.clear.frame(height: 8)
-                } else {
-                    Spacer(minLength: 12)
-                }
-
-                VoiceOrbView(
-                    state: session.state,
-                    isPaused: !session.isActive || !isVisible || scenePhase != .active,
-                    levelProvider: { session.currentAudioLevel() },
-                    onTap: handleOrbTap
+            if container.settings.avatarPresentationMode == .avatar {
+                avatarCompanionLayout
+            } else {
+                RadialGradient(
+                    colors: [Theme.surface.opacity(0.45), .clear],
+                    center: .center,
+                    startRadius: 20,
+                    endRadius: 340
                 )
-                .frame(
-                    maxWidth: showingExpandedSubtitle ? 112 : 300,
-                    maxHeight: showingExpandedSubtitle ? 112 : 300
-                )
-                .aspectRatio(1, contentMode: .fit)
-                .layoutPriority(showingExpandedSubtitle ? 0 : 1)
+                .ignoresSafeArea()
 
-                if showingExpandedSubtitle {
-                    Color.clear.frame(height: 10)
-                } else {
-                    Spacer(minLength: 16)
-                }
-
-                statusAndSubtitleSection(expanded: showingExpandedSubtitle)
-                    .padding(.horizontal, 24)
-                    .frame(maxHeight: showingExpandedSubtitle ? .infinity : nil)
-
-                if let agentRuns = container.agentRuns, let activeID = chat.activeID {
-                    AgentDockedBar(store: agentRuns, conversationID: activeID)
-                        .padding(.horizontal, Theme.Space.lg)
-                        .padding(.top, Theme.Space.xs)
-                }
-
-                if showingExpandedSubtitle {
-                    Color.clear.frame(height: 12)
-                } else {
-                    Spacer(minLength: 20)
-                }
-
-                bottomActionSection
-                    .padding(.bottom, 24)
+                orbMainLayout(showingExpandedSubtitle: showingExpandedSubtitle)
             }
         }
         .onChange(of: subtitleSource) { _, newSource in
@@ -129,6 +84,25 @@ public struct VoiceChatView: View {
         #endif
         .toolbar {
             ToolbarItem(placement: .principal) { modelHeader }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    withAnimation(Motion.spring) {
+                        container.settings.avatarPresentationMode =
+                            container.settings.avatarPresentationMode == .avatar ? .orb : .avatar
+                    }
+                } label: {
+                    Image(
+                        systemName: container.settings.avatarPresentationMode == .avatar
+                            ? "circle.hexagongrid"
+                            : "person.crop.rectangle"
+                    )
+                }
+                .accessibilityLabel(
+                    container.settings.avatarPresentationMode == .avatar
+                        ? "Switch to voice orb"
+                        : "Switch to digital human avatar"
+                )
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     if session.isActive {
@@ -225,6 +199,16 @@ public struct VoiceChatView: View {
             .frame(minWidth: 380, minHeight: 320)
             #endif
         }
+        .sheet(isPresented: $showAvatarManager) {
+            NavigationStack {
+                AvatarManageSheet(container: container)
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            #else
+            .frame(minWidth: 520, minHeight: 580)
+            #endif
+        }
     }
 
     // MARK: - Toolbar Controls
@@ -272,6 +256,25 @@ public struct VoiceChatView: View {
                     let count = chat.activeSkills.count
                     Label(count > 0 ? "Skills (\(count))" : "Skills", systemImage: "sparkles")
                 }
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { container.settings.avatarPresentationMode == .avatar },
+                set: { useAvatar in
+                    withAnimation(Motion.spring) {
+                        container.settings.avatarPresentationMode = useAvatar ? .avatar : .orb
+                    }
+                }
+            )) {
+                Label("数字人模式", systemImage: "person.crop.rectangle")
+            }
+
+            Button {
+                showAvatarManager = true
+            } label: {
+                Label("管理数字人形象…", systemImage: "face.smiling")
             }
 
             Divider()
@@ -950,6 +953,187 @@ public struct VoiceChatView: View {
         }
     }
 
+    // MARK: - Presentation Layouts
+
+    @ViewBuilder
+    private func orbMainLayout(showingExpandedSubtitle: Bool) -> some View {
+        VStack(spacing: 0) {
+            if !chat.activeSkills.isEmpty {
+                activeSkillChips
+                    .padding(.horizontal, Theme.Space.lg)
+                    .padding(.top, Theme.Space.xs)
+            }
+
+            if showingExpandedSubtitle {
+                Color.clear.frame(height: 8)
+            } else {
+                Spacer(minLength: 12)
+            }
+
+            VoiceOrbView(
+                state: session.state,
+                isPaused: !session.isActive || !isVisible || scenePhase != .active,
+                levelProvider: { session.currentAudioLevel() },
+                onTap: handleOrbTap
+            )
+            .frame(
+                maxWidth: showingExpandedSubtitle ? 112 : 300,
+                maxHeight: showingExpandedSubtitle ? 112 : 300
+            )
+            .aspectRatio(1, contentMode: .fit)
+            .layoutPriority(showingExpandedSubtitle ? 0 : 1)
+
+            if showingExpandedSubtitle {
+                Color.clear.frame(height: 10)
+            } else {
+                Spacer(minLength: 16)
+            }
+
+            statusAndSubtitleSection(expanded: showingExpandedSubtitle)
+                .padding(.horizontal, 24)
+                .frame(maxHeight: showingExpandedSubtitle ? .infinity : nil)
+
+            if let agentRuns = container.agentRuns, let activeID = chat.activeID {
+                AgentDockedBar(store: agentRuns, conversationID: activeID)
+                    .padding(.horizontal, Theme.Space.lg)
+                    .padding(.top, Theme.Space.xs)
+            }
+
+            if showingExpandedSubtitle {
+                Color.clear.frame(height: 12)
+            } else {
+                Spacer(minLength: 20)
+            }
+
+            bottomActionSection
+                .padding(.bottom, 24)
+        }
+    }
+
+    private var avatarCompanionLayout: some View {
+        GeometryReader { geo in
+            let stageHeight = max(230, min(geo.size.height * 0.45, 420))
+            VStack(spacing: 0) {
+                VoiceAvatarStageView(
+                    container: container,
+                    isVisible: isVisible,
+                    isSceneActive: scenePhase == .active,
+                    onTapStage: handleOrbTap,
+                    onOpenManager: { showAvatarManager = true }
+                )
+                .frame(height: stageHeight)
+
+                if !chat.activeSkills.isEmpty {
+                    activeSkillChips
+                        .padding(.horizontal, Theme.Space.lg)
+                        .padding(.top, Theme.Space.xs)
+                }
+
+                avatarChatFeed
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if let agentRuns = container.agentRuns, let activeID = chat.activeID {
+                    AgentDockedBar(store: agentRuns, conversationID: activeID)
+                        .padding(.horizontal, Theme.Space.lg)
+                        .padding(.top, Theme.Space.xs)
+                }
+
+                if !session.isActive {
+                    bottomActionSection
+                        .padding(.top, Theme.Space.sm)
+                        .padding(.bottom, 18)
+                } else {
+                    Text(statusHintText)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, Theme.Space.lg)
+                        .padding(.top, Theme.Space.xs)
+                        .padding(.bottom, 14)
+                }
+            }
+        }
+    }
+
+    private var avatarChatFeed: some View {
+        let history = (chat.activeConversation?.messagesAfterContextClear ?? []).filter { msg in
+            guard msg.role != .system else { return false }
+            if msg.id == chat.streamingMessageID { return false }
+            return !msg.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let streamingAnswer = (chat.streaming?.answer ?? session.liveAssistantText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let showLiveAssistant = chat.streaming != nil
+            && (!streamingAnswer.isEmpty || !session.activeToolRuns.isEmpty || session.state == .thinking)
+        let liveUser = session.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showLiveUser = session.state == .listening && !liveUser.isEmpty
+
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: Theme.Space.sm) {
+                    if history.isEmpty && !showLiveAssistant && !showLiveUser {
+                        VStack(spacing: Theme.Space.xs) {
+                            Text("数字人视频通话已就绪")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Theme.textSecondary)
+                            Text("点击开始语音对话，或右上角菜单切换 3D 形象与微表情。")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textTertiary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, Theme.Space.xl)
+                    } else {
+                        ForEach(history) { msg in
+                            VoiceAvatarChatBubble(
+                                isUser: msg.role == .user,
+                                text: msg.answer,
+                                isLive: false
+                            )
+                            .id(msg.id)
+                        }
+
+                        if showLiveAssistant {
+                            VoiceAvatarChatBubble(
+                                isUser: false,
+                                text: streamingAnswer.isEmpty ? "正在组织语言…" : streamingAnswer,
+                                isLive: true
+                            )
+                            .id("avatar-live-assistant")
+                        }
+
+                        if showLiveUser {
+                            VoiceAvatarChatBubble(
+                                isUser: true,
+                                text: liveUser,
+                                isLive: true
+                            )
+                            .id("avatar-live-user")
+                        }
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("avatar-feed-bottom")
+                }
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.vertical, Theme.Space.sm)
+            }
+            .scrollIndicators(.hidden)
+            .onChange(of: history.count) { _, _ in
+                withAnimation(Motion.canvas) {
+                    proxy.scrollTo("avatar-feed-bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: streamingAnswer) { _, _ in
+                proxy.scrollTo("avatar-feed-bottom", anchor: .bottom)
+            }
+            .onChange(of: liveUser) { _, _ in
+                proxy.scrollTo("avatar-feed-bottom", anchor: .bottom)
+            }
+        }
+    }
+
     // MARK: - Interactions
 
     private func handleOrbTap() {
@@ -964,6 +1148,37 @@ public struct VoiceChatView: View {
             }
         case .listening:
             break
+        }
+    }
+}
+
+private struct VoiceAvatarChatBubble: View {
+    let isUser: Bool
+    let text: String
+    let isLive: Bool
+
+    var body: some View {
+        HStack {
+            if isUser { Spacer(minLength: 48) }
+
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    isUser ? Theme.accentSoft : Theme.surface,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+                        .strokeBorder(
+                            isLive ? Theme.accent.opacity(0.35) : Theme.hairline,
+                            lineWidth: 1
+                        )
+                )
+
+            if !isUser { Spacer(minLength: 48) }
         }
     }
 }

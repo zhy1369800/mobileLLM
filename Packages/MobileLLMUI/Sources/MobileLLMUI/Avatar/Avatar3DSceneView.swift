@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: MIT
+
+import AppUI
+import SwiftUI
+
+#if canImport(SceneKit)
+import SceneKit
+
+#if os(iOS)
+import UIKit
+private typealias PlatformColor = UIColor
+private typealias PlatformViewRepresentable = UIViewRepresentable
+private typealias SceneScalar = Float
+#elseif os(macOS)
+import AppKit
+private typealias PlatformColor = NSColor
+private typealias PlatformViewRepresentable = NSViewRepresentable
+private typealias SceneScalar = CGFloat
+#endif
+
+/// Native SceneKit implementation of `AvatarEngine` supporting both a built-in stylized 3D portrait
+/// and user-imported ARKit 52-BlendShape `.usdz` / `.scn` character models at 60fps.
+@MainActor
+public final class Builtin3DAvatarEngine: AvatarEngine {
+    public let kind: AvatarEngineKind = .builtin3D
+    public let displayName: String = AvatarEngineKind.builtin3D.displayName
+    public let isReady: Bool = true
+    public let supportsExpressions: Bool = true
+    public let supportsCustomUSDZ: Bool = true
+
+    public init() {}
+
+    public func makeStageView(context: AvatarStageRenderContext) -> AnyView {
+        AnyView(
+            Avatar3DSceneView(
+                modelURL: context.modelURL,
+                voiceState: context.voiceState,
+                isPaused: context.isPaused,
+                hasSpokenSentence: !context.spokenSentenceProvider()
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                visemeProvider: context.visemeProvider,
+                levelProvider: context.levelProvider,
+                expressionProvider: context.expressionProvider,
+                onTap: context.onTap
+            )
+        )
+    }
+}
+
+/// Cross-platform `SCNView` wrapper that advances `AvatarAnimator` at 60fps on SceneKit's render callback
+/// without causing SwiftUI view re-evaluations.
+public struct Avatar3DSceneView: View {
+    public let modelURL: URL?
+    public let voiceState: VoiceChatState
+    public let isPaused: Bool
+    public let hasSpokenSentence: Bool
+    public let visemeProvider: @Sendable () -> AvatarVisemeFrame
+    public let levelProvider: @Sendable () -> Float
+    public let expressionProvider: @Sendable () -> AvatarExpressionRequest?
+    public let onTap: @MainActor () -> Void
+
+    public init(
+        modelURL: URL?,
+        voiceState: VoiceChatState,
+        isPaused: Bool = false,
+        hasSpokenSentence: Bool = false,
+        visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
+        levelProvider: @escaping @Sendable () -> Float,
+        expressionProvider: @escaping @Sendable () -> AvatarExpressionRequest?,
+        onTap: @escaping @MainActor () -> Void
+    ) {
+        self.modelURL = modelURL
+        self.voiceState = voiceState
+        self.isPaused = isPaused
+        self.hasSpokenSentence = hasSpokenSentence
+        self.visemeProvider = visemeProvider
+        self.levelProvider = levelProvider
+        self.expressionProvider = expressionProvider
+        self.onTap = onTap
+    }
+
+    public var body: some View {
+        AvatarSCNRepresentable(
+            modelURL: modelURL,
+            voiceState: voiceState,
+            isPaused: isPaused,
+            hasSpokenSentence: hasSpokenSentence,
+            visemeProvider: visemeProvider,
+            levelProvider: levelProvider,
+            expressionProvider: expressionProvider
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onTap()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("3D digital human avatar")
+        .accessibilityHint(
+            voiceState == .speaking || voiceState == .thinking
+                ? "Tap to interrupt and listen"
+                : "Tap to start voice chat"
+        )
+        .accessibilityAddTraits(.isButton)
+    }
+}
+
+// MARK: - Thread-safe Render State Bridge
+
+private struct AvatarRenderSnapshot: Sendable {
+    var voiceState: VoiceChatState = .idle
+    var isPaused: Bool = false
+    var hasSpokenSentence: Bool = false
+}
+
+private final class AvatarRenderSnapshotBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot = AvatarRenderSnapshot()
+
+    func get() -> AvatarRenderSnapshot {
+        lock.lock()
+        let current = snapshot
+        lock.unlock()
+        return current
+    }
+
+    func update(voiceState: VoiceChatState, isPaused: Bool, hasSpokenSentence: Bool) {
+        lock.lock()
+        snapshot.voiceState = voiceState
+        snapshot.isPaused = isPaused
+        snapshot.hasSpokenSentence = hasSpokenSentence
+        lock.unlock()
+    }
+}
+
+// MARK: - Platform Representable
+
+private struct AvatarSCNRepresentable: PlatformViewRepresentable {
+    let modelURL: URL?
+    let voiceState: VoiceChatState
+    let isPaused: Bool
+    let hasSpokenSentence: Bool
+    let visemeProvider: @Sendable () -> AvatarVisemeFrame
+    let levelProvider: @Sendable () -> Float
+    let expressionProvider: @Sendable () -> AvatarExpressionRequest?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            visemeProvider: visemeProvider,
+            levelProvider: levelProvider,
+            expressionProvider: expressionProvider
+        )
+    }
+
+    #if os(iOS)
+    func makeUIView(context: Context) -> SCNView {
+        let view = makeConfiguredSCNView(coordinator: context.coordinator)
+        context.coordinator.configure(view: view, modelURL: modelURL)
+        context.coordinator.snapshotBox.update(
+            voiceState: voiceState,
+            isPaused: isPaused,
+            hasSpokenSentence: hasSpokenSentence
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: SCNView, context: Context) {
+        applyUpdates(to: uiView, coordinator: context.coordinator)
+    }
+    #elseif os(macOS)
+    func makeNSView(context: Context) -> SCNView {
+        let view = makeConfiguredSCNView(coordinator: context.coordinator)
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        context.coordinator.configure(view: view, modelURL: modelURL)
+        context.coordinator.snapshotBox.update(
+            voiceState: voiceState,
+            isPaused: isPaused,
+            hasSpokenSentence: hasSpokenSentence
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: SCNView, context: Context) {
+        applyUpdates(to: nsView, coordinator: context.coordinator)
+    }
+    #endif
+
+    private func makeConfiguredSCNView(coordinator: Coordinator) -> SCNView {
+        let view = SCNView(frame: .zero)
+        view.backgroundColor = .clear
+        view.antialiasingMode = .multisampling4X
+        view.preferredFramesPerSecond = 60
+        view.autoenablesDefaultLighting = false
+        view.allowsCameraControl = false
+        view.isPlaying = true
+        view.rendersContinuously = true
+        view.delegate = coordinator
+        return view
+    }
+
+    private func applyUpdates(to scnView: SCNView, coordinator: Coordinator) {
+        coordinator.snapshotBox.update(
+            voiceState: voiceState,
+            isPaused: isPaused,
+            hasSpokenSentence: hasSpokenSentence
+        )
+        scnView.rendersContinuously = !isPaused
+        scnView.isPlaying = !isPaused
+        coordinator.reloadModelIfNeeded(in: scnView, modelURL: modelURL)
+    }
+
+    final class Coordinator: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
+        let snapshotBox = AvatarRenderSnapshotBox()
+        private let visemeProvider: @Sendable () -> AvatarVisemeFrame
+        private let levelProvider: @Sendable () -> Float
+        private let expressionProvider: @Sendable () -> AvatarExpressionRequest?
+
+        private let renderLock = NSLock()
+        private let animator = AvatarAnimator(initialTime: ProcessInfo.processInfo.systemUptime)
+        private var activeRig: any Avatar3DRig = Procedural3DAvatarRig()
+        private var loadedModelURL: URL?
+        private var lastUpdateTime: TimeInterval?
+
+        init(
+            visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
+            levelProvider: @escaping @Sendable () -> Float,
+            expressionProvider: @escaping @Sendable () -> AvatarExpressionRequest?
+        ) {
+            self.visemeProvider = visemeProvider
+            self.levelProvider = levelProvider
+            self.expressionProvider = expressionProvider
+        }
+
+        @MainActor
+        func configure(view: SCNView, modelURL: URL?) {
+            let rig = Self.buildRig(for: modelURL)
+            renderLock.lock()
+            loadedModelURL = modelURL
+            activeRig = rig
+            animator.reset(now: ProcessInfo.processInfo.systemUptime)
+            lastUpdateTime = nil
+            renderLock.unlock()
+            view.scene = rig.scene
+        }
+
+        @MainActor
+        func reloadModelIfNeeded(in view: SCNView, modelURL: URL?) {
+            renderLock.lock()
+            let needsReload = loadedModelURL != modelURL
+            renderLock.unlock()
+            guard needsReload else { return }
+            configure(view: view, modelURL: modelURL)
+        }
+
+        func renderer(_ renderer: any SCNSceneRenderer, updateAtTime time: TimeInterval) {
+            let state = snapshotBox.get()
+            guard !state.isPaused else { return }
+
+            let now = ProcessInfo.processInfo.systemUptime
+            let level = levelProvider()
+            var viseme = visemeProvider()
+            if state.voiceState == .speaking, viseme == .silent {
+                if level > 0.02 || state.hasSpokenSentence {
+                    viseme = VoiceLipSyncAnalyzer.fallbackViseme(
+                        level: level,
+                        time: now,
+                        sentence: state.hasSpokenSentence ? "speaking" : ""
+                    )
+                }
+            }
+            let expression = expressionProvider()
+
+            renderLock.lock()
+            let dt: TimeInterval
+            if let last = lastUpdateTime {
+                dt = max(0.001, time - last)
+            } else {
+                dt = 1.0 / 60.0
+            }
+            lastUpdateTime = time
+
+            let pose = animator.step(
+                dt: dt,
+                voiceState: state.voiceState,
+                viseme: viseme,
+                audioLevel: level,
+                expression: expression,
+                now: now
+            )
+            activeRig.apply(pose: pose)
+            renderLock.unlock()
+        }
+
+        private static func buildRig(for modelURL: URL?) -> any Avatar3DRig {
+            if let modelURL, let customRig = CustomUSDZAvatarRig(url: modelURL) {
+                return customRig
+            }
+            return Procedural3DAvatarRig()
+        }
+    }
+}
+
+// MARK: - 3D Rig Abstraction
+
+private protocol Avatar3DRig: AnyObject {
+    var scene: SCNScene { get }
+    func apply(pose: AvatarPoseFrame)
+}
+
+private func installStudioLightingAndCamera(in scene: SCNScene, cameraDistance: SceneScalar = 2.65, targetY: SceneScalar = 0.08) {
+    let cameraNode = SCNNode()
+    let camera = SCNCamera()
+    camera.fieldOfView = 30
+    camera.zNear = 0.1
+    camera.zFar = 50
+    cameraNode.camera = camera
+    cameraNode.position = SCNVector3(0, targetY + 0.03, cameraDistance)
+    cameraNode.look(at: SCNVector3(0, targetY, 0))
+    scene.rootNode.addChildNode(cameraNode)
+
+    let ambientNode = SCNNode()
+    let ambientLight = SCNLight()
+    ambientLight.type = .ambient
+    ambientLight.intensity = 420
+    ambientLight.color = PlatformColor(white: 1.0, alpha: 1.0)
+    ambientNode.light = ambientLight
+    scene.rootNode.addChildNode(ambientNode)
+
+    let keyNode = SCNNode()
+    let keyLight = SCNLight()
+    keyLight.type = .directional
+    keyLight.intensity = 900
+    keyLight.color = PlatformColor(red: 1.0, green: 0.96, blue: 0.92, alpha: 1.0)
+    keyNode.light = keyLight
+    keyNode.position = SCNVector3(1.4, 1.8, 2.2)
+    keyNode.look(at: SCNVector3(0, targetY, 0))
+    scene.rootNode.addChildNode(keyNode)
+
+    let rimNode = SCNNode()
+    let rimLight = SCNLight()
+    rimLight.type = .directional
+    rimLight.intensity = 520
+    rimLight.color = PlatformColor(red: 0.78, green: 0.87, blue: 1.0, alpha: 1.0)
+    rimNode.light = rimLight
+    rimNode.position = SCNVector3(-1.8, 0.8, -1.2)
+    rimNode.look(at: SCNVector3(0, targetY, 0))
+    scene.rootNode.addChildNode(rimNode)
+}
+
+// MARK: - Custom ARKit .usdz / .scn Rig
+
+private final class CustomUSDZAvatarRig: Avatar3DRig {
+    let scene: SCNScene
+    private let morphTargets: [ARKitBlendShape: [(morpher: SCNMorpher, index: Int)]]
+    private let headNode: SCNNode?
+    private let headRestEuler: SCNVector3
+    private let avatarContainer: SCNNode
+    private let baseContainerY: SceneScalar
+
+    init?(url: URL) {
+        guard let loaded = try? SCNScene(url: url, options: [.checkConsistency: true]) else {
+            return nil
+        }
+
+        let container = SCNNode()
+        for child in loaded.rootNode.childNodes {
+            container.addChildNode(child)
+        }
+
+        // Frame the imported character cleanly in portrait upper-bust view.
+        let (minBound, maxBound) = container.boundingBox
+        let sizeX = Double(maxBound.x - minBound.x)
+        let sizeY = Double(maxBound.y - minBound.y)
+        let sizeZ = Double(maxBound.z - minBound.z)
+        let maxDim = max(sizeX, max(sizeY, sizeZ))
+        let scaleFactor: Double = maxDim > 0.001 ? 1.45 / maxDim : 1.0
+        container.scale = SCNVector3(SceneScalar(scaleFactor), SceneScalar(scaleFactor), SceneScalar(scaleFactor))
+
+        let centerX = Double(minBound.x + maxBound.x) * 0.5 * scaleFactor
+        let centerZ = Double(minBound.z + maxBound.z) * 0.5 * scaleFactor
+        // Bias vertically toward the upper 70% (head & shoulders) if full-body model is loaded.
+        let focusY = (Double(minBound.y) + sizeY * 0.68) * scaleFactor
+        let containerY = SceneScalar(-focusY)
+        container.position = SCNVector3(SceneScalar(-centerX), containerY, SceneScalar(-centerZ))
+
+        let scene = SCNScene()
+        scene.background.contents = PlatformColor.clear
+        scene.rootNode.addChildNode(container)
+        installStudioLightingAndCamera(in: scene, cameraDistance: 2.1, targetY: 0.05)
+
+        var discoveredTargets: [ARKitBlendShape: [(morpher: SCNMorpher, index: Int)]] = [:]
+        var discoveredHead: SCNNode?
+
+        let lookupTable: [String: ARKitBlendShape] = Dictionary(
+            uniqueKeysWithValues: ARKitBlendShape.allCases.map { ($0.rawValue.lowercased(), $0) }
+        )
+
+        container.enumerateChildNodes { node, _ in
+            if discoveredHead == nil, let name = node.name?.lowercased(), Self.isHeadNodeName(name) {
+                discoveredHead = node
+            }
+            if let morpher = node.morpher {
+                for (index, target) in morpher.targets.enumerated() {
+                    guard let rawName = target.name,
+                          let shape = Self.matchBlendShape(rawName, lookup: lookupTable) else {
+                        continue
+                    }
+                    discoveredTargets[shape, default: []].append((morpher, index))
+                }
+            }
+        }
+
+        self.scene = scene
+        self.morphTargets = discoveredTargets
+        self.headNode = discoveredHead
+        self.headRestEuler = discoveredHead?.eulerAngles ?? SCNVector3(0, 0, 0)
+        self.avatarContainer = container
+        self.baseContainerY = containerY
+    }
+
+    func apply(pose: AvatarPoseFrame) {
+        for (shape, targets) in morphTargets {
+            let weight = CGFloat(pose.weight(for: shape))
+            for entry in targets {
+                entry.morpher.setWeight(weight, forTargetAt: entry.index)
+            }
+        }
+
+        let pitch = SceneScalar(pose.headPitch)
+        let yaw = SceneScalar(pose.headYaw)
+        let roll = SceneScalar(pose.headRoll)
+
+        if let headNode {
+            headNode.eulerAngles = SCNVector3(
+                headRestEuler.x + pitch,
+                headRestEuler.y + yaw,
+                headRestEuler.z + roll
+            )
+        } else {
+            avatarContainer.eulerAngles = SCNVector3(pitch * 0.65, yaw * 0.65, roll * 0.65)
+        }
+
+        avatarContainer.position.y = baseContainerY + SceneScalar(pose.breathingOffset)
+    }
+
+    private static func isHeadNodeName(_ lowercased: String) -> Bool {
+        let candidates = ["head", "mixamorig:head", "j_bip_c_head", "cc_base_head", "bip01_head"]
+        if candidates.contains(lowercased) { return true }
+        return lowercased.hasSuffix("_head") || lowercased.hasSuffix(":head") || lowercased.hasSuffix(".head")
+    }
+
+    private static func matchBlendShape(
+        _ rawName: String,
+        lookup: [String: ARKitBlendShape]
+    ) -> ARKitBlendShape? {
+        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = lookup[lower] { return exact }
+        for separator in [".", ":", "/"] {
+            if let suffix = lower.split(separator: Character(separator)).last,
+               let match = lookup[String(suffix)] {
+                return match
+            }
+        }
+        if let underscoreRange = lower.range(of: "_", options: .backwards) {
+            let suffix = String(lower[underscoreRange.upperBound...])
+            if let match = lookup[suffix] { return match }
+        }
+        return nil
+    }
+}
+
+// MARK: - Built-in Procedural Stylized 3D Avatar Rig
+
+private final class Procedural3DAvatarRig: Avatar3DRig {
+    let scene: SCNScene
+
+    private let bustPivot = SCNNode()
+    private let headPivot = SCNNode()
+
+    private let leftIrisPivot = SCNNode()
+    private let rightIrisPivot = SCNNode()
+    private let leftEyelid = SCNNode()
+    private let rightEyelid = SCNNode()
+    private let leftBrow = SCNNode()
+    private let rightBrow = SCNNode()
+
+    private let leftCheek = SCNNode()
+    private let rightCheek = SCNNode()
+    private let leftBlushMaterial: SCNMaterial
+    private let rightBlushMaterial: SCNMaterial
+
+    private let mouthCavity = SCNNode()
+    private let upperLip = SCNNode()
+    private let lowerLip = SCNNode()
+    private let leftMouthCorner = SCNNode()
+    private let rightMouthCorner = SCNNode()
+
+    init() {
+        let scene = SCNScene()
+        scene.background.contents = PlatformColor.clear
+        installStudioLightingAndCamera(in: scene, cameraDistance: 2.45, targetY: 0.04)
+
+        let skinMat = Self.pbrMaterial(color: PlatformColor(red: 0.96, green: 0.87, blue: 0.82, alpha: 1.0), roughness: 0.62)
+        let hairMat = Self.pbrMaterial(color: PlatformColor(red: 0.11, green: 0.12, blue: 0.16, alpha: 1.0), roughness: 0.55)
+        let coatMat = Self.pbrMaterial(color: PlatformColor(red: 0.17, green: 0.19, blue: 0.23, alpha: 1.0), roughness: 0.78)
+        let innerShirtMat = Self.pbrMaterial(color: PlatformColor(red: 0.92, green: 0.91, blue: 0.89, alpha: 1.0), roughness: 0.82)
+        let scleraMat = Self.pbrMaterial(color: PlatformColor(red: 0.99, green: 0.99, blue: 0.99, alpha: 1.0), roughness: 0.25)
+        let irisMat = Self.pbrMaterial(color: PlatformColor(red: 0.14, green: 0.18, blue: 0.24, alpha: 1.0), roughness: 0.15)
+        let catchlightMat = Self.emissiveMaterial(color: .white)
+        let lipMat = Self.pbrMaterial(color: PlatformColor(red: 0.82, green: 0.45, blue: 0.44, alpha: 1.0), roughness: 0.46)
+        let cavityMat = Self.pbrMaterial(color: PlatformColor(red: 0.28, green: 0.10, blue: 0.12, alpha: 1.0), roughness: 0.90)
+
+        let blushColor = PlatformColor(red: 0.95, green: 0.48, blue: 0.50, alpha: 1.0)
+        self.leftBlushMaterial = Self.pbrMaterial(color: blushColor, roughness: 0.85)
+        self.rightBlushMaterial = Self.pbrMaterial(color: blushColor, roughness: 0.85)
+        self.leftBlushMaterial.transparency = 0.08
+        self.rightBlushMaterial.transparency = 0.08
+
+        // Torso & Neck
+        let shoulders = SCNNode(geometry: SCNCapsule(capRadius: 0.26, height: 0.96))
+        shoulders.geometry?.firstMaterial = coatMat
+        shoulders.eulerAngles = SCNVector3(0, 0, SceneScalar.pi / 2)
+        shoulders.position = SCNVector3(0, -0.58, -0.02)
+        shoulders.scale = SCNVector3(0.85, 1.0, 0.58)
+        bustPivot.addChildNode(shoulders)
+
+        let collar = SCNNode(geometry: SCNCylinder(radius: 0.145, height: 0.14))
+        collar.geometry?.firstMaterial = innerShirtMat
+        collar.position = SCNVector3(0, -0.37, 0.01)
+        bustPivot.addChildNode(collar)
+
+        let neck = SCNNode(geometry: SCNCylinder(radius: 0.115, height: 0.26))
+        neck.geometry?.firstMaterial = skinMat
+        neck.position = SCNVector3(0, -0.25, 0.0)
+        bustPivot.addChildNode(neck)
+
+        // Head
+        headPivot.position = SCNVector3(0, 0.08, 0)
+        bustPivot.addChildNode(headPivot)
+
+        let cranium = SCNNode(geometry: SCNSphere(radius: 0.34))
+        cranium.geometry?.firstMaterial = skinMat
+        cranium.scale = SCNVector3(0.90, 1.06, 0.92)
+        headPivot.addChildNode(cranium)
+
+        // Ears
+        for side in [-1.0, 1.0] {
+            let ear = SCNNode(geometry: SCNSphere(radius: 0.065))
+            ear.geometry?.firstMaterial = skinMat
+            ear.scale = SCNVector3(0.45, 0.95, 0.65)
+            ear.position = SCNVector3(SceneScalar(0.305 * side), -0.02, -0.02)
+            headPivot.addChildNode(ear)
+        }
+
+        // Hair (back cap + side locks + textured bangs)
+        let hairCap = SCNNode(geometry: SCNSphere(radius: 0.365))
+        hairCap.geometry?.firstMaterial = hairMat
+        hairCap.scale = SCNVector3(0.93, 1.06, 0.97)
+        hairCap.position = SCNVector3(0, 0.055, -0.045)
+        headPivot.addChildNode(hairCap)
+
+        for side in [-1.0, 1.0] {
+            let sideLock = SCNNode(geometry: SCNCapsule(capRadius: 0.065, height: 0.42))
+            sideLock.geometry?.firstMaterial = hairMat
+            sideLock.position = SCNVector3(SceneScalar(0.265 * side), 0.03, 0.06)
+            sideLock.eulerAngles = SCNVector3(0.08, 0, SceneScalar(-0.14 * side))
+            headPivot.addChildNode(sideLock)
+        }
+
+        let bangSpecs: [(x: Double, y: Double, z: Double, rz: Double, r: Double, h: Double)] = [
+            (-0.15, 0.24, 0.23, 0.38, 0.058, 0.24),
+            (-0.04, 0.26, 0.25, 0.14, 0.062, 0.26),
+            (0.08, 0.25, 0.24, -0.22, 0.060, 0.25),
+            (0.18, 0.22, 0.21, -0.44, 0.052, 0.22),
+        ]
+        for b in bangSpecs {
+            let strand = SCNNode(geometry: SCNCapsule(capRadius: CGFloat(b.r), height: CGFloat(b.h)))
+            strand.geometry?.firstMaterial = hairMat
+            strand.position = SCNVector3(SceneScalar(b.x), SceneScalar(b.y), SceneScalar(b.z))
+            strand.eulerAngles = SCNVector3(0.28, 0, SceneScalar(b.rz))
+            headPivot.addChildNode(strand)
+        }
+
+        // Eyes & Eyelids
+        Self.setupEye(
+            side: -1,
+            irisPivot: leftIrisPivot,
+            eyelid: leftEyelid,
+            parent: headPivot,
+            scleraMat: scleraMat,
+            irisMat: irisMat,
+            catchlightMat: catchlightMat,
+            eyelidMat: skinMat,
+            lashMat: hairMat
+        )
+        Self.setupEye(
+            side: 1,
+            irisPivot: rightIrisPivot,
+            eyelid: rightEyelid,
+            parent: headPivot,
+            scleraMat: scleraMat,
+            irisMat: irisMat,
+            catchlightMat: catchlightMat,
+            eyelidMat: skinMat,
+            lashMat: hairMat
+        )
+
+        // Brows
+        for (side, browNode) in [(-1.0, leftBrow), (1.0, rightBrow)] {
+            let browGeom = SCNCapsule(capRadius: 0.014, height: 0.125)
+            browGeom.firstMaterial = hairMat
+            browNode.geometry = browGeom
+            browNode.eulerAngles = SCNVector3(0, 0, SceneScalar.pi / 2 + SceneScalar(-0.08 * side))
+            browNode.position = SCNVector3(SceneScalar(0.115 * side), 0.12, 0.285)
+            headPivot.addChildNode(browNode)
+        }
+
+        // Nose
+        let nose = SCNNode(geometry: SCNCapsule(capRadius: 0.022, height: 0.085))
+        nose.geometry?.firstMaterial = skinMat
+        nose.position = SCNVector3(0, -0.02, 0.315)
+        nose.eulerAngles = SCNVector3(-0.18, 0, 0)
+        headPivot.addChildNode(nose)
+
+        // Cheeks (for puffCheeks & shy blush)
+        for (side, cheekNode, blushMat) in [
+            (-1.0, leftCheek, leftBlushMaterial),
+            (1.0, rightCheek, rightBlushMaterial),
+        ] {
+            let cheekGeom = SCNSphere(radius: 0.075)
+            cheekGeom.firstMaterial = skinMat
+            cheekNode.geometry = cheekGeom
+            cheekNode.scale = SCNVector3(1.1, 0.85, 0.6)
+            cheekNode.position = SCNVector3(SceneScalar(0.145 * side), -0.075, 0.245)
+            headPivot.addChildNode(cheekNode)
+
+            let blush = SCNNode(geometry: SCNSphere(radius: 0.055))
+            blush.geometry?.firstMaterial = blushMat
+            blush.scale = SCNVector3(1.25, 0.72, 0.25)
+            blush.position = SCNVector3(SceneScalar(0.155 * side), -0.055, 0.275)
+            headPivot.addChildNode(blush)
+        }
+
+        // Mouth group
+        let cavityGeom = SCNSphere(radius: 0.052)
+        cavityGeom.firstMaterial = cavityMat
+        mouthCavity.geometry = cavityGeom
+        mouthCavity.position = SCNVector3(0, -0.145, 0.275)
+        mouthCavity.scale = SCNVector3(1.25, 0.08, 0.45)
+        headPivot.addChildNode(mouthCavity)
+
+        let upperLipGeom = SCNCapsule(capRadius: 0.015, height: 0.115)
+        upperLipGeom.firstMaterial = lipMat
+        upperLip.geometry = upperLipGeom
+        upperLip.eulerAngles = SCNVector3(0, 0, SceneScalar.pi / 2)
+        upperLip.position = SCNVector3(0, -0.132, 0.295)
+        headPivot.addChildNode(upperLip)
+
+        let lowerLipGeom = SCNCapsule(capRadius: 0.017, height: 0.110)
+        lowerLipGeom.firstMaterial = lipMat
+        lowerLip.geometry = lowerLipGeom
+        lowerLip.eulerAngles = SCNVector3(0, 0, SceneScalar.pi / 2)
+        lowerLip.position = SCNVector3(0, -0.156, 0.292)
+        headPivot.addChildNode(lowerLip)
+
+        for (side, corner) in [(-1.0, leftMouthCorner), (1.0, rightMouthCorner)] {
+            let cornerGeom = SCNSphere(radius: 0.014)
+            cornerGeom.firstMaterial = lipMat
+            corner.geometry = cornerGeom
+            corner.position = SCNVector3(SceneScalar(0.052 * side), -0.144, 0.285)
+            headPivot.addChildNode(corner)
+        }
+
+        scene.rootNode.addChildNode(bustPivot)
+        self.scene = scene
+    }
+
+    func apply(pose: AvatarPoseFrame) {
+        // Head & breathing
+        headPivot.eulerAngles = SCNVector3(
+            SceneScalar(pose.headPitch),
+            SceneScalar(pose.headYaw),
+            SceneScalar(pose.headRoll)
+        )
+        bustPivot.position.y = SceneScalar(pose.breathingOffset)
+
+        // Eyes: blink + squint + gaze
+        let leftBlink = min(max(pose.weight(for: .eyeBlinkLeft) + pose.weight(for: .eyeSquintLeft) * 0.35, 0), 1)
+        let rightBlink = min(max(pose.weight(for: .eyeBlinkRight) + pose.weight(for: .eyeSquintRight) * 0.35, 0), 1)
+        let leftWide = pose.weight(for: .eyeWideLeft)
+        let rightWide = pose.weight(for: .eyeWideRight)
+
+        leftEyelid.scale.y = SceneScalar(max(0.08, 0.12 + leftBlink * 1.15 - leftWide * 0.06))
+        leftEyelid.position.y = SceneScalar(0.085 - leftBlink * 0.042 + leftWide * 0.015)
+
+        rightEyelid.scale.y = SceneScalar(max(0.08, 0.12 + rightBlink * 1.15 - rightWide * 0.06))
+        rightEyelid.position.y = SceneScalar(0.085 - rightBlink * 0.042 + rightWide * 0.015)
+
+        let gazeY = (pose.weight(for: .eyeLookUpLeft) + pose.weight(for: .eyeLookUpRight)) * 0.5
+            - (pose.weight(for: .eyeLookDownLeft) + pose.weight(for: .eyeLookDownRight)) * 0.5
+        let gazeX = (pose.weight(for: .eyeLookOutRight) - pose.weight(for: .eyeLookInRight))
+            + (pose.weight(for: .eyeLookInLeft) - pose.weight(for: .eyeLookOutLeft))
+
+        let offsetX = SceneScalar(gazeX * 0.012)
+        let offsetY = SceneScalar(gazeY * 0.012)
+        leftIrisPivot.position = SCNVector3(offsetX, offsetY, 0.036)
+        rightIrisPivot.position = SCNVector3(offsetX, offsetY, 0.036)
+
+        // Brows
+        let browLiftL = pose.weight(for: .browInnerUp) * 0.018 + pose.weight(for: .browOuterUpLeft) * 0.014
+        let browLiftR = pose.weight(for: .browInnerUp) * 0.018 + pose.weight(for: .browOuterUpRight) * 0.014
+        leftBrow.position.y = SceneScalar(0.12 + browLiftL)
+        rightBrow.position.y = SceneScalar(0.12 + browLiftR)
+        leftBrow.eulerAngles.z = SceneScalar.pi / 2 + SceneScalar(0.08 + pose.weight(for: .browInnerUp) * 0.18)
+        rightBrow.eulerAngles.z = SceneScalar.pi / 2 + SceneScalar(-0.08 - pose.weight(for: .browInnerUp) * 0.18)
+
+        // Cheeks & blush
+        let cheekPuff = pose.weight(for: .cheekPuff)
+        let cheekScale = SceneScalar(1.0 + cheekPuff * 0.42)
+        leftCheek.scale = SCNVector3(1.1 * cheekScale, 0.85 * cheekScale, 0.6 + SceneScalar(cheekPuff * 0.65))
+        rightCheek.scale = SCNVector3(1.1 * cheekScale, 0.85 * cheekScale, 0.6 + SceneScalar(cheekPuff * 0.65))
+
+        let blushAlpha = CGFloat(min(max(pose.blushAmount, 0.04), 0.72))
+        leftBlushMaterial.transparency = blushAlpha
+        rightBlushMaterial.transparency = blushAlpha
+
+        // Mouth articulation
+        let jaw = pose.weight(for: .jawOpen)
+        let funnel = pose.weight(for: .mouthFunnel)
+        let pucker = pose.weight(for: .mouthPucker)
+        let stretch = (pose.weight(for: .mouthStretchLeft) + pose.weight(for: .mouthStretchRight)) * 0.5
+        let smile = (pose.weight(for: .mouthSmileLeft) + pose.weight(for: .mouthSmileRight)) * 0.5
+        let frown = (pose.weight(for: .mouthFrownLeft) + pose.weight(for: .mouthFrownRight)) * 0.5
+
+        let widthFactor = max(0.55, 1.0 + stretch * 0.35 + smile * 0.25 - pucker * 0.42 - funnel * 0.25)
+        let heightOpen = max(0.06, jaw * 0.88 + funnel * 0.28)
+
+        mouthCavity.scale = SCNVector3(
+            SceneScalar(1.25 * widthFactor),
+            SceneScalar(heightOpen),
+            0.45
+        )
+        mouthCavity.position.y = SceneScalar(-0.144 - jaw * 0.016)
+
+        upperLip.position.y = SceneScalar(-0.132 + smile * 0.005 + funnel * 0.005)
+        upperLip.scale = SCNVector3(SceneScalar(1.0 + pucker * 0.25), SceneScalar(widthFactor), SceneScalar(1.0 + pucker * 0.35))
+
+        lowerLip.position.y = SceneScalar(-0.152 - jaw * 0.048 - funnel * 0.014)
+        lowerLip.scale = SCNVector3(SceneScalar(1.0 + pucker * 0.25), SceneScalar(widthFactor), SceneScalar(1.0 + pucker * 0.35))
+
+        let cornerY = SceneScalar(-0.144 + smile * 0.018 - frown * 0.014 - jaw * 0.010)
+        let cornerX = 0.052 * Double(widthFactor)
+        leftMouthCorner.position = SCNVector3(SceneScalar(-cornerX), cornerY, 0.285)
+        rightMouthCorner.position = SCNVector3(SceneScalar(cornerX), cornerY, 0.285)
+    }
+
+    private static func setupEye(
+        side: Double,
+        irisPivot: SCNNode,
+        eyelid: SCNNode,
+        parent: SCNNode,
+        scleraMat: SCNMaterial,
+        irisMat: SCNMaterial,
+        catchlightMat: SCNMaterial,
+        eyelidMat: SCNMaterial,
+        lashMat: SCNMaterial
+    ) {
+        let eyeAnchor = SCNNode()
+        eyeAnchor.position = SCNVector3(SceneScalar(0.112 * side), 0.042, 0.258)
+
+        let sclera = SCNNode(geometry: SCNSphere(radius: 0.048))
+        sclera.geometry?.firstMaterial = scleraMat
+        sclera.scale = SCNVector3(1.05, 0.92, 0.72)
+        eyeAnchor.addChildNode(sclera)
+
+        let iris = SCNNode(geometry: SCNSphere(radius: 0.025))
+        iris.geometry?.firstMaterial = irisMat
+        iris.scale = SCNVector3(1.0, 1.05, 0.45)
+        irisPivot.addChildNode(iris)
+
+        let catchlight = SCNNode(geometry: SCNSphere(radius: 0.006))
+        catchlight.geometry?.firstMaterial = catchlightMat
+        catchlight.position = SCNVector3(0.009, 0.009, 0.012)
+        irisPivot.addChildNode(catchlight)
+
+        irisPivot.position = SCNVector3(0, 0, 0.036)
+        eyeAnchor.addChildNode(irisPivot)
+
+        let lidGeom = SCNCapsule(capRadius: 0.048, height: 0.115)
+        lidGeom.firstMaterial = eyelidMat
+        eyelid.geometry = lidGeom
+        eyelid.eulerAngles = SCNVector3(0, 0, SceneScalar.pi / 2)
+        eyelid.position = SCNVector3(SceneScalar(0.112 * side), 0.085, 0.276)
+        eyelid.scale = SCNVector3(1.0, 0.12, 0.55)
+
+        let lash = SCNNode(geometry: SCNCapsule(capRadius: 0.008, height: 0.105))
+        lash.geometry?.firstMaterial = lashMat
+        lash.position = SCNVector3(0, -0.042, 0.035)
+        eyelid.addChildNode(lash)
+
+        parent.addChildNode(eyeAnchor)
+        parent.addChildNode(eyelid)
+    }
+
+    private static func pbrMaterial(color: PlatformColor, roughness: Double) -> SCNMaterial {
+        let mat = SCNMaterial()
+        mat.lightingModel = .physicallyBased
+        mat.diffuse.contents = color
+        mat.roughness.contents = NSNumber(value: roughness)
+        mat.metalness.contents = NSNumber(value: 0.0)
+        return mat
+    }
+
+    private static func emissiveMaterial(color: PlatformColor) -> SCNMaterial {
+        let mat = SCNMaterial()
+        mat.lightingModel = .constant
+        mat.diffuse.contents = color
+        return mat
+    }
+}
+#else
+@MainActor
+public final class Builtin3DAvatarEngine: AvatarEngine {
+    public let kind: AvatarEngineKind = .builtin3D
+    public let displayName: String = AvatarEngineKind.builtin3D.displayName
+    public let isReady: Bool = false
+    public let unavailableReason: String? = "SceneKit is unavailable on this platform."
+
+    public init() {}
+
+    public func makeStageView(context: AvatarStageRenderContext) -> AnyView {
+        AnyView(
+            VStack(spacing: Theme.Space.sm) {
+                Image(systemName: "cube.transparent")
+                    .font(.largeTitle)
+                    .foregroundStyle(Theme.textTertiary)
+                Text("SceneKit unavailable")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+    }
+}
+#endif

@@ -48,6 +48,7 @@ public final class VoiceChatSession {
     private let settings: AppSettings
 
     @ObservationIgnored private let audioLevelBox = AudioLevelBox()
+    @ObservationIgnored private let visemeBox = AvatarVisemeBox()
     @ObservationIgnored private let tapBridge = AudioTapBridge()
     @ObservationIgnored private let playbackController: EnginePlaybackController
 
@@ -111,7 +112,7 @@ public final class VoiceChatSession {
         self.chat = chat
         self.speech = speech
         self.settings = settings
-        self.playbackController = EnginePlaybackController(levelBox: audioLevelBox)
+        self.playbackController = EnginePlaybackController(levelBox: audioLevelBox, visemeBox: visemeBox)
     }
 
     deinit {
@@ -123,6 +124,16 @@ public final class VoiceChatSession {
     /// Thread-safe, non-observable audio level accessor for 30fps Canvas rendering without triggering SwiftUI body diffs.
     public nonisolated func currentAudioLevel() -> Float {
         audioLevelBox.get()
+    }
+
+    /// Thread-safe, non-observable TTS playback viseme accessor for 60fps avatar lip-sync rendering.
+    public nonisolated func currentVisemeFrame() -> AvatarVisemeFrame {
+        visemeBox.get()
+    }
+
+    /// Thread-safe, non-observable TTS speaker playback level accessor for lip-sync fallback.
+    public nonisolated func currentPlaybackLevel() -> Float {
+        playbackController.currentPlaybackLevel
     }
 
     /// Starts a full-duplex voice chat session (requests speech & mic permissions if needed).
@@ -166,6 +177,7 @@ public final class VoiceChatSession {
 
         state = .idle
         audioLevelBox.set(0)
+        visemeBox.set(.silent)
         liveUserTranscript = ""
         liveAssistantText = ""
         activeToolRuns = []
@@ -199,6 +211,7 @@ public final class VoiceChatSession {
             chat.stop()
         }
 
+        visemeBox.set(.silent)
         beginListening()
     }
 
@@ -1468,11 +1481,30 @@ private final class AudioLevelBox: @unchecked Sendable {
     }
 }
 
+private final class AvatarVisemeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: AvatarVisemeFrame = .silent
+
+    func get() -> AvatarVisemeFrame {
+        lock.lock()
+        let v = value
+        lock.unlock()
+        return v
+    }
+
+    func set(_ newValue: AvatarVisemeFrame) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
 /// Schedules TTS PCM buffers and decoded audio files onto the shared `AVAudioEngine`'s
 /// `AVAudioPlayerNode` so iOS VPIO hardware AEC receives the exact speaker reference signal.
 private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked Sendable {
     private let lock = NSLock()
     private let levelBox: AudioLevelBox
+    private let visemeBox: AvatarVisemeBox
     private let playbackLevelBox = AudioLevelBox()
     private var player: AVAudioPlayerNode?
     private var targetFormat: AVAudioFormat?
@@ -1483,10 +1515,12 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     private var drainContinuation: CheckedContinuation<Void, Error>?
     private var currentVolume: Float = 1.0
     private var scheduledChunkLevels: [Float] = []
+    private var scheduledChunkVisemes: [AvatarVisemeFrame] = []
     private var chunkHeadIndex: Int = 0
 
-    init(levelBox: AudioLevelBox) {
+    init(levelBox: AudioLevelBox, visemeBox: AvatarVisemeBox) {
         self.levelBox = levelBox
+        self.visemeBox = visemeBox
     }
 
     var isPlayingAudio: Bool {
@@ -1502,12 +1536,19 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
 
     private func syncPlaybackLevelBoxLocked() {
         let level: Float
+        let viseme: AvatarVisemeFrame
         if pendingBuffers > 0, chunkHeadIndex < scheduledChunkLevels.count {
             level = scheduledChunkLevels[chunkHeadIndex] * currentVolume
+            let rawViseme = chunkHeadIndex < scheduledChunkVisemes.count
+                ? scheduledChunkVisemes[chunkHeadIndex]
+                : .silent
+            viseme = rawViseme.scaled(by: currentVolume)
         } else {
             level = 0
+            viseme = .silent
         }
         playbackLevelBox.set(level)
+        visemeBox.set(viseme)
     }
 
     func setDucked(_ ducked: Bool) {
@@ -1553,6 +1594,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         self.cachedSourceFormat = nil
         self.pendingBuffers = 0
         self.scheduledChunkLevels.removeAll(keepingCapacity: false)
+        self.scheduledChunkVisemes.removeAll(keepingCapacity: false)
         self.chunkHeadIndex = 0
         self.currentVolume = 1.0
         self.playbackGeneration &+= 1
@@ -1574,6 +1616,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         playbackGeneration &+= 1
         pendingBuffers = 0
         scheduledChunkLevels.removeAll(keepingCapacity: false)
+        scheduledChunkVisemes.removeAll(keepingCapacity: false)
         chunkHeadIndex = 0
         currentVolume = 1.0
         syncPlaybackLevelBoxLocked()
@@ -1659,7 +1702,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         let gen = playbackGeneration
         for chunk in chunks {
             let chunkLevel = Self.computeChunkNormalizedRMS(from: chunk)
+            let chunkViseme = VoiceLipSyncAnalyzer.analyze(buffer: chunk)
             scheduledChunkLevels.append(chunkLevel)
+            scheduledChunkVisemes.append(chunkViseme)
             pendingBuffers += 1
             player.scheduleBuffer(chunk, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 self?.handleBufferCompleted(generation: gen)
@@ -1725,6 +1770,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         playbackGeneration &+= 1
         pendingBuffers = 0
         scheduledChunkLevels.removeAll(keepingCapacity: false)
+        scheduledChunkVisemes.removeAll(keepingCapacity: false)
         chunkHeadIndex = 0
         currentVolume = 1.0
         syncPlaybackLevelBoxLocked()
@@ -1759,9 +1805,15 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         }
         if pendingBuffers == 0 || chunkHeadIndex >= scheduledChunkLevels.count {
             scheduledChunkLevels.removeAll(keepingCapacity: false)
+            scheduledChunkVisemes.removeAll(keepingCapacity: false)
             chunkHeadIndex = 0
         } else if chunkHeadIndex >= 32 {
             scheduledChunkLevels.removeFirst(chunkHeadIndex)
+            if scheduledChunkVisemes.count >= chunkHeadIndex {
+                scheduledChunkVisemes.removeFirst(chunkHeadIndex)
+            } else {
+                scheduledChunkVisemes.removeAll(keepingCapacity: false)
+            }
             chunkHeadIndex = 0
         }
         syncPlaybackLevelBoxLocked()

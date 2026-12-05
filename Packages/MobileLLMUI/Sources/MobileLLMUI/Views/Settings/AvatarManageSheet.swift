@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: MIT
+
+import AppUI
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Manage digital human avatars, pluggable rendering backends (`builtin3D` / future local lip-sync /
+/// future remote API), imported ARKit `.usdz` 3D models, and optional thinking/working context clips.
+struct AvatarManageSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var container: AppContainer
+
+    @State private var draftName: String = ""
+    @State private var stagedModelURL: URL?
+    @State private var stagedVideoURL: URL?
+    @State private var selectedVoiceID: String = ""
+    @State private var selectedSkillID: UUID?
+
+    @State private var activeImporterTarget: ImporterTarget?
+    @State private var showFileImporter = false
+    @State private var importerTypes: [UTType] = [.usdz]
+    @State private var statusError: String?
+
+    private enum ImporterTarget {
+        case newModel
+        case newThinkingVideo
+        case existingModel(String)
+        case existingThinkingVideo(String)
+    }
+
+    private var settings: AppSettings { container.settings }
+    private var store: AvatarStore { container.avatars }
+    private var controller: AvatarController { container.avatarController }
+
+    private static let modelContentTypes: [UTType] = [
+        .usdz,
+        UTType(filenameExtension: "scn") ?? .data,
+        UTType(filenameExtension: "usd") ?? .data,
+    ]
+
+    private static let videoContentTypes: [UTType] = [
+        .mpeg4Movie,
+        .quickTimeMovie,
+        .movie,
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.xl) {
+                engineSection
+                expressionPreviewSection
+                profilesSection
+                createProfileSection
+            }
+            .frame(maxWidth: Theme.Layout.form, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(Theme.Space.lg)
+        }
+        .background(Theme.bg)
+        .navigationTitle("数字人管理")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完成") { dismiss() }
+            }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: importerTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            handleFileImport(result)
+        }
+        .alert(
+            "操作失败",
+            isPresented: Binding(get: { statusError != nil }, set: { if !$0 { statusError = nil } })
+        ) {
+            Button("好", role: .cancel) { statusError = nil }
+        } message: {
+            Text(statusError ?? "")
+        }
+    }
+
+    // MARK: - Extensible Engine Selector
+
+    private var engineSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Text("RENDERING ENGINE")
+                .font(.caption2.weight(.bold))
+                .tracking(0.6)
+                .foregroundStyle(Theme.textTertiary)
+                .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                Segmented(
+                    selection: Binding(
+                        get: { settings.avatarEngineKind },
+                        set: { settings.avatarEngineKind = $0 }
+                    ),
+                    options: AvatarEngineKind.allCases
+                ) { $0.shortLabel }
+
+                let currentEngine = controller.engine(for: settings.avatarEngineKind)
+                HStack(spacing: Theme.Space.sm) {
+                    Circle()
+                        .fill(currentEngine.isReady ? Theme.fitGreen : Theme.fitAmber)
+                        .frame(width: 8, height: 8)
+                    Text(currentEngine.isReady ? "已就绪" : "扩展槽位（未接入外部引擎）")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(currentEngine.isReady ? Theme.fitGreen : Theme.fitAmber)
+                    Spacer()
+                }
+
+                Text(settings.avatarEngineKind.summary)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if settings.avatarEngineKind == .localLipSync {
+                    Divider().background(Theme.hairline)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("端侧嘴型模型路径（预留）")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                        TextField(
+                            "例如：/path/to/MouthGenerator.mlpackage",
+                            text: Binding(
+                                get: { settings.localLipSyncModelPath },
+                                set: { settings.localLipSyncModelPath = $0 }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline)
+                    }
+                } else if settings.avatarEngineKind == .remoteStream {
+                    Divider().background(Theme.hairline)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("远端数字人服务地址（预留）")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                        TextField(
+                            "https://your-gpu-server/avatar",
+                            text: Binding(
+                                get: { settings.remoteAvatarBaseURL },
+                                set: { settings.remoteAvatarBaseURL = $0 }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        #endif
+                        .autocorrectionDisabled()
+
+                        Text("角色 / 模型 ID")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                        TextField(
+                            "例如：ditto-portrait-v1",
+                            text: Binding(
+                                get: { settings.remoteAvatarModelID },
+                                set: { settings.remoteAvatarModelID = $0 }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                    }
+                }
+            }
+            .studioCard()
+        }
+    }
+
+    // MARK: - Expression Preview
+
+    private var expressionPreviewSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Text("MICRO-EXPRESSIONS")
+                .font(.caption2.weight(.bold))
+                .tracking(0.6)
+                .foregroundStyle(Theme.textTertiary)
+                .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Space.xs) {
+                        ForEach(AvatarExpression.allCases) { expression in
+                            let isActive = controller.currentExpression?.expression == expression
+                            Button {
+                                controller.triggerExpression(expression)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: expression.systemImage)
+                                        .font(.caption)
+                                    Text(expression.displayName)
+                                        .font(.caption.weight(.medium))
+                                }
+                                .foregroundStyle(isActive ? Theme.onAccent : Theme.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(isActive ? Theme.accent : Theme.surface2, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Text("支持在「设置 → 工具」开启「Avatar expressions」后，由对话中的大模型自动调用微表情。")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .studioCard()
+        }
+    }
+
+    // MARK: - Saved Profiles
+
+    private var profilesSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Text("AVATAR PROFILES")
+                .font(.caption2.weight(.bold))
+                .tracking(0.6)
+                .foregroundStyle(Theme.textTertiary)
+                .padding(.horizontal, 4)
+
+            VStack(spacing: Theme.Space.sm) {
+                ForEach(store.profiles) { profile in
+                    profileRow(profile)
+                }
+            }
+        }
+    }
+
+    private func profileRow(_ profile: AvatarProfile) -> some View {
+        let isSelected = controller.activeProfile.id == profile.id
+
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            HStack(spacing: Theme.Space.sm) {
+                Button {
+                    controller.selectProfile(profile.id, chat: container.chat)
+                } label: {
+                    HStack(spacing: Theme.Space.sm) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? Theme.accent : Theme.textTertiary)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(profile.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                if profile.isBuiltin {
+                                    Text("默认")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Theme.accent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Theme.accentSoft, in: Capsule())
+                                }
+                            }
+                            Text(profileSubtitle(profile))
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if !profile.isBuiltin {
+                    Button(role: .destructive) {
+                        do {
+                            try store.delete(id: profile.id)
+                        } catch {
+                            statusError = error.localizedDescription
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.danger)
+                            .padding(6)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Delete \(profile.name)")
+                }
+            }
+
+            Divider().background(Theme.hairline)
+
+            HStack(spacing: Theme.Space.sm) {
+                Button {
+                    activeImporterTarget = .existingModel(profile.id)
+                    importerTypes = Self.modelContentTypes
+                    showFileImporter = true
+                } label: {
+                    Label(
+                        profile.hasCustom3DModel ? "替换 .usdz 模型" : "导入 .usdz 模型",
+                        systemImage: "cube"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+
+                if profile.hasCustom3DModel {
+                    Button {
+                        do {
+                            try store.removeCustomModel(profileID: profile.id)
+                        } catch {
+                            statusError = error.localizedDescription
+                        }
+                    } label: {
+                        Text("恢复内置 3D")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.textSecondary)
+                }
+
+                Spacer()
+
+                Button {
+                    activeImporterTarget = .existingThinkingVideo(profile.id)
+                    importerTypes = Self.videoContentTypes
+                    showFileImporter = true
+                } label: {
+                    Label(
+                        profile.hasThinkingVideo ? "替换思考视频" : "思考情境视频",
+                        systemImage: "film"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+
+                if profile.hasThinkingVideo {
+                    Button {
+                        do {
+                            try store.removeThinkingVideo(profileID: profile.id)
+                        } catch {
+                            statusError = error.localizedDescription
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("移除思考视频")
+                }
+            }
+        }
+        .studioCard()
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
+                .strokeBorder(isSelected ? Theme.accent.opacity(0.6) : .clear, lineWidth: 1.2)
+        )
+    }
+
+    private func profileSubtitle(_ profile: AvatarProfile) -> String {
+        var parts: [String] = []
+        parts.append(profile.hasCustom3DModel ? "已绑定自定义 3D (.usdz)" : "内置程序化 3D 头像")
+        if profile.hasThinkingVideo {
+            parts.append("含思考情境视频")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Create New Profile
+
+    private var createProfileSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Text("NEW AVATAR")
+                .font(.caption2.weight(.bold))
+                .tracking(0.6)
+                .foregroundStyle(Theme.textTertiary)
+                .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                TextField("角色名称（如：林溪、工作搭子）", text: $draftName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.subheadline)
+
+                HStack(spacing: Theme.Space.sm) {
+                    Button {
+                        activeImporterTarget = .newModel
+                        importerTypes = Self.modelContentTypes
+                        showFileImporter = true
+                    } label: {
+                        Label(
+                            stagedModelURL?.lastPathComponent ?? "选择 ARKit .usdz 模型（可选）",
+                            systemImage: "cube"
+                        )
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+
+                    if stagedModelURL != nil {
+                        Button { stagedModelURL = nil } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Theme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: Theme.Space.sm) {
+                    Button {
+                        activeImporterTarget = .newThinkingVideo
+                        importerTypes = Self.videoContentTypes
+                        showFileImporter = true
+                    } label: {
+                        Label(
+                            stagedVideoURL?.lastPathComponent ?? "选择思考/工作短视频（可选 .mp4）",
+                            systemImage: "film"
+                        )
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+
+                    if stagedVideoURL != nil {
+                        Button { stagedVideoURL = nil } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Theme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if !container.voiceClones.profiles.isEmpty {
+                    Picker("绑定克隆音色", selection: $selectedVoiceID) {
+                        Text("跟随当前设置").tag("")
+                        ForEach(container.voiceClones.profiles) { clone in
+                            Text(clone.name).tag(clone.id)
+                        }
+                    }
+                    .font(.subheadline)
+                }
+
+                if !container.skills.skills.isEmpty {
+                    Picker("绑定人设 Skill", selection: $selectedSkillID) {
+                        Text("不自动切换").tag(UUID?.none)
+                        ForEach(container.skills.skills) { skill in
+                            Text("\(skill.emoji) \(skill.name)").tag(Optional(skill.id))
+                        }
+                    }
+                    .font(.subheadline)
+                }
+
+                Button {
+                    createProfile()
+                } label: {
+                    Text("添加并启用数字人")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
+            }
+            .studioCard()
+        }
+    }
+
+    // MARK: - Actions
+
+    private func createProfile() {
+        do {
+            let profile = try store.addProfile(
+                name: draftName,
+                modelSourceURL: stagedModelURL,
+                thinkingVideoSourceURL: stagedVideoURL,
+                preferredVoiceID: selectedVoiceID.isEmpty ? nil : selectedVoiceID,
+                preferredSkillID: selectedSkillID
+            )
+            controller.selectProfile(profile.id, chat: container.chat)
+            draftName = ""
+            stagedModelURL = nil
+            stagedVideoURL = nil
+            selectedVoiceID = ""
+            selectedSkillID = nil
+        } catch {
+            statusError = error.localizedDescription
+        }
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first else {
+            if case .failure(let error) = result {
+                statusError = error.localizedDescription
+            }
+            return
+        }
+        guard let target = activeImporterTarget else { return }
+
+        do {
+            switch target {
+            case .newModel:
+                let ext = url.pathExtension.lowercased()
+                guard AvatarStore.supportedModelExtensions.contains(ext) else {
+                    throw AvatarStoreError.unsupportedModelFormat(ext)
+                }
+                stagedModelURL = url
+            case .newThinkingVideo:
+                let ext = url.pathExtension.lowercased()
+                guard AvatarStore.supportedVideoExtensions.contains(ext) else {
+                    throw AvatarStoreError.unsupportedVideoFormat(ext)
+                }
+                stagedVideoURL = url
+            case .existingModel(let id):
+                try store.attachModel(profileID: id, sourceURL: url)
+            case .existingThinkingVideo(let id):
+                try store.attachThinkingVideo(profileID: id, sourceURL: url)
+            }
+        } catch {
+            statusError = error.localizedDescription
+        }
+    }
+}

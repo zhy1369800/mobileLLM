@@ -752,6 +752,12 @@ struct MobileLLMApp: App {
                             return try container.openAICredentials.loadAPIKey(serviceID: serviceID)
                         }
                     },
+                    avatarExpressionExecutor: { [weak container] command in
+                        await MainActor.run {
+                            guard let container else { return "Avatar controller unavailable." }
+                            return container.avatarController.handleToolCommand(command)
+                        }
+                    },
                     sandboxCredentials: { sandboxConfigBox.credentials(for: $0) }
                 )
                 container.attachAgentRuns(assembly.runStore)

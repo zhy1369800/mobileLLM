@@ -20,6 +20,8 @@ public final class AppContainer {
     public let models: ModelManager
     public let voiceModels: LocalTTSModelManager
     public let voiceClones: VoiceCloneStore
+    public let avatars: AvatarStore
+    public let avatarController: AvatarController
     public let speech: StreamingSpeechCoordinator
     public let chat: ChatStore
     public let voiceChat: VoiceChatSession
@@ -109,7 +111,9 @@ public final class AppContainer {
                 mcpDiscovery: MCPDiscoveryCache = .shared,
                 ttsEngine: (any TTSEngine)? = nil,
                 localMLXTTSEngine: (any TTSEngine)? = nil,
-                voiceInstallProbe: LocalTTSModelManager.InstallProbe? = nil) {
+                voiceInstallProbe: LocalTTSModelManager.InstallProbe? = nil,
+                localLipSyncAvatarEngine: (any AvatarEngine)? = nil,
+                remoteStreamAvatarEngine: (any AvatarEngine)? = nil) {
         let settings = settings ?? AppSettings(fallbackDefaultModelID: LLMCatalog.defaultModel(for: device).id)
         let store = conversationStore ?? ConversationStore()
         let logStore = localModelLogs ?? LocalModelLogStore()
@@ -143,6 +147,19 @@ public final class AppContainer {
         self.voiceModels = voiceManager
         let voiceCloneStore = VoiceCloneStore(directory: store.directory.appending(component: "voice_clones"))
         self.voiceClones = voiceCloneStore
+        let avatarStore = AvatarStore(directory: store.directory.appending(component: "avatars"))
+        self.avatars = avatarStore
+        let avatarCtrl = AvatarController(
+            store: avatarStore,
+            settings: settings,
+            localLipSyncEngine: localLipSyncAvatarEngine,
+            remoteStreamEngine: remoteStreamAvatarEngine
+        )
+        self.avatarController = avatarCtrl
+        avatarStore.onProfileDeleted = { [weak settings] deletedID in
+            guard let settings, settings.selectedAvatarProfileID == deletedID else { return }
+            settings.selectedAvatarProfileID = AvatarProfile.builtinDefaultID
+        }
         // Tool seams for the agent loop. The memory store lives beside the conversation records (durable +
         // atomic — losing saved facts is annoying). The privacy-gated calendar / location adapters are
         // injected by the app-assembly layer (the App scene), NOT constructed here, so previews and unit
@@ -243,7 +260,8 @@ public final class AppContainer {
         self.lifecycle.shouldKeepAliveInBackground = { [weak voiceSession, weak self] in
             voiceSession?.isActive == true && self?.chat.isOnlineActive == true
         }
-        voiceSession.onSessionStopped = { [weak self] in
+        voiceSession.onSessionStopped = { [weak self, weak avatarCtrl] in
+            avatarCtrl?.clearExpression()
             self?.lifecycle.completeDeferredBackgroundDrainIfNeeded()
         }
         self.lifecycle.onEnterBackground = { [weak speechCoordinator, weak voiceSession, weak self] in

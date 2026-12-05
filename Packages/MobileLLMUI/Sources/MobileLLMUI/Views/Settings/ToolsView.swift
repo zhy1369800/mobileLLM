@@ -648,6 +648,9 @@ struct BuiltInToolRow: Identifiable {
         .init(id: "clock", title: "Clock",
               subtitle: "Check the current date and time.",
               icon: "clock", toolIDs: [.currentDatetime]),
+        .init(id: "avatar_expression", title: "Avatar expressions",
+              subtitle: "Trigger 3D digital human facial expressions during voice conversations.",
+              icon: "face.smiling", toolIDs: [.setAvatarExpression]),
         // The switch, and only the switch: what's actually remembered is reviewed, corrected, and added to
         // in Settings → Behavior → Memory. This row points there rather than implying a toggle is the
         // whole feature — which is exactly how memory used to stay invisible.

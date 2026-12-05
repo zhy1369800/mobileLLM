@@ -1012,6 +1012,7 @@ public final class AgentRuntimeAssembly {
         imageGenerationBackend: (@Sendable () async -> ImageGenerationBackend?)? = nil,
         visionAnalysisBackend: (@Sendable () async -> VisionAnalysisBackend?)? = nil,
         deepSeekAPIKey: @escaping DeepSeekAPIKeyResolver = { _ in nil },
+        avatarExpressionExecutor: (@Sendable (AvatarExpressionCommand) async -> String)? = nil,
         sandboxCredentials: @escaping @Sendable (String) -> OpenSandboxCredentials? = { _ in nil }
     ) throws {
         let fileManager = FileManager.default
@@ -1146,6 +1147,7 @@ public final class AgentRuntimeAssembly {
             imageGenerationBackend: imageGenerationBackend,
             visionAnalysisBackend: visionAnalysisBackend,
             deepSeekAPIKey: deepSeekAPIKey,
+            avatarExpressionExecutor: avatarExpressionExecutor,
             workflowAgents: workflowAgents,
             sandboxTools: sandboxTools
         )
