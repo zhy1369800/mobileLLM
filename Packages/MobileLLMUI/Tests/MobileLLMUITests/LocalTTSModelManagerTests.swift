@@ -256,4 +256,104 @@ final class LocalTTSModelManagerTests: XCTestCase {
         XCTAssertEqual(container.settings.localMLXModelVariantID, qwen4.id)
         XCTAssertEqual(container.settings.localMLXVoiceID, "Vivian")
     }
+
+    func testEnsureCamPlusPlusInstalledDownloadsOnceAndEraseCleansItUp() async throws {
+        let base = tempBase!
+        var downloadCalls: [(repo: String, globs: [String])] = []
+
+        let manager = LocalTTSModelManager(
+            downloadBase: base,
+            downloader: { repo, _, globs, progress in
+                downloadCalls.append((repo: repo, globs: globs))
+                let root = ModelDownloader(downloadBase: base).localURL(repoId: repo)
+                let modelDir = root.appending(component: LocalTTSModelCatalog.camPlusPlusModelDirectoryName)
+                try FileManager.default.createDirectory(
+                    at: modelDir.appending(component: "weights"),
+                    withIntermediateDirectories: true
+                )
+                for file in LocalTTSModelCatalog.camPlusPlusRequiredFiles {
+                    let target = root.appending(component: file)
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data("campp".utf8).write(to: target)
+                }
+                progress(1.0)
+            },
+            installProbe: { _, _ in false }
+        )
+
+        XCTAssertFalse(manager.isCamPlusPlusInstalled)
+
+        let firstURL = await manager.ensureCamPlusPlusInstalled()
+        XCTAssertEqual(firstURL, manager.camPlusPlusModelURL)
+        XCTAssertTrue(manager.isCamPlusPlusInstalled)
+        XCTAssertEqual(downloadCalls.count, 1)
+        XCTAssertEqual(downloadCalls[0].repo, LocalTTSModelCatalog.camPlusPlusRepo)
+        XCTAssertEqual(downloadCalls[0].globs, LocalTTSModelCatalog.camPlusPlusDownloadGlobs)
+        XCTAssertGreaterThan(manager.installedBytes, 0)
+
+        let secondURL = await manager.ensureCamPlusPlusInstalled()
+        XCTAssertEqual(secondURL, firstURL)
+        XCTAssertEqual(downloadCalls.count, 1)
+
+        try await manager.eraseDownloadedData()
+        XCTAssertFalse(manager.isCamPlusPlusInstalled)
+        XCTAssertEqual(manager.installedBytes, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manager.camPlusPlusRootDirectory.path))
+    }
+
+    func testResolvedCamPlusPlusTriggersNonBlockingBackgroundDownloadAndRespectsFailureCooldown() async {
+        let base = tempBase!
+        var downloadAttempts = 0
+        var shouldFail = true
+
+        let manager = LocalTTSModelManager(
+            downloadBase: base,
+            downloader: { repo, _, _, progress in
+                downloadAttempts += 1
+                if shouldFail {
+                    throw URLError(.notConnectedToInternet)
+                }
+                let root = ModelDownloader(downloadBase: base).localURL(repoId: repo)
+                for file in LocalTTSModelCatalog.camPlusPlusRequiredFiles {
+                    let target = root.appending(component: file)
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data("campp".utf8).write(to: target)
+                }
+                progress(1.0)
+            },
+            installProbe: { _, _ in false }
+        )
+
+        // Returns nil immediately without blocking, and fires one background download attempt.
+        let now = Date()
+        XCTAssertNil(manager.resolvedCamPlusPlusModelURLTriggeringDownloadIfNeeded(now: now))
+        for _ in 0..<20 where downloadAttempts < 1 {
+            await Task.yield()
+        }
+        // Wait for Task completion and cooldown stamp.
+        for _ in 0..<20 where manager.isCamPlusPlusInstalled {
+            await Task.yield()
+        }
+        await Task.yield()
+        XCTAssertEqual(downloadAttempts, 1)
+
+        // Subsequent call within the 10-minute cooldown must not retry.
+        XCTAssertNil(manager.resolvedCamPlusPlusModelURLTriggeringDownloadIfNeeded(now: now.addingTimeInterval(60)))
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        XCTAssertEqual(downloadAttempts, 1)
+
+        // After cooldown elapses and network recovers, background download succeeds and next call returns URL.
+        shouldFail = false
+        XCTAssertNil(manager.resolvedCamPlusPlusModelURLTriggeringDownloadIfNeeded(now: now.addingTimeInterval(601)))
+        for _ in 0..<30 where !manager.isCamPlusPlusInstalled {
+            await Task.yield()
+        }
+        XCTAssertEqual(downloadAttempts, 2)
+        XCTAssertEqual(
+            manager.resolvedCamPlusPlusModelURLTriggeringDownloadIfNeeded(now: now.addingTimeInterval(602)),
+            manager.camPlusPlusModelURL
+        )
+    }
 }

@@ -39,11 +39,18 @@ public struct LocalMLXTTSVoiceCloneReference: Sendable, Equatable {
     public let profileID: String
     public let audioURL: URL
     public let referenceTranscript: String?
+    public let camPlusPlusModelURL: URL?
 
-    public init(profileID: String, audioURL: URL, referenceTranscript: String?) {
+    public init(
+        profileID: String,
+        audioURL: URL,
+        referenceTranscript: String?,
+        camPlusPlusModelURL: URL? = nil
+    ) {
         self.profileID = profileID
         self.audioURL = audioURL
         self.referenceTranscript = referenceTranscript
+        self.camPlusPlusModelURL = camPlusPlusModelURL
     }
 }
 
@@ -277,6 +284,7 @@ public actor LocalMLXTTSRuntime {
         let audioPath: String
         let fileModificationDate: Date?
         let referenceTranscript: String?
+        let camPlusPlusModelPath: String?
     }
 
     private var loaded: LoadedBackend?
@@ -552,12 +560,14 @@ public actor LocalMLXTTSRuntime {
             return trimmed.isEmpty ? nil : trimmed
         }()
         let modDate = (try? FileManager.default.attributesOfItem(atPath: reference.audioURL.path)[.modificationDate]) as? Date
+        let camppPath = reference.camPlusPlusModelURL?.path
         let key = CloneProfileCacheKey(
             variantID: variantID,
             profileID: reference.profileID,
             audioPath: reference.audioURL.path,
             fileModificationDate: modDate,
-            referenceTranscript: normalizedTranscript
+            referenceTranscript: normalizedTranscript,
+            camPlusPlusModelPath: camppPath
         )
         if let cached = cachedCosyVoiceProfile, cached.key == key {
             return cached.profile
@@ -571,17 +581,35 @@ public actor LocalMLXTTSRuntime {
         let decoded = try AudioSampleDecoder.loadMonoFloatSamples(from: reference.audioURL)
         try Task.checkCancellation()
 
+        // Extract and release the 14 MB CoreML CAM++ model before loading the 484 MB S3-Tokenizer.
+        let speakerEmbedding: [Float]? = {
+            #if canImport(CoreML)
+            guard let camppURL = reference.camPlusPlusModelURL else { return nil }
+            do {
+                let camppSpeaker = try CamPlusPlusSpeaker.fromLocal(modelURL: camppURL)
+                return try camppSpeaker.embed(audio: decoded.samples, sampleRate: decoded.sampleRate)
+            } catch {
+                TTSPerfLogger.log("CAM++ speaker extraction skipped: \(error.localizedDescription)")
+                return nil
+            }
+            #else
+            return nil
+            #endif
+        }()
+
         let profile: CosyVoiceVoiceProfile = try {
             let speechTokenizer = try SpeechTokenizerModel.fromSafetensors(at: tokenizerURL)
             return try model.extractVoiceProfile(
                 audio: decoded.samples,
                 sampleRate: decoded.sampleRate,
                 speechTokenizer: speechTokenizer,
+                precomputedSpeakerEmbedding: speakerEmbedding,
                 referenceTranscript: normalizedTranscript
             )
         }()
         // Release the 484 MB S3-Tokenizer buffers immediately after extracting compact FSQ + Mel tensors.
         Memory.clearCache()
+        TTSPerfLogger.log("CosyVoice3 profile extracted (campp=\(profile.speakerEmbedding != nil ? "yes" : "no"))")
         cachedCosyVoiceProfile = (key, profile)
         return profile
     }

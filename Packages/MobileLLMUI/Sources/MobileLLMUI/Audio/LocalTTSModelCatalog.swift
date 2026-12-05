@@ -172,6 +172,18 @@ public enum LocalTTSModelCatalog {
 
     public static let all: [LocalTTSModel] = [cosyVoice305B, qwen3TTS06B]
 
+    // Companion CoreML speaker encoder (~14 MB) used for CosyVoice3 zero-shot voice cloning.
+    public static let camPlusPlusRepo = "aufklarer/CamPlusPlus-Speaker-CoreML"
+    public static let camPlusPlusRevision = "main"
+    public static let camPlusPlusModelDirectoryName = "CamPlusPlus.mlmodelc"
+    public static let camPlusPlusDownloadGlobs = ["CamPlusPlus.mlmodelc/*"]
+    public static let camPlusPlusRequiredFiles = [
+        "CamPlusPlus.mlmodelc/coremldata.bin",
+        "CamPlusPlus.mlmodelc/metadata.json",
+        "CamPlusPlus.mlmodelc/model.mil",
+        "CamPlusPlus.mlmodelc/weights/weight.bin",
+    ]
+
     public static var defaultModel: LocalTTSModel {
         cosyVoice305B
     }

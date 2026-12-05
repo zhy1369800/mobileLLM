@@ -25,6 +25,7 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
 
     private let modelResolver: @MainActor () -> ModelResolution?
     private let voiceCloneResolver: @MainActor (String) -> LocalMLXTTSVoiceCloneReference?
+    private let camPlusPlusModelResolver: @MainActor () -> URL?
     private let clonedVoicesProvider: @MainActor () -> [TTSVoiceInfo]
     private let flowStepsProvider: @MainActor () -> Int
     private let onBeforeSynthesis: (@MainActor @Sendable () async -> Void)?
@@ -102,6 +103,9 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
                     referenceTranscript: profile.referenceTranscript
                 )
             },
+            camPlusPlusModelResolver: {
+                voiceModels.resolvedCamPlusPlusModelURLTriggeringDownloadIfNeeded()
+            },
             clonedVoicesProvider: {
                 (voiceClones?.profiles ?? []).map {
                     TTSVoiceInfo(id: $0.id, name: $0.name, language: "clone", qualityLabel: "Voice Clone")
@@ -117,6 +121,7 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
         idleUnloadDelay: Duration = .seconds(90),
         modelResolver: @escaping @MainActor () -> ModelResolution?,
         voiceCloneResolver: @escaping @MainActor (String) -> LocalMLXTTSVoiceCloneReference? = { _ in nil },
+        camPlusPlusModelResolver: @escaping @MainActor () -> URL? = { nil },
         clonedVoicesProvider: @escaping @MainActor () -> [TTSVoiceInfo] = { [] },
         flowStepsProvider: @escaping @MainActor () -> Int = { 6 },
         onBeforeSynthesis: (@MainActor @Sendable () async -> Void)? = nil
@@ -125,6 +130,7 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
         self.idleUnloadDelay = idleUnloadDelay
         self.modelResolver = modelResolver
         self.voiceCloneResolver = voiceCloneResolver
+        self.camPlusPlusModelResolver = camPlusPlusModelResolver
         self.clonedVoicesProvider = clonedVoicesProvider
         self.flowStepsProvider = flowStepsProvider
         self.onBeforeSynthesis = onBeforeSynthesis
@@ -212,16 +218,11 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
             scheduleIdleUnload()
         }
 
-        let cloneReference = voiceID.flatMap { voiceCloneResolver($0) }
-        let request = LocalMLXTTSRequest(
-            text: trimmed,
-            modelID: resolved.model.id,
-            variantID: resolved.variant.id,
-            weightsDirectory: resolved.directory,
+        let request = makeSynthesisRequest(
+            trimmedText: trimmed,
+            resolved: resolved,
             voiceID: voiceID,
-            rate: rate,
-            flowSteps: flowStepsProvider(),
-            cloneReference: cloneReference
+            rate: rate
         )
 
         let streamGen: UInt64
@@ -314,16 +315,11 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
         await onBeforeSynthesis?()
         try Task.checkCancellation()
 
-        let cloneReference = voiceID.flatMap { voiceCloneResolver($0) }
-        let request = LocalMLXTTSRequest(
-            text: trimmed,
-            modelID: resolved.model.id,
-            variantID: resolved.variant.id,
-            weightsDirectory: resolved.directory,
+        let request = makeSynthesisRequest(
+            trimmedText: trimmed,
+            resolved: resolved,
             voiceID: voiceID,
-            rate: rate,
-            flowSteps: flowStepsProvider(),
-            cloneReference: cloneReference
+            rate: rate
         )
         let wavData = try await runtime.synthesizeWAV(request)
         try Task.checkCancellation()
@@ -437,6 +433,36 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
     }
 
     // MARK: - Idle lifecycle & Playback
+
+    private func makeSynthesisRequest(
+        trimmedText: String,
+        resolved: ModelResolution,
+        voiceID: String?,
+        rate: Double
+    ) -> LocalMLXTTSRequest {
+        var cloneReference = voiceID.flatMap { voiceCloneResolver($0) }
+        if let cloneRef = cloneReference,
+           resolved.model.id == LocalTTSModelCatalog.cosyVoice305B.id,
+           cloneRef.camPlusPlusModelURL == nil {
+            let camppURL = camPlusPlusModelResolver()
+            cloneReference = LocalMLXTTSVoiceCloneReference(
+                profileID: cloneRef.profileID,
+                audioURL: cloneRef.audioURL,
+                referenceTranscript: cloneRef.referenceTranscript,
+                camPlusPlusModelURL: camppURL
+            )
+        }
+        return LocalMLXTTSRequest(
+            text: trimmedText,
+            modelID: resolved.model.id,
+            variantID: resolved.variant.id,
+            weightsDirectory: resolved.directory,
+            voiceID: voiceID,
+            rate: rate,
+            flowSteps: flowStepsProvider(),
+            cloneReference: cloneReference
+        )
+    }
 
     private func scheduleIdleUnload() {
         idleUnloadTask?.cancel()

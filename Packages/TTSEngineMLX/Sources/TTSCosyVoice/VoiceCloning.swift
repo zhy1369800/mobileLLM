@@ -66,18 +66,60 @@ extension CosyVoiceTTSModel {
     ///   - sampleRate: source sample rate of `audio` (e.g. 16000 or 24000).
     ///   - speechTokenizer: loaded `SpeechTokenizerModel` (run
     ///     `CosyVoiceWeightLoader.loadSpeechTokenizer` first).
-    ///   - camppSpeaker: optional CAM++ speaker model — when present, its
-    ///     192-d embedding is included in the profile.
+    ///   - camppSpeaker: optional CoreML CAM++ speaker encoder for 192-d global timbre anchoring.
+    ///   - precomputedSpeakerEmbedding: optional pre-extracted 192-d embedding (allows releasing CoreML before S3 loads).
     /// - Returns: a `CosyVoiceVoiceProfile` to pass into `synthesize`.
+    #if canImport(CoreML)
     public func extractVoiceProfile(
         audio: [Float],
         sampleRate: Int,
         speechTokenizer: SpeechTokenizerModel,
+        camppSpeaker: CamPlusPlusSpeaker? = nil,
+        precomputedSpeakerEmbedding: [Float]? = nil,
         referenceTranscript: String? = nil
     ) throws -> CosyVoiceVoiceProfile {
-        // The two mel extractors expect specific sample rates. We resample once
-        // per target rate.
         let audio16k = AudioFileLoader.resample(audio, from: sampleRate, to: 16_000)
+        var resolvedSpeakerEmbedding = precomputedSpeakerEmbedding
+        if resolvedSpeakerEmbedding == nil, let camppSpeaker {
+            resolvedSpeakerEmbedding = try? camppSpeaker.embed(audio: audio16k, sampleRate: 16_000)
+        }
+        return try extractVoiceProfileCore(
+            audio: audio,
+            audio16k: audio16k,
+            sampleRate: sampleRate,
+            speechTokenizer: speechTokenizer,
+            speakerEmbedding: resolvedSpeakerEmbedding,
+            referenceTranscript: referenceTranscript
+        )
+    }
+    #else
+    public func extractVoiceProfile(
+        audio: [Float],
+        sampleRate: Int,
+        speechTokenizer: SpeechTokenizerModel,
+        precomputedSpeakerEmbedding: [Float]? = nil,
+        referenceTranscript: String? = nil
+    ) throws -> CosyVoiceVoiceProfile {
+        let audio16k = AudioFileLoader.resample(audio, from: sampleRate, to: 16_000)
+        return try extractVoiceProfileCore(
+            audio: audio,
+            audio16k: audio16k,
+            sampleRate: sampleRate,
+            speechTokenizer: speechTokenizer,
+            speakerEmbedding: precomputedSpeakerEmbedding,
+            referenceTranscript: referenceTranscript
+        )
+    }
+    #endif
+
+    private func extractVoiceProfileCore(
+        audio: [Float],
+        audio16k: [Float],
+        sampleRate: Int,
+        speechTokenizer: SpeechTokenizerModel,
+        speakerEmbedding: [Float]?,
+        referenceTranscript: String?
+    ) throws -> CosyVoiceVoiceProfile {
         let audio24k = AudioFileLoader.resample(audio, from: sampleRate, to: 24_000)
 
         // 1. Speech tokenizer: 128-mel @ 16 kHz → FSQ codes @ 25 Hz.
@@ -147,7 +189,7 @@ extension CosyVoiceTTSModel {
         eval(promptFeat)
 
         return CosyVoiceVoiceProfile(
-            speakerEmbedding: nil,
+            speakerEmbedding: speakerEmbedding,
             promptToken: promptToken,
             promptFeat: promptFeat,
             promptText: referenceTranscript

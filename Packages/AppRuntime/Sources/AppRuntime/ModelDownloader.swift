@@ -284,8 +284,9 @@ public struct ModelDownloader: Sendable {
     private static func isModelFile(_ file: HubFile) -> Bool {
         let p = file.path
         if p.hasSuffix(".safetensors") || p.hasSuffix(".gguf") || p.hasSuffix(".json") || p.hasSuffix(".jinja") { return true }
+        if p.contains(".mlmodelc/") && !(p as NSString).lastPathComponent.hasPrefix(".") { return true }
         let name = (p as NSString).lastPathComponent
-        return ["tokenizer.model", "merges.txt", "vocab.json"].contains(name)
+        return ["tokenizer.model", "merges.txt", "vocab.json", "flow_noise.bin"].contains(name)
     }
 
     private static func matchesAny(_ globs: [String], _ path: String) -> Bool {

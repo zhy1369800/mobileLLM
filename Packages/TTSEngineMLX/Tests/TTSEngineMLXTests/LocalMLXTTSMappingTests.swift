@@ -132,4 +132,26 @@ final class LocalMLXTTSMappingTests: XCTestCase {
             "从创建提醒到删除提醒，"
         )
     }
+
+    func testCamPlusPlusMelExtractorProducesZeroMeanNormalized80BinFeatures() {
+        let extractor = CamPlusPlusMelExtractor()
+        let sampleRate = 16_000
+        let count = sampleRate / 2
+        let audio = (0..<count).map { index in
+            Float(sin(2.0 * Double.pi * 440.0 * Double(index) / Double(sampleRate))) * 0.5
+        }
+        let (melSpec, nFrames) = extractor.extractRaw(audio)
+        XCTAssertGreaterThan(nFrames, 10)
+        XCTAssertEqual(melSpec.count, nFrames * 80)
+        XCTAssertTrue(melSpec.allSatisfy(\.isFinite))
+
+        for bin in 0..<80 {
+            var sum: Float = 0
+            for frame in 0..<nFrames {
+                sum += melSpec[frame * 80 + bin]
+            }
+            let mean = sum / Float(nFrames)
+            XCTAssertEqual(mean, 0, accuracy: 1e-4, "Bin \(bin) CMN mean should be zero")
+        }
+    }
 }

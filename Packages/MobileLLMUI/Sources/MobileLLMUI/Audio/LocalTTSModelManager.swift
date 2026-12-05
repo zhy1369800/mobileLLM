@@ -25,6 +25,9 @@ public final class LocalTTSModelManager {
     private let installProbe: InstallProbe
     @ObservationIgnored private var downloadTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var downloadGenerations: [String: UInt64] = [:]
+    @ObservationIgnored private var camPlusPlusDownloadTask: Task<URL?, Never>?
+    @ObservationIgnored private var camPlusPlusLastFailureAt: Date?
+    private let camPlusPlusRetryCooldown: TimeInterval = 600
 
     public init(
         downloadBase: URL,
@@ -63,6 +66,22 @@ public final class LocalTTSModelManager {
         downloads[variant.id]
     }
 
+    public var camPlusPlusRootDirectory: URL {
+        ModelDownloader(downloadBase: downloadBase).localURL(repoId: LocalTTSModelCatalog.camPlusPlusRepo)
+    }
+
+    public var camPlusPlusModelURL: URL {
+        camPlusPlusRootDirectory.appending(component: LocalTTSModelCatalog.camPlusPlusModelDirectoryName)
+    }
+
+    public var isCamPlusPlusInstalled: Bool {
+        ModelDownloader(downloadBase: downloadBase).isDownloaded(
+            repoId: LocalTTSModelCatalog.camPlusPlusRepo,
+            fileNames: LocalTTSModelCatalog.camPlusPlusRequiredFiles,
+            revision: LocalTTSModelCatalog.camPlusPlusRevision
+        )
+    }
+
     public func refreshInstalled() {
         var next = Set<String>()
         var totalBytes: Int64 = 0
@@ -74,8 +93,72 @@ public final class LocalTTSModelManager {
                 }
             }
         }
+        if FileManager.default.fileExists(atPath: camPlusPlusRootDirectory.path) {
+            totalBytes += Self.directorySize(at: camPlusPlusRootDirectory)
+        }
         installed = next
         installedBytes = totalBytes
+    }
+
+    /// Non-blocking check for the 14 MB CAM++ CoreML speaker model.
+    /// Returns the local `.mlmodelc` URL immediately when installed; otherwise fires at most one
+    /// background download (subject to a 10-minute retry cooldown after failures) and returns `nil`
+    /// so speech synthesis never blocks on network requests.
+    public func resolvedCamPlusPlusModelURLTriggeringDownloadIfNeeded(now: Date = Date()) -> URL? {
+        guard !isErasingDownloadedData else { return nil }
+        if isCamPlusPlusInstalled {
+            camPlusPlusLastFailureAt = nil
+            return camPlusPlusModelURL
+        }
+        let cooldownElapsed = camPlusPlusLastFailureAt.map {
+            now.timeIntervalSince($0) >= camPlusPlusRetryCooldown
+        } ?? true
+        if camPlusPlusDownloadTask == nil, cooldownElapsed {
+            Task { @MainActor [weak self] in
+                _ = await self?.ensureCamPlusPlusInstalled()
+            }
+        }
+        return nil
+    }
+
+    /// Best-effort on-demand download for the 14 MB CAM++ CoreML speaker model used by CosyVoice3 cloning.
+    /// Returns `nil` when offline or failed so synthesis can still fall back gracefully.
+    public func ensureCamPlusPlusInstalled() async -> URL? {
+        guard !isErasingDownloadedData else { return nil }
+        if isCamPlusPlusInstalled {
+            camPlusPlusLastFailureAt = nil
+            return camPlusPlusModelURL
+        }
+        if let existingTask = camPlusPlusDownloadTask {
+            return await existingTask.value
+        }
+
+        let repoId = LocalTTSModelCatalog.camPlusPlusRepo
+        let revision = LocalTTSModelCatalog.camPlusPlusRevision
+        let globs = LocalTTSModelCatalog.camPlusPlusDownloadGlobs
+
+        let task = Task<URL?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            defer { self.camPlusPlusDownloadTask = nil }
+            do {
+                try await self.downloader(repoId, revision, globs) { _ in }
+                guard !Task.isCancelled, !self.isErasingDownloadedData else { return nil }
+                self.refreshInstalled()
+                if self.isCamPlusPlusInstalled {
+                    self.camPlusPlusLastFailureAt = nil
+                    return self.camPlusPlusModelURL
+                }
+                self.camPlusPlusLastFailureAt = Date()
+                return nil
+            } catch {
+                if !Task.isCancelled && !(error is CancellationError) && !self.isErasingDownloadedData {
+                    self.camPlusPlusLastFailureAt = Date()
+                }
+                return nil
+            }
+        }
+        camPlusPlusDownloadTask = task
+        return await task.value
     }
 
     private func nextGeneration(for variantID: String) -> UInt64 {
@@ -177,6 +260,12 @@ public final class LocalTTSModelManager {
         let root = localDirectory(for: variant)
         try? FileManager.default.removeItem(at: root)
         refreshInstalled()
+        let hasCosyVoiceInstalled = LocalTTSModelCatalog.cosyVoice305B.variants.contains { isInstalled($0) }
+        if !hasCosyVoiceInstalled, camPlusPlusDownloadTask == nil {
+            try? FileManager.default.removeItem(at: camPlusPlusRootDirectory)
+            camPlusPlusLastFailureAt = nil
+            refreshInstalled()
+        }
         onModelDeleted?(variantID)
     }
 
@@ -191,9 +280,15 @@ public final class LocalTTSModelManager {
         for task in runningTasks {
             task.cancel()
         }
+        camPlusPlusDownloadTask?.cancel()
         for task in runningTasks {
             await task.value
         }
+        if let camTask = camPlusPlusDownloadTask {
+            _ = await camTask.value
+        }
+        camPlusPlusDownloadTask = nil
+        camPlusPlusLastFailureAt = nil
         downloadTasks.removeAll()
         downloads.removeAll()
 
@@ -208,6 +303,13 @@ public final class LocalTTSModelManager {
                 } catch {
                     failures.append("\(model.displayName) (\(variant.quant.displayName)): \(error.localizedDescription)")
                 }
+            }
+        }
+        if fm.fileExists(atPath: camPlusPlusRootDirectory.path) {
+            do {
+                try fm.removeItem(at: camPlusPlusRootDirectory)
+            } catch {
+                failures.append("CAM++ Speaker Encoder: \(error.localizedDescription)")
             }
         }
 
