@@ -139,6 +139,7 @@ public final class VoiceChatSession {
     /// Starts a full-duplex voice chat session (requests speech & mic permissions if needed).
     public func start() {
         guard !isActive else { return }
+        syncFineLipSyncMode()
         sessionToken &+= 1
         let token = sessionToken
 
@@ -870,11 +871,18 @@ public final class VoiceChatSession {
     }
 
     private func enterSpeakingState() {
+        syncFineLipSyncMode()
         state = .speaking
         tapBridge.setSamplingAmbient(false)
         refreshBargeInThresholds()
         tapBridge.setSpeaking(true)
         publishLiveActivity()
+    }
+
+    private func syncFineLipSyncMode() {
+        let enabled = settings.avatarPresentationMode == .avatar
+            && settings.avatarEngineKind == .builtin3D
+        playbackController.setFineLipSyncEnabled(enabled)
     }
 
     // MARK: - Keyword Barge-In Verification
@@ -1517,10 +1525,17 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     private var scheduledChunkLevels: [Float] = []
     private var scheduledChunkVisemes: [AvatarVisemeFrame] = []
     private var chunkHeadIndex: Int = 0
+    private var fineLipSyncEnabled: Bool = false
 
     init(levelBox: AudioLevelBox, visemeBox: AvatarVisemeBox) {
         self.levelBox = levelBox
         self.visemeBox = visemeBox
+    }
+
+    func setFineLipSyncEnabled(_ enabled: Bool) {
+        lock.lock()
+        fineLipSyncEnabled = enabled
+        lock.unlock()
     }
 
     var isPlayingAudio: Bool {
@@ -1694,7 +1709,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             bufferToSchedule = converted
         }
 
-        let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * 0.025, 512))
+        let chunkSeconds = fineLipSyncEnabled ? 0.025 : 0.08
+        let minFrames: Double = fineLipSyncEnabled ? 512 : 1024
+        let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * chunkSeconds, minFrames))
         let chunks = Self.sliceFloat32Buffer(bufferToSchedule, maxFrames: maxChunkFrames)
         let gen = playbackGeneration
         lock.unlock()
