@@ -1709,8 +1709,8 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             bufferToSchedule = converted
         }
 
-        let chunkSeconds = fineLipSyncEnabled ? 0.025 : 0.08
-        let minFrames: Double = fineLipSyncEnabled ? 512 : 1024
+        let chunkSeconds = fineLipSyncEnabled ? 0.04 : 0.08
+        let minFrames: Double = fineLipSyncEnabled ? 768 : 1024
         let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * chunkSeconds, minFrames))
         let chunks = Self.sliceFloat32Buffer(bufferToSchedule, maxFrames: maxChunkFrames)
         let gen = playbackGeneration

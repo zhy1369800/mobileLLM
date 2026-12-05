@@ -118,11 +118,6 @@ public final class AvatarAnimator {
         // Apply speech lip-sync weights
         workingShapes[.jawOpen] = clamp01(smoothedJawOpen)
         workingShapes[.mouthClose] = clamp01(smoothedMouthClose)
-        if smoothedMouthClose > 0.25 {
-            let press = clamp01((smoothedMouthClose - 0.25) * 0.45)
-            raiseShape(&workingShapes, .mouthPressLeft, press)
-            raiseShape(&workingShapes, .mouthPressRight, press)
-        }
         workingShapes[.mouthFunnel] = clamp01(smoothedFunnel)
         workingShapes[.mouthPucker] = clamp01(smoothedPucker)
         workingShapes[.mouthStretchLeft] = clamp01(smoothedStretch)

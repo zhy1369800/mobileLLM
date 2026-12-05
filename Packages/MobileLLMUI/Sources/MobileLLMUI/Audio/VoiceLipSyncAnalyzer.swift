@@ -216,7 +216,7 @@ public enum VoiceLipSyncAnalyzer: Sendable {
         let mouthPucker = min(max(speechDrive * max(0, lowShare - midShare - highShare * 0.35) * 0.68, 0), 0.60)
         let mouthStretch = min(max(speechDrive * spreadBias * 0.72, 0), 0.70)
         let mouthSmile = min(max(speechDrive * (midShare * 0.32 + 0.06), 0), 0.38)
-        let mouthClose = min(max((1.0 - speechDrive) * 0.45 + max(0, highShare - lowShare) * 0.25, 0), 0.55)
+        let mouthClose = min(max(speechDrive * max(0, highShare - lowShare) * 0.35 + (1.0 - speechDrive) * 0.14, 0), 0.25)
 
         return AvatarVisemeFrame(
             jawOpen: jawOpen,
@@ -248,7 +248,7 @@ public enum VoiceLipSyncAnalyzer: Sendable {
 
         let drive = pow(effectiveLevel, 1.2)
         let jawOpen = min(0.52, drive * openGate * 0.65)
-        let mouthClose = min(0.60, drive * max(0, 0.55 - openGate) * 0.95)
+        let mouthClose = min(0.28, drive * max(0, 0.55 - openGate) * 0.55)
         let mouthFunnel = min(0.55, drive * openGate * roundRatio * 0.52)
         let mouthPucker = min(0.45, drive * (1.0 - openGate * 0.6) * roundRatio * 0.38)
         let mouthStretch = min(0.55, drive * openGate * spreadRatio * 0.52)
