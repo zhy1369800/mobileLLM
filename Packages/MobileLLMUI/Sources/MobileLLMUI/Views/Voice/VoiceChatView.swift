@@ -270,13 +270,13 @@ public struct VoiceChatView: View {
                     }
                 }
             )) {
-                Label("数字人模式", systemImage: "person.crop.rectangle")
+                Label("Avatar Mode", systemImage: "person.crop.rectangle")
             }
 
             Button {
                 showAvatarManager = true
             } label: {
-                Label("管理数字人形象…", systemImage: "face.smiling")
+                Label("Manage Avatars…", systemImage: "face.smiling")
             }
 
             Divider()
