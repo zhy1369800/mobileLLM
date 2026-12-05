@@ -550,7 +550,17 @@ struct MobileLLMApp: App {
             }
             #endif
             let webSearchSession = agentRuntimeURLSession()
-            let webSearchClient = OnlineCompletionClient(session: webSearchSession)
+            let sharedOnlineDialects = OnlineDialectCache()
+            let webSearchClient = OnlineCompletionClient(
+                session: webSearchSession,
+                dialects: sharedOnlineDialects
+            )
+            let visionClient = OnlineCompletionClient(
+                session: webSearchSession === URLSession.shared
+                    ? OnlineCompletionClient.longTimeoutSession
+                    : webSearchSession,
+                dialects: sharedOnlineDialects
+            )
             do {
                 let assembly = try AgentRuntimeAssembly(
                     engine: container.engine,
@@ -707,7 +717,6 @@ struct MobileLLMApp: App {
                             else { return nil }
                             let credentials = container.openAICredentials
                             let store = container.conversationStore
-                            let visionClient = webSearchClient
                             return VisionAnalysisBackend(destination: destination) { [weak container] conversationID, args in
                                 guard let apiKey = try credentials.loadAPIKey(serviceID: service.id),
                                       !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

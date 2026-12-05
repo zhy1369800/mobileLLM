@@ -11,13 +11,28 @@ public enum OnlineWireDialect: Equatable, Sendable {
 
 /// Failures the client itself decides on. Transport errors (`URLError`, cancellation) propagate unchanged
 /// so callers can tell "the service is broken" from "the user stopped".
-public enum OnlineCompletionError: Error, Equatable {
+public enum OnlineCompletionError: Error, LocalizedError, Equatable {
     /// Base URL invalid or no model id configured. Never guess a model name.
     case invalidConfiguration
     /// The service answered with a non-2xx status.
     case badStatus(Int)
+    /// The service answered with a non-2xx status and a summarized error body.
+    case badStatusWithDetail(Int, String)
     /// 2xx, but no usable text in the body.
     case unusableResponse
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidConfiguration:
+            return "Invalid online service configuration."
+        case .badStatus(let code):
+            return "The online service returned HTTP \(code)."
+        case .badStatusWithDetail(let code, let detail):
+            return "The online service returned HTTP \(code): \(detail)"
+        case .unusableResponse:
+            return "The online service returned an unusable response."
+        }
+    }
 }
 
 /// Negotiated wire dialect per normalized base URL, so a gateway that only implements /chat/completions
@@ -49,6 +64,20 @@ public struct OnlineCompletionClient: Sendable {
         }
     }
 
+    /// Shared long-timeout session for large multimodal uploads (`vision_analysis`), avoiding the
+    /// 60s request timeout of `URLSession.shared` while reusing connection pools without leaking sessions.
+    public static let longTimeoutSession: URLSession = makeLongTimeoutSession()
+
+    public static func makeLongTimeoutSession(
+        requestTimeout: TimeInterval = 180,
+        resourceTimeout: TimeInterval = 300
+    ) -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        return URLSession(configuration: config)
+    }
+
     private let session: URLSession
     private let dialects: OnlineDialectCache
 
@@ -67,6 +96,40 @@ public struct OnlineCompletionClient: Sendable {
             ? String(base.absoluteString.dropLast())
             : base.absoluteString
         return (raw, raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    static func resolvedEndpoint(base: String, dialect: OnlineWireDialect) -> URL? {
+        let lower = base.lowercased()
+        let target = dialect == .chatCompletions ? "/chat/completions" : "/responses"
+        if lower.hasSuffix(target) {
+            return URL(string: base)
+        }
+        if dialect == .chatCompletions, lower.hasSuffix("/responses") {
+            let trimmed = String(base.dropLast("/responses".count))
+            return URL(string: trimmed + target)
+        }
+        if dialect == .responses, lower.hasSuffix("/chat/completions") {
+            let trimmed = String(base.dropLast("/chat/completions".count))
+            return URL(string: trimmed + target)
+        }
+        return URL(string: base + target)
+    }
+
+    static func preferredInitialDialect(
+        for base: (raw: String, key: String),
+        cache: OnlineDialectCache
+    ) -> OnlineWireDialect {
+        if let cached = cache[base.key] {
+            return cached
+        }
+        if base.key.hasSuffix("/chat/completions") {
+            return .chatCompletions
+        }
+        let host = URL(string: base.raw)?.host?.lowercased() ?? ""
+        if host == "api.deepseek.com" || host.hasSuffix(".deepseek.com") {
+            return .chatCompletions
+        }
+        return .responses
     }
 
     public func complete(
@@ -102,8 +165,7 @@ public struct OnlineCompletionClient: Sendable {
         }
 
         func makeRequest(_ dialect: OnlineWireDialect) throws -> URLRequest {
-            let suffix = dialect == .chatCompletions ? "/chat/completions" : "/responses"
-            guard let url = URL(string: base.raw + suffix) else {
+            guard let url = Self.resolvedEndpoint(base: base.raw, dialect: dialect) else {
                 throw OnlineCompletionError.invalidConfiguration
             }
             var request = URLRequest(url: url)
@@ -122,7 +184,7 @@ public struct OnlineCompletionClient: Sendable {
             return request
         }
 
-        var current = dialects[base.key] ?? .responses
+        var current = Self.preferredInitialDialect(for: base, cache: dialects)
         var lastStatus: Int?
         for attempt in 0..<2 {
             let (data, response) = try await session.data(for: try makeRequest(current))
@@ -233,7 +295,7 @@ public struct OnlineCompletionClient: Sendable {
         attachments: [MultimodalAttachment],
         temperature: Double = 0.2,
         maxOutputTokens: Int = 4096,
-        timeout: TimeInterval = 90
+        timeout: TimeInterval = 180
     ) async throws -> String {
         guard let base = Self.requestBase(for: service),
               let model = service.modelID, !model.isEmpty
@@ -259,8 +321,7 @@ public struct OnlineCompletionClient: Sendable {
         }
 
         func makeRequest(_ dialect: OnlineWireDialect) throws -> URLRequest {
-            let suffix = dialect == .chatCompletions ? "/chat/completions" : "/responses"
-            guard let url = URL(string: base.raw + suffix) else {
+            guard let url = Self.resolvedEndpoint(base: base.raw, dialect: dialect) else {
                 throw OnlineCompletionError.invalidConfiguration
             }
             var request = URLRequest(url: url)
@@ -337,38 +398,240 @@ public struct OnlineCompletionClient: Sendable {
                 ]
                 let body: [String: Any] = dialect == .responses
                     ? ["model": model, "input": messages, "temperature": temperature,
-                       "max_output_tokens": maxOutputTokens]
+                       "max_output_tokens": maxOutputTokens, "stream": true]
                     : ["model": model, "messages": messages, "temperature": temperature,
-                       "max_tokens": maxOutputTokens]
+                       "max_tokens": maxOutputTokens, "stream": true]
                 return try JSONSerialization.data(withJSONObject: body)
             }
             return request
         }
 
-        var current = dialects[base.key] ?? .responses
+        var current = Self.preferredInitialDialect(for: base, cache: dialects)
         var lastStatus: Int?
+        var lastErrorDetail: String?
         for attempt in 0..<2 {
-            let (data, response) = try await session.data(for: try makeRequest(current))
+            let (bytes, response) = try await session.bytes(for: try makeRequest(current))
             if let http = response as? HTTPURLResponse {
                 lastStatus = http.statusCode
                 if (200...299).contains(http.statusCode) {
-                    if let text = Self.extractText(data, dialect: current) {
+                    let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                    let text: String?
+                    if contentType.contains("text/event-stream") {
+                        text = try await Self.readSSEStream(bytes: bytes, dialect: current)
+                    } else {
+                        text = try await Self.readJSONOrSSEFallback(bytes: bytes, dialect: current)
+                    }
+                    if let text, !text.isEmpty {
                         dialects[base.key] = current
                         return text
                     }
                     throw OnlineCompletionError.unusableResponse
                 }
-                if (http.statusCode == 404 || http.statusCode == 405),
+                if (http.statusCode == 404 || http.statusCode == 405 || http.statusCode == 501),
                    current == .responses, attempt == 0 {
                     dialects[base.key] = .chatCompletions
                     current = .chatCompletions
                     continue
                 }
+                lastErrorDetail = await Self.readErrorDetail(bytes: bytes)
             }
             break
         }
-        if let lastStatus { throw OnlineCompletionError.badStatus(lastStatus) }
+        if let lastStatus {
+            if let lastErrorDetail, !lastErrorDetail.isEmpty {
+                throw OnlineCompletionError.badStatusWithDetail(lastStatus, lastErrorDetail)
+            }
+            throw OnlineCompletionError.badStatus(lastStatus)
+        }
         throw OnlineCompletionError.unusableResponse
+    }
+
+    private static let maximumResponseBytes = 4 * 1024 * 1024
+    private static let maximumErrorResponseBytes = 8 * 1024
+
+    static func isSSEDoneLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("data:") else { return false }
+        return String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces) == "[DONE]"
+    }
+
+    private static func readSSEStream(
+        bytes: URLSession.AsyncBytes,
+        dialect: OnlineWireDialect
+    ) async throws -> String? {
+        var accumulated = ""
+        var completedFallback: String?
+        var totalBytes = 0
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            if isSSEDoneLine(line) { break }
+            totalBytes += line.utf8.count + 1
+            if totalBytes > maximumResponseBytes { break }
+            guard let payload = sseDataPayload(from: line) else { continue }
+            if let delta = extractStreamDelta(fromSSEData: payload, dialect: dialect) {
+                accumulated += delta
+                if accumulated.utf8.count > maximumResponseBytes { break }
+            } else if dialect == .responses,
+                      let completed = extractCompletedResponsesText(fromSSEData: payload) {
+                completedFallback = completed
+            }
+        }
+        let result = accumulated.isEmpty ? completedFallback : accumulated
+        return result?.isEmpty == false ? result : nil
+    }
+
+    private static func readJSONOrSSEFallback(
+        bytes: URLSession.AsyncBytes,
+        dialect: OnlineWireDialect
+    ) async throws -> String? {
+        var lines: [String] = []
+        var totalBytes = 0
+        var sawSSEData = false
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("data:") {
+                sawSSEData = true
+            }
+            if sawSSEData && isSSEDoneLine(line) {
+                break
+            }
+            totalBytes += line.utf8.count + 1
+            if totalBytes > maximumResponseBytes { break }
+            lines.append(line)
+        }
+        let joined = lines.joined(separator: "\n")
+        if let jsonText = extractText(Data(joined.utf8), dialect: dialect), !jsonText.isEmpty {
+            return jsonText
+        }
+        if joined.contains("data:") {
+            var accumulated = ""
+            var completedFallback: String?
+            for line in lines {
+                if isSSEDoneLine(line) { break }
+                guard let payload = sseDataPayload(from: line) else { continue }
+                if let delta = extractStreamDelta(fromSSEData: payload, dialect: dialect) {
+                    accumulated += delta
+                } else if dialect == .responses,
+                          let completed = extractCompletedResponsesText(fromSSEData: payload) {
+                    completedFallback = completed
+                }
+            }
+            let result = accumulated.isEmpty ? completedFallback : accumulated
+            return result?.isEmpty == false ? result : nil
+        }
+        return nil
+    }
+
+    private static func readErrorDetail(bytes: URLSession.AsyncBytes) async -> String? {
+        var lines: [String] = []
+        var totalBytes = 0
+        do {
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                totalBytes += line.utf8.count + 1
+                lines.append(line)
+                if totalBytes >= maximumErrorResponseBytes { break }
+            }
+        } catch {
+            // Never let reading an error body mask the HTTP status code.
+        }
+        guard !lines.isEmpty else { return nil }
+        return extractErrorSummary(from: lines.joined(separator: "\n"))
+    }
+
+    static func extractErrorSummary(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "{}" else { return nil }
+
+        var candidate = trimmed
+        if let data = trimmed.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let errorObj = json["error"] as? [String: Any],
+               let message = errorObj["message"] as? String {
+                candidate = message
+            } else if let errorString = json["error"] as? String {
+                candidate = errorString
+            } else if let message = json["message"] as? String {
+                candidate = message
+            } else if let detail = json["detail"] as? String {
+                candidate = detail
+            }
+        }
+
+        let collapsed = candidate
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty, collapsed != "{}" else { return nil }
+        if collapsed.count > 300 {
+            return String(collapsed.prefix(300)) + "..."
+        }
+        return collapsed
+    }
+
+    static func sseDataPayload(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("data:") else { return nil }
+        let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        guard !payload.isEmpty, payload != "[DONE]" else { return nil }
+        return payload
+    }
+
+    static func extractStreamDelta(fromSSEData payload: String, dialect: OnlineWireDialect) -> String? {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != "[DONE]",
+              let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+
+        if dialect == .responses {
+            if let type = json["type"] as? String {
+                if type == "response.output_text.delta", let delta = json["delta"] as? String {
+                    return delta
+                }
+                return nil
+            }
+            if let delta = json["delta"] as? String {
+                return delta
+            }
+            return nil
+        }
+
+        guard let choices = json["choices"] as? [[String: Any]],
+              let first = choices.first
+        else { return nil }
+
+        if let delta = first["delta"] as? [String: Any] {
+            if let content = delta["content"] as? String {
+                return content
+            }
+            if let parts = delta["content"] as? [[String: Any]] {
+                let joined = parts.compactMap { $0["text"] as? String }.joined()
+                return joined.isEmpty ? nil : joined
+            }
+        }
+        if let message = first["message"] as? [String: Any] {
+            if let content = message["content"] as? String {
+                return content
+            }
+            if let parts = message["content"] as? [[String: Any]] {
+                let joined = parts.compactMap { $0["text"] as? String }.joined()
+                return joined.isEmpty ? nil : joined
+            }
+        }
+        return nil
+    }
+
+    static func extractCompletedResponsesText(fromSSEData payload: String) -> String? {
+        guard let data = payload.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["type"] as? String) == "response.completed",
+              let responseObj = json["response"] as? [String: Any],
+              let responseData = try? JSONSerialization.data(withJSONObject: responseObj)
+        else { return nil }
+        return extractText(responseData, dialect: .responses)
     }
 
     private static func audioFormat(fileName: String, mimeType: String) -> String {

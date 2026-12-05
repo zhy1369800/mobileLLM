@@ -1382,7 +1382,7 @@ public final class AppVisionAnalysisToolAdapter: ToolV2, @unchecked Sendable {
         providerID: String = "builtin",
         version: SemanticVersion = SemanticVersion("1.0.0")!,
         trustRevision: String,
-        timeoutMilliseconds: UInt64 = 90_000,
+        timeoutMilliseconds: UInt64 = 180_000,
         maximumResponseBytes: UInt64 = 1 * 1_024 * 1_024,
         backendProvider: (@Sendable () async -> VisionAnalysisBackend?)? = nil
     ) throws {

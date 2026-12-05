@@ -260,4 +260,229 @@ final class VisionToolAttachmentTests: XCTestCase {
         )
         XCTAssertNil(OnlineCompletionClient.inlineUTF8Text(for: nulTextAttachment))
     }
+
+    func testEndpointResolutionInitialDialectAndSSEParsing() async throws {
+        XCTAssertEqual(
+            OnlineCompletionClient.resolvedEndpoint(
+                base: "https://gateway.example.com/v1",
+                dialect: .responses
+            )?.absoluteString,
+            "https://gateway.example.com/v1/responses"
+        )
+        XCTAssertEqual(
+            OnlineCompletionClient.resolvedEndpoint(
+                base: "https://gateway.example.com/v1/chat/completions",
+                dialect: .chatCompletions
+            )?.absoluteString,
+            "https://gateway.example.com/v1/chat/completions"
+        )
+        XCTAssertEqual(
+            OnlineCompletionClient.resolvedEndpoint(
+                base: "https://gateway.example.com/v1/responses",
+                dialect: .chatCompletions
+            )?.absoluteString,
+            "https://gateway.example.com/v1/chat/completions"
+        )
+
+        let cache = OnlineDialectCache()
+        XCTAssertEqual(
+            OnlineCompletionClient.preferredInitialDialect(
+                for: ("https://gateway.example.com/v1/chat/completions", "https://gateway.example.com/v1/chat/completions"),
+                cache: cache
+            ),
+            .chatCompletions
+        )
+        XCTAssertEqual(
+            OnlineCompletionClient.preferredInitialDialect(
+                for: ("https://api.deepseek.com/v1", "https://api.deepseek.com/v1"),
+                cache: cache
+            ),
+            .chatCompletions
+        )
+        XCTAssertEqual(
+            OnlineCompletionClient.preferredInitialDialect(
+                for: ("https://gateway.example.com/v1", "https://gateway.example.com/v1"),
+                cache: cache
+            ),
+            .responses
+        )
+
+        XCTAssertEqual(
+            OnlineCompletionClient.extractStreamDelta(
+                fromSSEData: #"{"choices":[{"delta":{"content":"Video "}}]}"#,
+                dialect: .chatCompletions
+            ),
+            "Video "
+        )
+        XCTAssertEqual(
+            OnlineCompletionClient.extractStreamDelta(
+                fromSSEData: #"{"type":"response.output_text.delta","delta":"summary"}"#,
+                dialect: .responses
+            ),
+            "summary"
+        )
+        XCTAssertNil(OnlineCompletionClient.extractStreamDelta(fromSSEData: "[DONE]", dialect: .chatCompletions))
+        XCTAssertEqual(
+            OnlineCompletionClient.extractCompletedResponsesText(
+                fromSSEData: #"{"type":"response.completed","response":{"output_text":"Done"}}"#
+            ),
+            "Done"
+        )
+
+        // End-to-end SSE streaming test for analyzeAttachments with /chat/completions baseURL.
+        VisionSSEStubProtocol.reset()
+        VisionSSEStubProtocol.respond = { _ in
+            let sse = [
+                #"data: {"choices":[{"delta":{"content":"A person "}}]}"#,
+                #"data: {"choices":[{"delta":{"content":"riding a bike."}}]}"#,
+                "data: [DONE]",
+            ].joined(separator: "\n\n")
+            return (200, "text/event-stream", sse)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [VisionSSEStubProtocol.self]
+        let client = OnlineCompletionClient(session: URLSession(configuration: config))
+        let service = OnlineService(
+            id: "sse-svc",
+            name: "SSE Service",
+            baseURL: "https://gateway.example.com/v1/chat/completions",
+            modelID: "gemini-2.5-flash",
+            supportsVision: true
+        )
+        let video = OnlineCompletionClient.MultimodalAttachment(
+            fileName: "clip.mp4",
+            mimeType: "video/mp4",
+            data: Data([0x00, 0x00, 0x00, 0x18])
+        )
+        let result = try await client.analyzeAttachments(
+            service: service,
+            apiKey: "test-key",
+            prompt: "What happens in this video?",
+            attachments: [video]
+        )
+        XCTAssertEqual(result, "A person riding a bike.")
+        XCTAssertEqual(VisionSSEStubProtocol.paths, ["/v1/chat/completions"])
+    }
+
+    func testAnalyzeAttachmentsStopsAtDoneAndPreservesErrorDetails() async throws {
+        XCTAssertTrue(OnlineCompletionClient.isSSEDoneLine("data: [DONE]"))
+        XCTAssertTrue(OnlineCompletionClient.isSSEDoneLine("data:[DONE]"))
+        XCTAssertFalse(OnlineCompletionClient.isSSEDoneLine(#"data: {"choices":[]}"#))
+
+        XCTAssertEqual(
+            OnlineCompletionClient.extractErrorSummary(from: #"{"error":{"message":"Video exceeds 20MB limit"}}"#),
+            "Video exceeds 20MB limit"
+        )
+        XCTAssertEqual(
+            OnlineCompletionClient.extractErrorSummary(from: "  Gateway\n  overloaded  "),
+            "Gateway overloaded"
+        )
+        XCTAssertNil(OnlineCompletionClient.extractErrorSummary(from: "{}"))
+        XCTAssertNil(OnlineCompletionClient.extractErrorSummary(from: "   \n  "))
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [VisionSSEStubProtocol.self]
+        let session = URLSession(configuration: config)
+        let cache = OnlineDialectCache()
+        let client = OnlineCompletionClient(session: session, dialects: cache)
+        let service = OnlineService(
+            id: "sse-err-svc",
+            name: "SSE Err Service",
+            baseURL: "https://gateway.example.com/v1",
+            modelID: "gemini-2.5-flash",
+            supportsVision: true
+        )
+        let video = OnlineCompletionClient.MultimodalAttachment(
+            fileName: "clip.mp4",
+            mimeType: "video/mp4",
+            data: Data([0x00, 0x00, 0x00, 0x18])
+        )
+
+        // 1. SSE reading stops at `data: [DONE]` and ignores trailing chunks.
+        VisionSSEStubProtocol.reset()
+        VisionSSEStubProtocol.respond = { path in
+            if path.hasSuffix("/responses") {
+                return (501, "application/json", #"{"error":"Not implemented"}"#)
+            }
+            let sse = [
+                #"data: {"choices":[{"delta":{"content":"First part."}}]}"#,
+                "data: [DONE]",
+                #"data: {"choices":[{"delta":{"content":" Trailing ignored."}}]}"#,
+            ].joined(separator: "\n\n")
+            return (200, "text/event-stream", sse)
+        }
+        let result = try await client.analyzeAttachments(
+            service: service,
+            apiKey: "test-key",
+            prompt: "Summarize video",
+            attachments: [video]
+        )
+        XCTAssertEqual(result, "First part.")
+        XCTAssertEqual(VisionSSEStubProtocol.paths, ["/v1/responses", "/v1/chat/completions"])
+        XCTAssertEqual(cache["https://gateway.example.com/v1"], .chatCompletions)
+
+        // 2. Non-2xx JSON error detail is preserved via .badStatusWithDetail.
+        VisionSSEStubProtocol.reset()
+        VisionSSEStubProtocol.respond = { _ in
+            (413, "application/json", #"{"error":{"message":"Video exceeds 20MB limit"}}"#)
+        }
+        do {
+            _ = try await client.analyzeAttachments(
+                service: service,
+                apiKey: "test-key",
+                prompt: "Summarize video",
+                attachments: [video]
+            )
+            XCTFail("Expected badStatusWithDetail")
+        } catch let error as OnlineCompletionError {
+            XCTAssertEqual(error, .badStatusWithDetail(413, "Video exceeds 20MB limit"))
+            XCTAssertTrue(error.localizedDescription.contains("413"))
+            XCTAssertTrue(error.localizedDescription.contains("Video exceeds 20MB limit"))
+        }
+
+        // 3. Empty JSON `{}` falls back cleanly to .badStatus(500).
+        VisionSSEStubProtocol.reset()
+        VisionSSEStubProtocol.respond = { _ in (500, "application/json", "{}") }
+        do {
+            _ = try await client.analyzeAttachments(
+                service: service,
+                apiKey: "test-key",
+                prompt: "Summarize video",
+                attachments: [video]
+            )
+            XCTFail("Expected badStatus(500)")
+        } catch let error as OnlineCompletionError {
+            XCTAssertEqual(error, .badStatus(500))
+        }
+    }
+}
+
+private final class VisionSSEStubProtocol: URLProtocol {
+    nonisolated(unsafe) static var respond: (String) -> (Int, String, String) = { _ in (500, "application/json", "") }
+    nonisolated(unsafe) static var paths: [String] = []
+
+    static func reset() {
+        respond = { _ in (500, "application/json", "") }
+        paths = []
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        Self.paths.append(path)
+        let (status, contentType, body) = Self.respond(path)
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: status,
+            httpVersion: nil,
+            headerFields: ["Content-Type": contentType]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

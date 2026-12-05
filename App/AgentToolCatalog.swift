@@ -375,7 +375,8 @@ final class AppToolCatalog: ExecutableToolCatalog, @unchecked Sendable {
 
     private static func timeoutMilliseconds(for name: String) -> UInt64 {
         switch name {
-        case "generate_image", "vision_analysis": 90_000
+        case "vision_analysis": 180_000
+        case "generate_image": 90_000
         case "web_search", "wikipedia", "fetch_webpage", "shortcut_automation_tool": 30_000
         case "map_kit_tool": 25_000
         case "location_info_tool": 15_000

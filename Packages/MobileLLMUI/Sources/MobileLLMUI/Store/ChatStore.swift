@@ -3069,7 +3069,10 @@ public final class ChatStore {
                     store: store,
                     requestedAttachment: args.attachment
                 )
-                return try await OnlineCompletionClient(dialects: dialects).analyzeAttachments(
+                return try await OnlineCompletionClient(
+                    session: OnlineCompletionClient.longTimeoutSession,
+                    dialects: dialects
+                ).analyzeAttachments(
                     service: service,
                     apiKey: apiKey,
                     prompt: args.prompt,
