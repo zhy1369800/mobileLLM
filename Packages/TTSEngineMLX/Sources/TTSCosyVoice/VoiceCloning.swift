@@ -77,8 +77,8 @@ extension CosyVoiceTTSModel {
     ) throws -> CosyVoiceVoiceProfile {
         // The two mel extractors expect specific sample rates. We resample once
         // per target rate.
-        let audio16k = resample(audio, from: sampleRate, to: 16_000)
-        let audio24k = resample(audio, from: sampleRate, to: 24_000)
+        let audio16k = AudioFileLoader.resample(audio, from: sampleRate, to: 16_000)
+        let audio24k = AudioFileLoader.resample(audio, from: sampleRate, to: 24_000)
 
         // 1. Speech tokenizer: 128-mel @ 16 kHz → FSQ codes @ 25 Hz.
         let whisperExtractor = WhisperMelExtractor()
@@ -424,27 +424,4 @@ enum CosyVoiceDebugDump {
         try? meta.write(toFile: "\(dir)/\(name).meta.json", atomically: true, encoding: .utf8)
         print("  [debug-dump] \(name) shape=\(shape) dtype=\(dtypeStr) → \(binPath)")
     }
-}
-
-// MARK: - Resampling
-
-/// Linear-interpolation resampler. Good enough for the 16 kHz ↔ 24 kHz hops
-/// the cloning path needs — both mel extractors are robust to the small phase
-/// distortion this introduces vs a polyphase resampler.
-private func resample(_ x: [Float], from src: Int, to dst: Int) -> [Float] {
-    if src == dst { return x }
-    let ratio = Double(dst) / Double(src)
-    let outLen = Int((Double(x.count) * ratio).rounded(.down))
-    guard outLen > 0 else { return [] }
-    var out = [Float](repeating: 0, count: outLen)
-    let step = 1.0 / ratio
-    for i in 0..<outLen {
-        let src_pos = Double(i) * step
-        let idx = Int(src_pos)
-        let frac = Float(src_pos - Double(idx))
-        let a = x[idx]
-        let b = idx + 1 < x.count ? x[idx + 1] : a
-        out[i] = a * (1 - frac) + b * frac
-    }
-    return out
 }
