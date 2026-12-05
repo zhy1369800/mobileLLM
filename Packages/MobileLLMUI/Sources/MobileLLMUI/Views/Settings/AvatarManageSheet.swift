@@ -302,6 +302,7 @@ struct AvatarManageSheet: View {
                             Text(profileSubtitle(profile))
                                 .font(.caption)
                                 .foregroundStyle(Theme.textSecondary)
+                            profileBindingBadges(profile)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -421,6 +422,51 @@ struct AvatarManageSheet: View {
             parts.append("含思考情境视频")
         }
         return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func profileBindingBadges(_ profile: AvatarProfile) -> some View {
+        let voiceName = resolvedVoiceName(for: profile.preferredVoiceID)
+        let skillLabel = resolvedSkillLabel(for: profile.preferredSkillID)
+        if voiceName != nil || skillLabel != nil {
+            HStack(spacing: 6) {
+                if let voiceName {
+                    Label(voiceName, systemImage: "waveform")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.bg, in: Capsule())
+                        .lineLimit(1)
+                }
+                if let skillLabel {
+                    Label(skillLabel, systemImage: "sparkles")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.bg, in: Capsule())
+                        .lineLimit(1)
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private func resolvedVoiceName(for voiceID: String?) -> String? {
+        guard let voiceID = voiceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !voiceID.isEmpty else {
+            return nil
+        }
+        return container.voiceClones.profiles.first(where: { $0.id == voiceID })?.name ?? voiceID
+    }
+
+    private func resolvedSkillLabel(for skillID: UUID?) -> String? {
+        guard let skillID,
+              let skill = container.skills.skills.first(where: { $0.id == skillID }) else {
+            return nil
+        }
+        return "\(skill.emoji) \(skill.name)"
     }
 
     // MARK: - Create New Profile
