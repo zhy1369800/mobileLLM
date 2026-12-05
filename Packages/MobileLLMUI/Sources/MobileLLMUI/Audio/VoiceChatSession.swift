@@ -1694,7 +1694,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             bufferToSchedule = converted
         }
 
-        let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * 0.08, 1024))
+        let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * 0.025, 512))
         let chunks = Self.sliceFloat32Buffer(bufferToSchedule, maxFrames: maxChunkFrames)
         let gen = playbackGeneration
         lock.unlock()

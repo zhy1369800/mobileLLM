@@ -14,6 +14,7 @@ public final class AvatarAnimator {
     private var smoothedPucker: Float = 0
     private var smoothedStretch: Float = 0
     private var smoothedSmileViseme: Float = 0
+    private var smoothedMouthClose: Float = 0
 
     private var smoothedPitch: Float = 0
     private var smoothedYaw: Float = 0
@@ -35,6 +36,7 @@ public final class AvatarAnimator {
         smoothedPucker = 0
         smoothedStretch = 0
         smoothedSmileViseme = 0
+        smoothedMouthClose = 0
         smoothedPitch = 0
         smoothedYaw = 0
         smoothedRoll = 0
@@ -60,11 +62,12 @@ public final class AvatarAnimator {
 
         // 2. Smooth lip-sync channel (instant target 0 when not speaking so barge-in snaps shut cleanly)
         let speakingViseme = (voiceState == .speaking) ? viseme : .silent
-        smoothedJawOpen = smoothApproach(smoothedJawOpen, target: speakingViseme.jawOpen, dt: dt, attack: 32, release: 20)
-        smoothedFunnel = smoothApproach(smoothedFunnel, target: speakingViseme.mouthFunnel, dt: dt, attack: 28, release: 18)
-        smoothedPucker = smoothApproach(smoothedPucker, target: speakingViseme.mouthPucker, dt: dt, attack: 28, release: 18)
-        smoothedStretch = smoothApproach(smoothedStretch, target: speakingViseme.mouthStretch, dt: dt, attack: 28, release: 18)
-        smoothedSmileViseme = smoothApproach(smoothedSmileViseme, target: speakingViseme.mouthSmile, dt: dt, attack: 24, release: 16)
+        smoothedJawOpen = smoothApproach(smoothedJawOpen, target: speakingViseme.jawOpen, dt: dt, attack: 34, release: 28)
+        smoothedFunnel = smoothApproach(smoothedFunnel, target: speakingViseme.mouthFunnel, dt: dt, attack: 28, release: 22)
+        smoothedPucker = smoothApproach(smoothedPucker, target: speakingViseme.mouthPucker, dt: dt, attack: 28, release: 22)
+        smoothedStretch = smoothApproach(smoothedStretch, target: speakingViseme.mouthStretch, dt: dt, attack: 28, release: 22)
+        smoothedSmileViseme = smoothApproach(smoothedSmileViseme, target: speakingViseme.mouthSmile, dt: dt, attack: 24, release: 18)
+        smoothedMouthClose = smoothApproach(smoothedMouthClose, target: speakingViseme.mouthClose, dt: dt, attack: 32, release: 24)
 
         // 3. Base pose & state channel
         workingShapes.removeAll(keepingCapacity: true)
@@ -114,6 +117,12 @@ public final class AvatarAnimator {
 
         // Apply speech lip-sync weights
         workingShapes[.jawOpen] = clamp01(smoothedJawOpen)
+        workingShapes[.mouthClose] = clamp01(smoothedMouthClose)
+        if smoothedMouthClose > 0.25 {
+            let press = clamp01((smoothedMouthClose - 0.25) * 0.45)
+            raiseShape(&workingShapes, .mouthPressLeft, press)
+            raiseShape(&workingShapes, .mouthPressRight, press)
+        }
         workingShapes[.mouthFunnel] = clamp01(smoothedFunnel)
         workingShapes[.mouthPucker] = clamp01(smoothedPucker)
         workingShapes[.mouthStretchLeft] = clamp01(smoothedStretch)

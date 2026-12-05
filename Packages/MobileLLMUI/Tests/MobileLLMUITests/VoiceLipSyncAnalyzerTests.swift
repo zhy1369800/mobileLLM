@@ -48,7 +48,14 @@ final class VoiceLipSyncAnalyzerTests: XCTestCase {
 
         let active = VoiceLipSyncAnalyzer.fallbackViseme(level: 0.6, time: 0.4, sentence: "你好呀")
         XCTAssertGreaterThan(active.jawOpen, 0.1)
+        XCTAssertLessThanOrEqual(active.jawOpen, 0.55)
         XCTAssertGreaterThan(active.energy, 0.5)
+
+        // Ensure synthetic speech cadence also closes lips between syllables rather than hovering open continuously.
+        let sampled = stride(from: 0.0, through: 1.5, by: 0.05).map { t in
+            VoiceLipSyncAnalyzer.fallbackViseme(level: 0.6, time: t, sentence: "你好呀")
+        }
+        XCTAssertTrue(sampled.contains(where: { $0.jawOpen < 0.02 && $0.mouthClose > 0.1 }))
     }
 
     func testBufferAnalysisMatchesSampleAnalysisWithoutInterleavedDrift() throws {

@@ -11,6 +11,7 @@ public struct AvatarVisemeFrame: Equatable, Sendable {
     public let mouthPucker: Float
     public let mouthStretch: Float
     public let mouthSmile: Float
+    public let mouthClose: Float
     public let energy: Float
 
     public static let silent = AvatarVisemeFrame(
@@ -19,6 +20,7 @@ public struct AvatarVisemeFrame: Equatable, Sendable {
         mouthPucker: 0,
         mouthStretch: 0,
         mouthSmile: 0,
+        mouthClose: 0,
         energy: 0
     )
 
@@ -28,6 +30,7 @@ public struct AvatarVisemeFrame: Equatable, Sendable {
         mouthPucker: Float,
         mouthStretch: Float,
         mouthSmile: Float,
+        mouthClose: Float = 0,
         energy: Float
     ) {
         self.jawOpen = Self.clamp01(jawOpen)
@@ -35,6 +38,7 @@ public struct AvatarVisemeFrame: Equatable, Sendable {
         self.mouthPucker = Self.clamp01(mouthPucker)
         self.mouthStretch = Self.clamp01(mouthStretch)
         self.mouthSmile = Self.clamp01(mouthSmile)
+        self.mouthClose = Self.clamp01(mouthClose)
         self.energy = Self.clamp01(energy)
     }
 
@@ -47,6 +51,7 @@ public struct AvatarVisemeFrame: Equatable, Sendable {
             mouthPucker: mouthPucker * clamped,
             mouthStretch: mouthStretch * clamped,
             mouthSmile: mouthSmile * clamped,
+            mouthClose: mouthClose * clamped,
             energy: energy * clamped
         )
     }
@@ -197,11 +202,21 @@ public enum VoiceLipSyncAnalyzer: Sendable {
         let midShare = midRMS / bandSum
         let highShare = highRMS / bandSum
 
-        let jawOpen = min(max(energy * (0.48 + lowShare * 0.62 + midShare * 0.25), 0), 1)
-        let mouthFunnel = min(max(energy * max(0, lowShare * 1.15 - highShare * 0.70) * 0.75, 0), 1)
-        let mouthPucker = min(max(energy * max(0, (lowShare - midShare) * 1.35) * 0.65, 0), 1)
-        let mouthStretch = min(max(energy * (highShare * 1.35 + midShare * 0.35) * 0.75, 0), 1)
-        let mouthSmile = min(max(energy * (midShare * 0.45 + 0.10), 0), 0.55)
+        // Compress perceptual dBFS energy into natural conversational jaw travel (~0.18-0.52)
+        // instead of holding the jaw wide open at 0.7-0.9 throughout speech.
+        let speechDrive = pow(energy, 1.45)
+        let vowelStrength = min(max(lowShare * 0.85 + midShare * 0.55 - highShare * 0.40, 0), 1)
+        let jawOpen = min(max(speechDrive * (0.14 + vowelStrength * 0.44), 0), 0.62)
+
+        // Mutually suppress rounding (funnel/pucker) vs spreading (stretch) so lip shapes read clearly.
+        let roundBias = max(0, lowShare * 1.15 - (highShare * 0.85 + midShare * 0.25))
+        let spreadBias = max(0, highShare * 1.25 + midShare * 0.35 - lowShare * 0.55)
+
+        let mouthFunnel = min(max(speechDrive * roundBias * 0.72, 0), 0.70)
+        let mouthPucker = min(max(speechDrive * max(0, lowShare - midShare - highShare * 0.35) * 0.68, 0), 0.60)
+        let mouthStretch = min(max(speechDrive * spreadBias * 0.72, 0), 0.70)
+        let mouthSmile = min(max(speechDrive * (midShare * 0.32 + 0.06), 0), 0.38)
+        let mouthClose = min(max((1.0 - speechDrive) * 0.45 + max(0, highShare - lowShare) * 0.25, 0), 0.55)
 
         return AvatarVisemeFrame(
             jawOpen: jawOpen,
@@ -209,6 +224,7 @@ public enum VoiceLipSyncAnalyzer: Sendable {
             mouthPucker: mouthPucker,
             mouthStretch: mouthStretch,
             mouthSmile: mouthSmile,
+            mouthClose: mouthClose,
             energy: energy
         )
     }
@@ -217,19 +233,33 @@ public enum VoiceLipSyncAnalyzer: Sendable {
     /// (for example `AppleSystemTTSEngine` speaking directly via `AVSpeechSynthesizer`).
     public static func fallbackViseme(level: Float, time: TimeInterval, sentence: String) -> AvatarVisemeFrame {
         let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveLevel = max(level, trimmed.isEmpty ? 0 : 0.42)
+        let effectiveLevel = max(level, trimmed.isEmpty ? 0 : 0.52)
         guard effectiveLevel > 0.02 else { return .silent }
 
-        let syllablePhase = sin(time * 13.5) * 0.5 + 0.5
-        let secondaryPhase = cos(time * 7.2 + 0.8) * 0.5 + 0.5
-        let articulation = Float(0.32 + 0.68 * syllablePhase) * effectiveLevel
+        // Multi-frequency syllable & phrase cadence that actually closes between syllables and pauses briefly.
+        let syllableCarrier = sin(time * 13.5 + 1.5) * 0.68 + sin(time * 22.0 + 0.4) * 0.32
+        let phraseGate = sin(time * 2.7 + 0.4) * 0.5 + 0.5
+        let openGate = max(0.0, Float(syllableCarrier)) * Float(0.35 + 0.65 * phraseGate)
+
+        // Alternate vowel shapes (open, rounded, spread) rather than a single up-down sine wave.
+        let shapeCycle = sin(time * 5.8 + 0.3)
+        let roundRatio = Float(max(0.0, shapeCycle))
+        let spreadRatio = Float(max(0.0, -shapeCycle))
+
+        let drive = pow(effectiveLevel, 1.2)
+        let jawOpen = min(0.52, drive * openGate * 0.65)
+        let mouthClose = min(0.60, drive * max(0, 0.55 - openGate) * 0.95)
+        let mouthFunnel = min(0.55, drive * openGate * roundRatio * 0.52)
+        let mouthPucker = min(0.45, drive * (1.0 - openGate * 0.6) * roundRatio * 0.38)
+        let mouthStretch = min(0.55, drive * openGate * spreadRatio * 0.52)
 
         return AvatarVisemeFrame(
-            jawOpen: min(1, articulation * 0.85),
-            mouthFunnel: min(1, Float(secondaryPhase) * effectiveLevel * 0.42),
-            mouthPucker: min(1, Float(1.0 - syllablePhase) * effectiveLevel * 0.28),
-            mouthStretch: min(1, Float(syllablePhase) * effectiveLevel * 0.34),
-            mouthSmile: min(1, effectiveLevel * 0.18),
+            jawOpen: jawOpen,
+            mouthFunnel: mouthFunnel,
+            mouthPucker: mouthPucker,
+            mouthStretch: mouthStretch,
+            mouthSmile: min(0.24, drive * 0.16),
+            mouthClose: mouthClose,
             energy: effectiveLevel
         )
     }
