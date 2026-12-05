@@ -60,6 +60,16 @@ struct AvatarManageSheet: View {
                     expressionPreviewSection
                 }
                 profilesSection
+                if isImportingFile {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在导入资源文件…")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(.horizontal, 4)
+                }
                 createProfileSection
             }
             .frame(maxWidth: Theme.Layout.form, alignment: .leading)
@@ -484,16 +494,6 @@ struct AvatarManageSheet: View {
                                     .foregroundStyle(Theme.textTertiary)
                             }
                             .buttonStyle(.plain)
-                        }
-                    }
-
-                    if isImportingFile {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("正在导入资源文件…")
-                                .font(.caption)
-                                .foregroundStyle(Theme.textSecondary)
                         }
                     }
 
