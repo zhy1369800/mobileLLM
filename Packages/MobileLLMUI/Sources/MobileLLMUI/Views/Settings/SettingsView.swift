@@ -23,6 +23,7 @@ struct SettingsView: View {
     @State private var showLocalLogs = false
     @State private var showVoiceCloneSheet = false
     @State private var isAdvancedExpanded = false
+    @State private var isVoiceCallOptionsExpanded = false
     private enum FocusField: Hashable {
         case bargeInKeywords
         case cloudTTSBaseURL
@@ -296,14 +297,6 @@ struct SettingsView: View {
             hairline
             sliderRow("Speech rate", value: $settings.ttsSpeechRate, range: 0.5...2.0, step: 0.1, format: "%.1fx")
             hairline
-            toggleRow(
-                "Voice call subtitles",
-                subtitle: "Show live captions during calls.",
-                isOn: $settings.showVoiceSubtitles
-            )
-            hairline
-            voiceBargeInSettingsRows
-            hairline
             HStack {
                 let isCloudTTSMissingConfig = settings.ttsEngineKind == .cloudOpenAI
                     && (cloudTTSAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -354,6 +347,38 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
                 .disabled(!container.speech.isSpeaking && !canPreviewSelectedVoice)
                 .opacity(!container.speech.isSpeaking && !canPreviewSelectedVoice ? 0.45 : 1.0)
+            }
+            hairline
+            Button {
+                withAnimation(Motion.spring) {
+                    isVoiceCallOptionsExpanded.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("Voice Call & Barge-in")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textTertiary)
+                        .rotationEffect(.degrees(isVoiceCallOptionsExpanded ? 90 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isVoiceCallOptionsExpanded {
+                hairline
+                VStack(alignment: .leading, spacing: Theme.Space.md) {
+                    toggleRow(
+                        "Voice call subtitles",
+                        subtitle: "Show live captions during calls.",
+                        isOn: $settings.showVoiceSubtitles
+                    )
+                    hairline
+                    voiceBargeInSettingsRows
+                }
             }
         }
         .onAppear {
