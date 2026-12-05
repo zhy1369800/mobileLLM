@@ -48,6 +48,14 @@ public final class Builtin3DAvatarEngine: AvatarEngine {
     }
 }
 
+/// Thread-safe bundle of live render-thread callbacks, kept in a `nonisolated` `Sendable` struct so
+/// `@MainActor` SwiftUI view structs do not pass bare function properties across isolation boundaries.
+private struct AvatarSceneSignalProviders: Sendable {
+    let viseme: @Sendable () -> AvatarVisemeFrame
+    let level: @Sendable () -> Float
+    let expression: @Sendable () -> AvatarExpressionRequest?
+}
+
 /// Cross-platform `SCNView` wrapper that advances `AvatarAnimator` at 60fps on SceneKit's render callback
 /// without causing SwiftUI view re-evaluations.
 public struct Avatar3DSceneView: View {
@@ -60,6 +68,7 @@ public struct Avatar3DSceneView: View {
     public let levelProvider: @Sendable () -> Float
     public let expressionProvider: @Sendable () -> AvatarExpressionRequest?
     public let onTap: @MainActor () -> Void
+    private let signalProviders: AvatarSceneSignalProviders
 
     public init(
         modelURL: URL?,
@@ -81,6 +90,11 @@ public struct Avatar3DSceneView: View {
         self.levelProvider = levelProvider
         self.expressionProvider = expressionProvider
         self.onTap = onTap
+        self.signalProviders = AvatarSceneSignalProviders(
+            viseme: visemeProvider,
+            level: levelProvider,
+            expression: expressionProvider
+        )
     }
 
     public var body: some View {
@@ -90,9 +104,7 @@ public struct Avatar3DSceneView: View {
             isPaused: isPaused,
             preferredFPS: preferredFPS,
             hasSpokenSentence: hasSpokenSentence,
-            visemeProvider: visemeProvider,
-            levelProvider: levelProvider,
-            expressionProvider: expressionProvider
+            signalProviders: signalProviders
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -145,16 +157,10 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
     let isPaused: Bool
     let preferredFPS: Int
     let hasSpokenSentence: Bool
-    let visemeProvider: @Sendable () -> AvatarVisemeFrame
-    let levelProvider: @Sendable () -> Float
-    let expressionProvider: @Sendable () -> AvatarExpressionRequest?
+    let signalProviders: AvatarSceneSignalProviders
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
-            visemeProvider: visemeProvider,
-            levelProvider: levelProvider,
-            expressionProvider: expressionProvider
-        )
+        Coordinator(signalProviders: signalProviders)
     }
 
     #if os(iOS)
@@ -242,9 +248,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
 
     final class Coordinator: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
         let snapshotBox = AvatarRenderSnapshotBox()
-        private let visemeProvider: @Sendable () -> AvatarVisemeFrame
-        private let levelProvider: @Sendable () -> Float
-        private let expressionProvider: @Sendable () -> AvatarExpressionRequest?
+        private let signalProviders: AvatarSceneSignalProviders
 
         private let renderLock = NSLock()
         private let animator = AvatarAnimator(initialTime: ProcessInfo.processInfo.systemUptime)
@@ -256,14 +260,8 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
         @MainActor private var loadTask: Task<Void, Never>?
         @MainActor private var wasPaused: Bool = true
 
-        init(
-            visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
-            levelProvider: @escaping @Sendable () -> Float,
-            expressionProvider: @escaping @Sendable () -> AvatarExpressionRequest?
-        ) {
-            self.visemeProvider = visemeProvider
-            self.levelProvider = levelProvider
-            self.expressionProvider = expressionProvider
+        init(signalProviders: AvatarSceneSignalProviders) {
+            self.signalProviders = signalProviders
         }
 
         @MainActor
@@ -371,8 +369,8 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
             guard !state.isPaused else { return }
 
             let now = ProcessInfo.processInfo.systemUptime
-            let level = levelProvider()
-            var viseme = visemeProvider()
+            let level = signalProviders.level()
+            var viseme = signalProviders.viseme()
             if state.voiceState == .speaking, viseme == .silent {
                 if level > 0.02 || state.hasSpokenSentence {
                     viseme = VoiceLipSyncAnalyzer.fallbackViseme(
@@ -382,7 +380,7 @@ private struct AvatarSCNRepresentable: PlatformViewRepresentable {
                     )
                 }
             }
-            let expression = expressionProvider()
+            let expression = signalProviders.expression()
 
             renderLock.lock()
             let dt: TimeInterval

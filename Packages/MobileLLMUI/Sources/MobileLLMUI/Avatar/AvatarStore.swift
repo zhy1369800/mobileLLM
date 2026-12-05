@@ -90,10 +90,10 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
 @MainActor
 @Observable
 public final class AvatarStore {
-    public static let supportedModelExtensions: Set<String> = ["usdz", "scn", "usd"]
-    public static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "m4v"]
-    public static let maxModelBytes: Int64 = 100 * 1024 * 1024
-    public static let maxVideoBytes: Int64 = 50 * 1024 * 1024
+    public nonisolated static let supportedModelExtensions: Set<String> = ["usdz", "scn", "usd"]
+    public nonisolated static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    public nonisolated static let maxModelBytes: Int64 = 100 * 1024 * 1024
+    public nonisolated static let maxVideoBytes: Int64 = 50 * 1024 * 1024
 
     public let directory: URL
     public private(set) var profiles: [AvatarProfile] = [AvatarProfile.builtinDefault]

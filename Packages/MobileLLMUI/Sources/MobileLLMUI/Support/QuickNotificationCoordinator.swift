@@ -79,11 +79,7 @@ public enum QuickNotificationCoordinator {
         #if canImport(UserNotifications)
         do {
             let center = UNUserNotificationCenter.current()
-            var options: UNAuthorizationOptions = [.alert, .sound]
-            if #available(iOS 15.0, *) {
-                options.insert(.timeSensitive)
-            }
-            let granted = try await center.requestAuthorization(options: options)
+            let granted = try await center.requestAuthorization(options: [.alert, .sound])
             if granted {
                 registerCategory()
             }

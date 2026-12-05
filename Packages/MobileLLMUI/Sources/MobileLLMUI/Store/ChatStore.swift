@@ -3057,8 +3057,9 @@ public final class ChatStore {
                         ]
                     )
                 }
+                let storeOwner = self
                 let messages: [Message] = await MainActor.run {
-                    self?.conversations.first(where: { $0.id == conversationID })?.messagesAfterContextClear ?? []
+                    storeOwner?.conversations.first(where: { $0.id == conversationID })?.messagesAfterContextClear ?? []
                 }
                 let resolvedMessages: [Message]
                 if messages.isEmpty, let loaded = await store.load(conversationID) {

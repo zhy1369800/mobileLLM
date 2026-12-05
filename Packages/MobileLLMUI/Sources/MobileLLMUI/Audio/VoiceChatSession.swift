@@ -280,7 +280,7 @@ public final class VoiceChatSession {
             try session.setCategory(
                 .playAndRecord,
                 mode: .videoChat,
-                options: [.defaultToSpeaker, .allowBluetooth]
+                options: [.defaultToSpeaker, .allowBluetoothHFP]
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {

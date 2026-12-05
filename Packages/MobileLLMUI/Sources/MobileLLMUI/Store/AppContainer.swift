@@ -251,9 +251,9 @@ public final class AppContainer {
                               openAICredentials: self.openAICredentials,
                               speech: speechCoordinator)
         self.chat.avatarExpressionExecutor = { [weak avatarCtrl] command in
-            await MainActor.run {
-                guard let avatarCtrl else { return "Error: avatar controller unavailable." }
-                return avatarCtrl.handleToolCommand(command)
+            guard let ctrl = avatarCtrl else { return "Error: avatar controller unavailable." }
+            return await MainActor.run {
+                ctrl.handleToolCommand(command)
             }
         }
         let voiceSession = VoiceChatSession(chat: self.chat, speech: speechCoordinator, settings: settings)

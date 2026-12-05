@@ -88,7 +88,7 @@ public struct PiPFloatingCardView: View {
 /// When enabled, iOS presents a floating window on the home screen displaying live AI thoughts and replies.
 /// When disabled, this coordinator is completely dormant with zero side-effects.
 @MainActor
-public final class PiPCoordinator: NSObject, @preconcurrency AVPictureInPictureControllerDelegate {
+public final class PiPCoordinator: NSObject, AVPictureInPictureControllerDelegate {
     public static let shared = PiPCoordinator()
 
     public private(set) var isSupported: Bool = false
