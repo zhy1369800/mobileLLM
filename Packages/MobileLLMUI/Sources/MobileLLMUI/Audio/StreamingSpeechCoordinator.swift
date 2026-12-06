@@ -194,16 +194,24 @@ public final class StreamingSpeechCoordinator {
         }
     }
 
+    private func shortBreakMinLength(for kind: DrainEngineKind?) -> Int {
+        guard isVoiceCallActive else { return 0 }
+        if kind == .cloudOpenAI {
+            return 10
+        }
+        return externalOutputSink?.prefersClipSyncedEncodedPlayback == true ? 10 : 0
+    }
+
     private func makeSegmenter(for kind: DrainEngineKind?) -> SentenceSegmenter {
+        let shortBreakMin = shortBreakMinLength(for: kind)
         guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
             return SentenceSegmenter(
                 longClauseThreshold: defaultLongClauseThreshold,
                 firstClauseThreshold: nil,
-                minShortBreakLength: 0
+                minShortBreakLength: shortBreakMin
             )
         }
         let limits = steppedBatchLimits(for: kind)
-        let shortBreakMin = (kind == .cloudOpenAI && isVoiceCallActive) ? 10 : 0
         return SentenceSegmenter(
             longClauseThreshold: max(12, limits[1] - 2),
             firstClauseThreshold: limits[0],
@@ -212,16 +220,17 @@ public final class StreamingSpeechCoordinator {
     }
 
     private func applySegmenterThresholds(for kind: DrainEngineKind?) {
+        let shortBreakMin = shortBreakMinLength(for: kind)
         guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
             segmenter.longClauseThreshold = defaultLongClauseThreshold
             segmenter.firstClauseThreshold = nil
-            segmenter.minShortBreakLength = 0
+            segmenter.minShortBreakLength = shortBreakMin
             return
         }
         let limits = steppedBatchLimits(for: kind)
         segmenter.longClauseThreshold = max(12, limits[1] - 2)
         segmenter.firstClauseThreshold = limits[0]
-        segmenter.minShortBreakLength = (kind == .cloudOpenAI && isVoiceCallActive) ? 10 : 0
+        segmenter.minShortBreakLength = shortBreakMin
     }
 
     public func availableVoices() -> [TTSVoiceInfo] {
@@ -481,7 +490,9 @@ public final class StreamingSpeechCoordinator {
                                 batchIndex, nextText.count, waitMs, gapPart, playMs
                             ))
                         }
-                    } else if let prefetchEngine = targetEngine as? any PrefetchableTTSEngine {
+                    } else if let prefetchEngine = targetEngine as? any PrefetchableTTSEngine,
+                              prefetchEngine.supportsPrefetchPlayback
+                    {
                         batchIndex += 1
                         let waitStart = CFAbsoluteTimeGetCurrent()
                         let usedPrefetch: Bool
@@ -713,7 +724,8 @@ public final class StreamingSpeechCoordinator {
               let ctx = activeDrainContext,
               ctx.generation == sessionGeneration,
               ctx.isPlayingCurrent,
-              let prefetchEngine = ctx.engine as? any PrefetchableTTSEngine else {
+              let prefetchEngine = ctx.engine as? any PrefetchableTTSEngine,
+              prefetchEngine.supportsPrefetchPlayback else {
             return
         }
         let nextBatchNumber = ctx.dequeuedBatchCount + 1
@@ -730,7 +742,9 @@ public final class StreamingSpeechCoordinator {
             : baseMinPrefetchChars
         // For stepped neural TTS (Local MLX / Cloud), start prefetching batch #2 as soon as any
         // complete clause/sentence is queued so synthesis overlaps with batch #1 playback.
-        let eagerSecondBatchPrefetch = (ctx.engineKind == .localMLX || ctx.engineKind == .cloudOpenAI) && nextBatchNumber == 2
+        let clipSyncApplePrefetch = ctx.engineKind == .appleSystem
+            && self.externalOutputSink?.prefersClipSyncedEncodedPlayback == true
+        let eagerSecondBatchPrefetch = (ctx.engineKind == .localMLX || ctx.engineKind == .cloudOpenAI || clipSyncApplePrefetch) && nextBatchNumber == 2
         guard isCurrentBatchComplete || eagerSecondBatchPrefetch || queuedCharacterCount() >= minPrefetchChars else {
             return
         }

@@ -7,7 +7,7 @@ import NaturalLanguage
 /// Built-in zero-download TTS engine powered by Apple's `AVSpeechSynthesizer`.
 /// Holds zero model weights in app RAM so local LLM inference memory budgets remain untouched.
 @MainActor
-public final class AppleSystemTTSEngine: TTSEngine {
+public final class AppleSystemTTSEngine: PrefetchableTTSEngine {
     public let id = "apple-system"
     public let displayName = "Apple System Voice"
 
@@ -16,6 +16,9 @@ public final class AppleSystemTTSEngine: TTSEngine {
     public var preservesExternalAudioSession: Bool = false
     public var externalOutputSink: (any VoiceAudioOutputSink)?
     public var preferredBatchCharacterLimit: Int { 180 }
+    public var supportsPrefetchPlayback: Bool {
+        externalOutputSink?.prefersClipSyncedEncodedPlayback == true
+    }
 
     private var synthesizer: AVSpeechSynthesizer?
     private let delegateProxy = DelegateProxy()
@@ -23,6 +26,7 @@ public final class AppleSystemTTSEngine: TTSEngine {
     private var activeUtteranceToken: UInt64?
     private let writeTokenBox = WriteTokenBox()
     private var nextUtteranceToken: UInt64 = 0
+    private var isPlayingEncodedAudio = false
     private var cachedVoices: [TTSVoiceInfo]?
     private var audioSessionActive = false
     nonisolated(unsafe) private var audioObservers: [NSObjectProtocol] = []
@@ -90,6 +94,12 @@ public final class AppleSystemTTSEngine: TTSEngine {
         guard !trimmed.isEmpty else { return }
         try Task.checkCancellation()
 
+        if let sink = externalOutputSink, sink.prefersClipSyncedEncodedPlayback {
+            let wavData = try await synthesize(text: trimmed, voiceID: voiceID, rate: rate)
+            try await play(synthesizedData: wavData)
+            return
+        }
+
         if synthesizer?.isSpeaking == true || activeContinuation != nil {
             stop()
         }
@@ -107,43 +117,6 @@ public final class AppleSystemTTSEngine: TTSEngine {
             isSpeaking = true
             defer { isSpeaking = false }
             let tokenBox = writeTokenBox
-
-            if sink.prefersClipSyncedEncodedPlayback {
-                let accumulator = PCMWAVAccumulator()
-                try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        self.activeUtteranceToken = token
-                        self.activeContinuation = continuation
-                        tokenBox.set(token)
-                        synth.write(utterance) { [weak self] buffer in
-                            guard tokenBox.current() == token else { return }
-                            guard let pcm = buffer as? AVAudioPCMBuffer else { return }
-                            if pcm.frameLength == 0 {
-                                tokenBox.clearIfMatches(token)
-                                Task { @MainActor [weak self] in
-                                    self?.handleUtteranceCompleted(token: token, cancelled: false)
-                                }
-                            } else {
-                                accumulator.append(pcm)
-                            }
-                        }
-                    }
-                    try Task.checkCancellation()
-                    let wavData = accumulator.makeWAVData()
-                    guard !wavData.isEmpty else { return }
-                    self.isSpeaking = true
-                    try await sink.playEncodedAudio(wavData)
-                } onCancel: {
-                    tokenBox.clearIfMatches(token)
-                    accumulator.reset()
-                    sink.stopPlayback()
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeUtteranceToken == token else { return }
-                        self.stop()
-                    }
-                }
-                return
-            }
 
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -191,7 +164,85 @@ public final class AppleSystemTTSEngine: TTSEngine {
         }
     }
 
+    public func synthesize(text: String, voiceID: String?, rate: Double) async throws -> Data {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Data() }
+        try Task.checkCancellation()
+
+        if synthesizer?.isSpeaking == true || activeContinuation != nil {
+            cancelActiveSynthesis()
+        }
+
+        configureAudioSessionIfNeeded()
+        let synth = ensureSynthesizer()
+
+        nextUtteranceToken &+= 1
+        let token = nextUtteranceToken
+        let utterance = TaggedUtterance(string: trimmed, token: token)
+        utterance.rate = Self.mapPlaybackRate(rate)
+        utterance.voice = resolveVoice(for: trimmed, preferredID: voiceID)
+
+        let tokenBox = writeTokenBox
+        let accumulator = PCMWAVAccumulator()
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.activeUtteranceToken = token
+                self.activeContinuation = continuation
+                tokenBox.set(token)
+                synth.write(utterance) { [weak self] buffer in
+                    guard tokenBox.current() == token else { return }
+                    guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+                    if pcm.frameLength == 0 {
+                        tokenBox.clearIfMatches(token)
+                        Task { @MainActor [weak self] in
+                            self?.handleUtteranceCompleted(token: token, cancelled: false)
+                        }
+                    } else {
+                        accumulator.append(pcm)
+                    }
+                }
+            }
+        } onCancel: {
+            tokenBox.clearIfMatches(token)
+            accumulator.reset()
+            Task { @MainActor [weak self] in
+                guard let self, self.activeUtteranceToken == token else { return }
+                self.cancelActiveSynthesis()
+            }
+        }
+
+        try Task.checkCancellation()
+        return accumulator.makeWAVData()
+    }
+
+    public func play(synthesizedData data: Data) async throws {
+        guard !data.isEmpty, let sink = externalOutputSink else { return }
+        try Task.checkCancellation()
+        isPlayingEncodedAudio = true
+        isSpeaking = true
+        defer {
+            isPlayingEncodedAudio = false
+            isSpeaking = false
+        }
+        try await withTaskCancellationHandler {
+            try await sink.playEncodedAudio(data)
+        } onCancel: {
+            sink.stopPlayback()
+        }
+    }
+
+    private func cancelActiveSynthesis() {
+        writeTokenBox.clear()
+        let continuation = activeContinuation
+        activeContinuation = nil
+        activeUtteranceToken = nil
+        synthesizer?.stopSpeaking(at: .immediate)
+        continuation?.resume(throwing: CancellationError())
+    }
+
     public func stop() {
+        isPlayingEncodedAudio = false
         isSpeaking = false
         writeTokenBox.clear()
         let continuation = activeContinuation
@@ -222,7 +273,9 @@ public final class AppleSystemTTSEngine: TTSEngine {
 
     fileprivate func handleUtteranceCompleted(token: UInt64, cancelled: Bool) {
         guard activeUtteranceToken == token else { return }
-        isSpeaking = false
+        if !isPlayingEncodedAudio {
+            isSpeaking = false
+        }
         activeUtteranceToken = nil
         let continuation = activeContinuation
         activeContinuation = nil

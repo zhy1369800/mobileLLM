@@ -123,8 +123,13 @@ public extension TTSEngine {
 /// playback so the next chunk is ready before the current utterance ends.
 @MainActor
 public protocol PrefetchableTTSEngine: TTSEngine {
+    var supportsPrefetchPlayback: Bool { get }
     func synthesize(text: String, voiceID: String?, rate: Double) async throws -> Data
     func play(synthesizedData data: Data) async throws
+}
+
+public extension PrefetchableTTSEngine {
+    var supportsPrefetchPlayback: Bool { true }
 }
 
 /// Optional capability for TTS engines that can stream synthesized audio chunks directly

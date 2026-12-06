@@ -1348,4 +1348,116 @@ final class StreamingSpeechTests: XCTestCase {
         XCTAssertEqual(readInt16LE(monoWAV, at: 48), 300)
         XCTAssertEqual(readInt16LE(monoWAV, at: 50), -400)
     }
+
+    func testAppleSystemTTSEnablesShortBreakMergeAndPrefetchOnlyDuringClipSync() async {
+        final class MockAppleVoiceSink: VoiceAudioOutputSink, @unchecked Sendable {
+            let prefersClipSyncedEncodedPlayback: Bool
+            init(prefersClipSyncedEncodedPlayback: Bool) {
+                self.prefersClipSyncedEncodedPlayback = prefersClipSyncedEncodedPlayback
+            }
+            func enqueuePCMBuffer(_ buffer: AVAudioPCMBuffer) {}
+            func drainEnqueuedPlayback() async throws {}
+            func playEncodedAudio(_ data: Data) async throws {}
+            func stopPlayback() {}
+        }
+
+        @MainActor
+        final class MockSwitchableAppleEngine: PrefetchableTTSEngine {
+            let id = "mock-apple"
+            let displayName = "Mock Apple"
+            private(set) var isSpeaking = false
+            var preservesExternalAudioSession = false
+            var externalOutputSink: (any VoiceAudioOutputSink)?
+            var onExternalInterruption: (@MainActor @Sendable () -> Void)?
+            var preferredBatchCharacterLimit: Int { 180 }
+            var supportsPrefetchPlayback: Bool {
+                externalOutputSink?.prefersClipSyncedEncodedPlayback == true
+            }
+
+            private(set) var spokenSegments: [String] = []
+            private(set) var synthesizedSegments: [String] = []
+            private(set) var playedSegments: [String] = []
+
+            func availableVoices() -> [TTSVoiceInfo] { [] }
+
+            func speak(text: String, voiceID: String?, rate: Double) async throws {
+                spokenSegments.append(text)
+            }
+
+            func synthesize(text: String, voiceID: String?, rate: Double) async throws -> Data {
+                synthesizedSegments.append(text)
+                return Data(text.utf8)
+            }
+
+            func play(synthesizedData data: Data) async throws {
+                playedSegments.append(String(decoding: data, as: UTF8.self))
+            }
+
+            func stop() {}
+        }
+
+        @MainActor
+        final class PayloadRecorder {
+            var payloads: [Data] = []
+        }
+
+        // 1. Remote clip-sync active: short `!` and `:\n` merge into batch #1, and batch #2 prefetches eagerly.
+        let syncSettings = makeSettings(autoSpeak: true)
+        syncSettings.ttsEngineKind = .appleSystem
+        let syncApple = MockSwitchableAppleEngine()
+        let syncCoordinator = StreamingSpeechCoordinator(
+            engine: syncApple,
+            settings: syncSettings
+        )
+        syncCoordinator.isVoiceCallActive = true
+        syncCoordinator.externalOutputSink = MockAppleVoiceSink(prefersClipSyncedEncodedPlayback: true)
+
+        let recorder = PayloadRecorder()
+        syncCoordinator.onPrefetchedAudioReady = { data in
+            recorder.payloads.append(data)
+        }
+
+        let s1 = "嘿！真相：\n这一段专门用来验证短感叹号与冒号换行不会提前切分停顿，并且长度刚好足够让下一段进入后台预合成与提前上传队列，避免每段播完都等待很久才继续。"
+        let s2 = "第二段内容用来保证两段总字数超过一百字上限，确保调度器在播放第一段时触发预合成。"
+        let expectedS1 = "嘿！真相： 这一段专门用来验证短感叹号与冒号换行不会提前切分停顿，并且长度刚好足够让下一段进入后台预合成与提前上传队列，避免每段播完都等待很久才继续。"
+
+        let syncMsgID = UUID()
+        syncCoordinator.resetForNewTurn(messageID: syncMsgID)
+        syncCoordinator.feed(delta: s1, messageID: syncMsgID)
+        syncCoordinator.feed(delta: s2, messageID: syncMsgID)
+        syncCoordinator.finish(messageID: syncMsgID)
+
+        for _ in 0..<40 where syncCoordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(syncApple.spokenSegments.isEmpty)
+        XCTAssertEqual(syncApple.synthesizedSegments, [expectedS1, s2])
+        XCTAssertEqual(syncApple.playedSegments, [expectedS1, s2])
+        XCTAssertEqual(recorder.payloads, [Data(s2.utf8)])
+
+        // 2. Non-clip-sync voice call: Apple TTS keeps original short-break splitting & native speak() path.
+        let normalSettings = makeSettings(autoSpeak: true)
+        normalSettings.ttsEngineKind = .appleSystem
+        let normalApple = MockSwitchableAppleEngine()
+        let normalCoordinator = StreamingSpeechCoordinator(
+            engine: normalApple,
+            settings: normalSettings
+        )
+        normalCoordinator.isVoiceCallActive = true
+        normalCoordinator.externalOutputSink = MockAppleVoiceSink(prefersClipSyncedEncodedPlayback: false)
+
+        let normalMsgID = UUID()
+        normalCoordinator.resetForNewTurn(messageID: normalMsgID)
+        normalCoordinator.feed(delta: "嘿！你好。", messageID: normalMsgID)
+        normalCoordinator.finish(messageID: normalMsgID)
+
+        for _ in 0..<30 where normalCoordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(normalApple.synthesizedSegments.isEmpty)
+        XCTAssertTrue(normalApple.playedSegments.isEmpty)
+        XCTAssertEqual(normalApple.spokenSegments, ["嘿！", "你好。"])
+    }
 }
