@@ -1,16 +1,28 @@
 # SPDX-License-Identifier: MIT
 
+import asyncio
 import base64
 import io
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.websockets import WebSocketDisconnect
 
-from server import MockAvatarBackend, SessionState, create_app, effective_render_interval, verify_bearer_token
+from server import (
+    DittoStreamBackend,
+    MockAvatarBackend,
+    SessionState,
+    create_app,
+    effective_render_interval,
+    verify_bearer_token,
+)
 
 
 class DittoAvatarServerTests(unittest.TestCase):
@@ -108,6 +120,71 @@ class DittoAvatarServerTests(unittest.TestCase):
         state.expression = None
         state.voice_state = "speaking"
         self.assertAlmostEqual(effective_render_interval(state, now=10.0), 1.0 / 25.0)
+
+    def test_ditto_stream_backend_setup_passes_online_overlap_and_warmup(self) -> None:
+        class _DummyWriter:
+            def close(self) -> None:
+                pass
+
+        class _FakeStreamSDK:
+            last_instance = None
+
+            def __init__(self, cfg_pkl: str, data_root: str) -> None:
+                self.cfg_pkl = cfg_pkl
+                self.data_root = data_root
+                self.setup_kwargs: dict = {}
+                self.run_chunks: list[tuple[int, tuple[int, int, int]]] = []
+                self.writer = _DummyWriter()
+                self.worker_exception = None
+                self.closed = False
+                _FakeStreamSDK.last_instance = self
+
+            def setup(self, source_path: str, output_path: str, **kwargs) -> None:
+                self.setup_kwargs = dict(kwargs)
+
+            def run_chunk(self, audio_chunk: np.ndarray, chunksize: tuple[int, int, int] = (3, 5, 2)) -> None:
+                self.run_chunks.append((int(audio_chunk.shape[0]), tuple(chunksize)))
+
+            def close(self) -> None:
+                self.closed = True
+
+        backend = DittoStreamBackend.__new__(DittoStreamBackend)
+        backend.ditto_repo = Path(".")
+        backend.cfg_pkl = Path("cfg.pkl")
+        backend.data_root = Path("data")
+        backend.default_source = None
+        backend.sampling_timesteps = 10
+        backend._sdk_cls = _FakeStreamSDK
+
+        state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
+
+        async def _exercise() -> None:
+            await backend.prepare_session(state)
+            sdk = _FakeStreamSDK.last_instance
+            self.assertIsNotNone(sdk)
+            assert sdk is not None
+            self.assertTrue(sdk.setup_kwargs.get("online_mode"))
+            self.assertEqual(sdk.setup_kwargs.get("overlap_v2"), 70)
+            self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 10)
+            self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2)), (6480, (3, 5, 2))])
+
+            sdk.writer(np.zeros((64, 64, 3), dtype=np.uint8), fmt="rgb")
+            sink = getattr(state, "_ditto_sink")
+            self.assertEqual(sink.rendered_count, 1)
+
+            frame = await backend.render_next_frame(state, None)
+            self.assertEqual(frame[:2], b"\xff\xd8")
+
+            sdk.worker_exception = ValueError("boom")
+            with self.assertRaises(RuntimeError):
+                await backend.render_next_frame(state, None)
+
+            await backend.close_session(state)
+            self.assertTrue(sdk.closed)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):
+                asyncio.run(_exercise())
 
 
 if __name__ == "__main__":

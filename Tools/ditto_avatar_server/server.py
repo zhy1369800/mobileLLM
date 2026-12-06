@@ -162,11 +162,13 @@ class _MemoryFrameSink:
 
     def __init__(self, max_frames: int = 48) -> None:
         self.frames: queue.Queue[bytes] = queue.Queue(maxsize=max_frames)
+        self.rendered_count: int = 0
 
     def __call__(self, img_rgb: np.ndarray, fmt: str = "rgb") -> None:
         buf = io.BytesIO()
         Image.fromarray(img_rgb).save(buf, format="JPEG", quality=85)
         jpeg_bytes = buf.getvalue()
+        self.rendered_count += 1
         if self.frames.full():
             with contextlib.suppress(queue.Empty):
                 self.frames.get_nowait()
@@ -195,6 +197,8 @@ class DittoStreamBackend(AvatarRenderBackend):
     CHUNKSIZE = (3, 5, 2)
     WINDOW_SAMPLES = sum(CHUNKSIZE) * 640 + 80  # 6480 samples (~405ms @ 16kHz)
     STEP_SAMPLES = CHUNKSIZE[1] * 640          # 3200 samples (200ms stride)
+    ONLINE_OVERLAP_V2 = 70                     # valid_clip_len = 80 - 70 = 10 frames (0.4s)
+    WARMUP_CHUNKS = 2                          # 2 chunks (10 frames) to initialize d0
 
     def __init__(
         self,
@@ -247,6 +251,7 @@ class DittoStreamBackend(AvatarRenderBackend):
                 str(source_path),
                 output_stub,
                 online_mode=True,
+                overlap_v2=self.ONLINE_OVERLAP_V2,
                 sampling_timesteps=self.sampling_timesteps,
             )
 
@@ -259,8 +264,10 @@ class DittoStreamBackend(AvatarRenderBackend):
 
             sink = _MemoryFrameSink()
             sdk.writer = sink
-            # Warm up first motion chunk so audio2motion initializes `d0` before first spoken word.
-            sdk.run_chunk(np.zeros((self.WINDOW_SAMPLES,), dtype=np.float32), chunksize=self.CHUNKSIZE)
+            # Warm up motion chunks so audio2motion initializes `d0` before first spoken word.
+            warmup_window = np.zeros((self.WINDOW_SAMPLES,), dtype=np.float32)
+            for _ in range(self.WARMUP_CHUNKS):
+                sdk.run_chunk(warmup_window, chunksize=self.CHUNKSIZE)
 
             fallback_jpeg = b""
             with Image.open(source_path) as img:
@@ -274,7 +281,13 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_sink", sink)
         setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
         setattr(state, "_ditto_last_jpeg", fallback_jpeg)
-        logger.info("[Ditto] StreamSDK ready (window=%d step=%d)", self.WINDOW_SAMPLES, self.STEP_SAMPLES)
+        logger.info(
+            "[Ditto] StreamSDK ready (window=%d step=%d overlap_v2=%d steps=%d)",
+            self.WINDOW_SAMPLES,
+            self.STEP_SAMPLES,
+            self.ONLINE_OVERLAP_V2,
+            self.sampling_timesteps,
+        )
 
     async def on_interrupt(self, state: SessionState) -> None:
         state.audio_level = 0.0
@@ -287,14 +300,28 @@ class DittoStreamBackend(AvatarRenderBackend):
         sdk = getattr(state, "_ditto_sdk", None)
         if sdk is not None:
             setattr(state, "_ditto_sdk", None)
-            with contextlib.suppress(Exception):
+            worker_exc = getattr(sdk, "worker_exception", None)
+            if worker_exc is not None:
+                logger.warning("[Ditto] worker exception before close: %s", worker_exc)
+            try:
                 await asyncio.to_thread(sdk.close)
+            except Exception as exc:
+                logger.warning("[Ditto] close error: %s", exc)
+
+    @staticmethod
+    def _raise_if_worker_failed(sdk: Any) -> None:
+        worker_exc = getattr(sdk, "worker_exception", None)
+        if worker_exc is not None:
+            logger.error("[Ditto] worker exception: %s", worker_exc)
+            raise RuntimeError(f"Ditto 后台渲染线程异常: {worker_exc}")
 
     async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
         sdk = getattr(state, "_ditto_sdk", None)
         sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
         if sdk is None or sink is None:
             raise RuntimeError("Ditto StreamSDK 尚未初始化。")
+
+        self._raise_if_worker_failed(sdk)
 
         audio_buf: np.ndarray = getattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
         if pcm_chunk:
@@ -313,8 +340,19 @@ class DittoStreamBackend(AvatarRenderBackend):
             audio_buf = await asyncio.to_thread(_feed_windows, audio_buf)
         setattr(state, "_ditto_audio_buf", audio_buf)
 
+        self._raise_if_worker_failed(sdk)
+
         frame_jpeg = sink.pop_latest_or_next()
         if frame_jpeg:
+            sent_frames = int(getattr(state, "_ditto_sent_frames", 0)) + 1
+            setattr(state, "_ditto_sent_frames", sent_frames)
+            if sent_frames == 1 or sent_frames % 25 == 0:
+                logger.info(
+                    "[Ditto] rendered_frames=%d sent=%d queued=%d",
+                    sink.rendered_count,
+                    sent_frames,
+                    sink.frames.qsize(),
+                )
             setattr(state, "_ditto_last_jpeg", frame_jpeg)
             return frame_jpeg
 
