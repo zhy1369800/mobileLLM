@@ -14,7 +14,7 @@ Google Colab 每次分配新虚拟机时都会清空 `/content/` 目录与临时
 #@title 🚀 1. 一键安装 Ditto 依赖与权重（新会话跑一次）
 import os
 
-!pip -q install -U fastapi uvicorn wsproto pillow numpy filetype mediapipe polygraphy huggingface_hub
+!pip -q install -U fastapi uvicorn wsproto pillow numpy filetype mediapipe polygraphy huggingface_hub onnxruntime-gpu
 !pip -q install "cuda-python==12.8.0"
 
 if not os.path.exists("/content/ditto-talkinghead"):
@@ -127,7 +127,7 @@ print("\n🌐 本次手机填写的地址:", urls[-1] if urls else "暂未获取
 
 1. **安装依赖与镜像下载权重**（无需 `cloudflared` 和 Google Drive）：
    ```bash
-   pip install -U fastapi uvicorn wsproto pillow numpy filetype mediapipe polygraphy huggingface_hub
+   pip install -U fastapi uvicorn wsproto pillow numpy filetype mediapipe polygraphy huggingface_hub onnxruntime-gpu
    pip install "cuda-python==12.8.0"
 
    git clone https://github.com/antgroup/ditto-talkinghead.git
