@@ -118,3 +118,39 @@ print("\n🌐 本次手机填写的地址:", urls[-1] if urls else "暂未获取
 #@title 📋 3. 查看最新服务日志
 !tail -n 45 /content/server.log
 ```
+
+---
+
+## 四、国内 TensorRT 8 GPU 服务器部署参考（25 fps 满血版）
+
+如果迁移到国内带 **TensorRT 8 + CUDA 11/12** 环境的云服务器（如 AutoDL、阿里云、腾讯云的 L4 / 3090 / 4090），[server.py](./server.py) 无需修改，只需做以下调整即可解锁 **25 fps 满速高清**：
+
+1. **安装依赖与镜像下载权重**（无需 `cloudflared` 和 Google Drive）：
+   ```bash
+   pip install -U fastapi uvicorn wsproto pillow numpy filetype mediapipe polygraphy huggingface_hub
+   pip install "cuda-python==12.8.0"
+
+   git clone https://github.com/antgroup/ditto-talkinghead.git
+   export HF_ENDPOINT=https://hf-mirror.com
+   hf download digital-avatar/ditto-talkinghead --local-dir ./ditto-talkinghead/checkpoints
+   ```
+
+2. **使用 TensorRT 配置与满血参数启动**：
+   ```bash
+   python -u server.py \
+     --host 0.0.0.0 \
+     --port 8765 \
+     --mode ditto \
+     --token my-secret-token \
+     --sampling-timesteps 10 \
+     --overlap-v2 70 \
+     --render-stride 1 \
+     --jpeg-max-size 512 \
+     --jpeg-quality 80 \
+     --ditto-repo ./ditto-talkinghead \
+     --cfg-pkl ./ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl \
+     --data-root ./ditto-talkinghead/checkpoints/ditto_trt_Ampere_Plus
+   ```
+   - **L4 / 30系 / 40系（Ampere+）**：直接复用权重包自带的 `ditto_trt_Ampere_Plus`；
+   - **T4 等老架构显卡**：需先在目标机器运行 `ditto-talkinghead/scripts/cvt_onnx_to_trt.py` 转换出本地 TensorRT engine；
+   - **公网接入**：直接用服务器公网 IP（`http://<IP>:8765`）或 Nginx 反代配置 `wss://` 域名，在 App「数字人管理」填入即可。
