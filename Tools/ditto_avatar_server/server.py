@@ -497,7 +497,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         render_stride: int = 2,
         jpeg_max_size: int = 448,
         jpeg_quality: int = 68,
-        lip_sync_lead_ms: int = 120,
+        lip_sync_lead_ms: int = 200,
     ) -> None:
         self.ditto_repo = ditto_repo
         self.cfg_pkl = cfg_pkl
@@ -1419,7 +1419,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--render-stride", type=int, default=2, help="Render every Nth frame on GPU (2 = 12.5fps real-time)")
     parser.add_argument("--jpeg-max-size", type=int, default=448, help="Max edge px for streamed JPEG frames (Ditto mode)")
     parser.add_argument("--jpeg-quality", type=int, default=68, help="JPEG quality 45-95 for streamed frames (Ditto mode)")
-    parser.add_argument("--lip-sync-lead-ms", type=int, default=120, help="Advance lip motion by N ms (0-400, 40ms step) to cancel pipeline/UI lag")
+    parser.add_argument("--lip-sync-lead-ms", type=int, default=200, help="Advance lip motion by N ms (0-400, 40ms step) to cancel pipeline/UI lag")
     return parser.parse_args()
 
 
