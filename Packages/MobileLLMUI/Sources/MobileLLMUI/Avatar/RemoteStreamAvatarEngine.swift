@@ -844,6 +844,7 @@ public final class RemoteStreamAvatarClient {
 
     public private(set) var connectionState: ConnectionState = .idle
     public private(set) var currentFrame: CGImage?
+    public private(set) var liveFrameOpacity: Double = 0.0
     public private(set) var fallbackPortrait: CGImage?
 
     @ObservationIgnored private let transport = RemoteSocketTransportBox()
@@ -941,7 +942,7 @@ public final class RemoteStreamAvatarClient {
         let image = selection.image
         Task { @MainActor [weak self] in
             guard let self, self.transport.isConnectedAndReady else { return }
-            self.currentFrame = image
+            self.displayLiveFrame(image)
         }
     }
 
@@ -976,7 +977,7 @@ public final class RemoteStreamAvatarClient {
             portraitLoadTask?.cancel()
             portraitLoadTask = nil
             cachedPortraitURL = portraitURL
-            currentFrame = nil
+            clearLiveFrameImmediately()
             portraitLoadGeneration &+= 1
 
             if let portraitURL {
@@ -1041,7 +1042,7 @@ public final class RemoteStreamAvatarClient {
 
         if configuredEndpointKey != endpointKey || activeTask == nil {
             if configuredEndpointKey != endpointKey {
-                currentFrame = nil
+                clearLiveFrameImmediately()
             }
             configuredEndpointKey = endpointKey
             reconnectAttempt = 0
@@ -1072,14 +1073,32 @@ public final class RemoteStreamAvatarClient {
         pollExpression(ctx.expression)
     }
 
+    private func displayLiveFrame(_ image: CGImage) {
+        idleResetTask?.cancel()
+        idleResetTask = nil
+        currentFrame = image
+        if liveFrameOpacity < 1.0 {
+            withAnimation(.easeOut(duration: 0.14)) {
+                liveFrameOpacity = 1.0
+            }
+        }
+    }
+
+    private func clearLiveFrameImmediately() {
+        idleResetTask?.cancel()
+        idleResetTask = nil
+        liveFrameOpacity = 0.0
+        currentFrame = nil
+    }
+
     private func scheduleIdlePortraitReset() {
         idleResetTask?.cancel()
         idleResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(180))
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self else { return }
             guard self.lastSentVoiceState != .speaking, self.fallbackPortrait != nil else { return }
-            withAnimation(.easeOut(duration: 0.22)) {
-                self.currentFrame = nil
+            withAnimation(.easeInOut(duration: 0.42)) {
+                self.liveFrameOpacity = 0.0
             }
         }
     }
@@ -1109,7 +1128,7 @@ public final class RemoteStreamAvatarClient {
         clipStore.clearAll()
         presentedClipStateBox.reset()
         if clearFrame {
-            currentFrame = nil
+            clearLiveFrameImmediately()
         }
         connectionState = state
     }
@@ -1189,7 +1208,7 @@ public final class RemoteStreamAvatarClient {
                         }
                     } else if let decoded = await Self.decodeCGImage(from: frameBytes) {
                         guard connectionGeneration == generation else { return }
-                        currentFrame = decoded
+                        displayLiveFrame(decoded)
                     }
                 case .string(let text):
                     handleServerText(text, task: task)
@@ -1451,8 +1470,8 @@ private struct RemoteAvatarStageView: View {
     let context: AvatarStageRenderContext
     let fallbackAPIKeyProvider: @MainActor () -> String
 
-    private var activeImage: CGImage? {
-        client.currentFrame ?? client.fallbackPortrait
+    private var hasVisualPortrait: Bool {
+        client.fallbackPortrait != nil || client.currentFrame != nil
     }
 
     private var resolvedAPIKey: String {
@@ -1460,16 +1479,29 @@ private struct RemoteAvatarStageView: View {
         return fromContext.isEmpty ? fallbackAPIKeyProvider() : fromContext
     }
 
+    @ViewBuilder
+    private func stageImageLayer(_ image: CGImage) -> some View {
+        Color.clear
+            .overlay(alignment: .top) {
+                Image(decorative: image, scale: 1.0)
+                    .resizable()
+                    .scaledToFill()
+            }
+            .clipped()
+    }
+
     var body: some View {
         ZStack {
-            if let cgImage = activeImage {
-                Color.clear
-                    .overlay(alignment: .top) {
-                        Image(decorative: cgImage, scale: 1.0)
-                            .resizable()
-                            .scaledToFill()
+            if hasVisualPortrait {
+                ZStack {
+                    if let fallback = client.fallbackPortrait {
+                        stageImageLayer(fallback)
                     }
-                    .clipped()
+                    if let live = client.currentFrame {
+                        stageImageLayer(live)
+                            .opacity(client.liveFrameOpacity)
+                    }
+                }
             } else {
                 VStack(spacing: Theme.Space.sm) {
                     Image(systemName: AvatarEngineKind.remoteStream.systemImage)
@@ -1515,7 +1547,7 @@ private struct RemoteAvatarStageView: View {
                 .padding(.top, context.topSafeAreaInset)
             }
 
-            if case .error(let reason) = client.connectionState, activeImage != nil {
+            if case .error(let reason) = client.connectionState, hasVisualPortrait {
                 VStack {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")

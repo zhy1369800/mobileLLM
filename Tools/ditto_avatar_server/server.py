@@ -428,6 +428,8 @@ class DittoStreamBackend(AvatarRenderBackend):
     STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
     CLIP_CLOSE_MOUTH_PAD_SAMPLES = 3200        # Append 0.20s silence so mouth closes smoothly at clip end
     EXPRESSION_PREVIEW_HOLD_SECONDS = 1.2
+    EXPRESSION_RESET_BLEND_STEPS = 4
+    EXPRESSION_RESET_BLEND_INTERVAL = 0.045
 
     # Official Ditto condition_handler 8-dim emo indices:
     # ['Angry', 'Disgust', 'Fear', 'Happy', 'Neutral', 'Sad', 'Surprise', 'Contempt']
@@ -460,6 +462,35 @@ class DittoStreamBackend(AvatarRenderBackend):
         target_vec = cls._softmax_emo(indices)
         blended = (1.0 - alpha) * neutral_vec + alpha * target_vec
         return blended.reshape(1, 8).astype(np.float32)
+
+    @staticmethod
+    def _blend_jpeg_transition(
+        src_jpeg: bytes,
+        dst_jpeg: bytes,
+        steps: int = 4,
+        quality: int = 68,
+    ) -> list[bytes]:
+        if not dst_jpeg:
+            return []
+        if not src_jpeg or steps <= 1:
+            return [dst_jpeg]
+        try:
+            with Image.open(io.BytesIO(src_jpeg)) as src_im, Image.open(io.BytesIO(dst_jpeg)) as dst_im:
+                src_rgb = src_im.convert("RGB")
+                dst_rgb = dst_im.convert("RGB")
+                if src_rgb.size != dst_rgb.size:
+                    src_rgb = src_rgb.resize(dst_rgb.size, Image.Resampling.BILINEAR)
+                frames: list[bytes] = []
+                for step in range(1, steps):
+                    alpha = float(step) / float(steps)
+                    mixed = Image.blend(src_rgb, dst_rgb, alpha)
+                    buf = io.BytesIO()
+                    mixed.save(buf, format="JPEG", quality=quality, optimize=False)
+                    frames.append(buf.getvalue())
+                frames.append(dst_jpeg)
+                return frames
+        except Exception:
+            return [dst_jpeg]
 
     @staticmethod
     def _snapshot_expression_defaults(sdk: Any) -> dict[str, Any]:
@@ -1203,6 +1234,7 @@ class DittoStreamBackend(AvatarRenderBackend):
 
         out_fps = 25.0 / float(self.render_stride)
         completed_preview = False
+        last_preview_jpeg = b""
         async with clip_lock:
             if is_cancelled() or state.voice_state == "speaking":
                 return
@@ -1280,6 +1312,7 @@ class DittoStreamBackend(AvatarRenderBackend):
                                 break
                     last_emit_at = time.monotonic()
                     await on_preview_frame(jpeg_bytes)
+                    last_preview_jpeg = jpeg_bytes
                     sent_frames += 1
                     received += 1
                 await feed_task
@@ -1314,7 +1347,18 @@ class DittoStreamBackend(AvatarRenderBackend):
                         return
                     await asyncio.sleep(min(0.05, max(0.005, hold_deadline - time.monotonic())))
                 if not is_cancelled() and state.voice_state != "speaking" and not clip_lock.locked():
-                    await on_preview_frame(fallback_jpeg)
+                    transition_frames = self._blend_jpeg_transition(
+                        last_preview_jpeg,
+                        fallback_jpeg,
+                        steps=self.EXPRESSION_RESET_BLEND_STEPS,
+                        quality=self.jpeg_quality,
+                    )
+                    for idx, frame_jpeg in enumerate(transition_frames):
+                        if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
+                            return
+                        await on_preview_frame(frame_jpeg)
+                        if idx + 1 < len(transition_frames):
+                            await asyncio.sleep(self.EXPRESSION_RESET_BLEND_INTERVAL)
 
 
 def effective_render_interval(state: SessionState, now: float) -> float:

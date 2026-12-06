@@ -669,7 +669,7 @@ class DittoAvatarServerTests(unittest.TestCase):
             sdk.chunk_counter = 0
 
             # 2. Idle wink triggers Happy emo, low left eye_open, head roll/pitch (+ = tilt up),
-            # emits 10 preview frames, then returns to closed-mouth fallback JPEG after hold.
+            # emits 10 preview frames, then 4 blended transition frames back to fallback JPEG.
             state.voice_state = "listening"
             state.expression = "wink"
             state.expression_intensity = 1.0
@@ -680,9 +680,13 @@ class DittoAvatarServerTests(unittest.TestCase):
                 preview_frames.append(jpeg_bytes)
 
             await backend.on_expression_change(state, lambda: False, _on_preview)
-            self.assertEqual(len(preview_frames), 11)
+            self.assertEqual(len(preview_frames), 14)
             self.assertTrue(all(frame[:2] == b"\xff\xd8" for frame in preview_frames))
             self.assertEqual(preview_frames[-1], getattr(state, "_ditto_last_jpeg", b""))
+            blended = DittoStreamBackend._blend_jpeg_transition(preview_frames[9], preview_frames[-1], steps=4, quality=68)
+            self.assertEqual(len(blended), 4)
+            self.assertTrue(all(frame[:2] == b"\xff\xd8" for frame in blended))
+            self.assertEqual(blended[-1], preview_frames[-1])
             self.assertGreater(float(sdk.condition_handler.emo_seq[0, 3]), 0.9)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 0]), 0.05, places=4)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 1]), 0.85, places=4)
@@ -748,8 +752,10 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(sdk.motion_stitch.overall_ctrl_info, {"delta_pitch": 2})
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}), mock.patch.object(
-                DittoStreamBackend, "EXPRESSION_PREVIEW_HOLD_SECONDS", 0.02
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": tmpdir}),
+                mock.patch.object(DittoStreamBackend, "EXPRESSION_PREVIEW_HOLD_SECONDS", 0.01),
+                mock.patch.object(DittoStreamBackend, "EXPRESSION_RESET_BLEND_INTERVAL", 0.005),
             ):
                 asyncio.run(_exercise())
 
