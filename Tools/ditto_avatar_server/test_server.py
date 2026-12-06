@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -198,7 +199,7 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(len(sdk.run_chunks), 5)
             self.assertEqual(sdk.run_chunks[-1], (6480, (3, 5, 2)))
 
-            # 3. _StrideQueueProxy keeps every Nth frame and preserves None sentinel.
+            # 3. _StrideQueueProxy keeps every Nth frame, respects skip_head, and preserves None sentinel.
             raw_q: queue.Queue = queue.Queue()
             stride_q = _StrideQueueProxy(raw_q, stride=2)
             for idx in range(6):
@@ -207,6 +208,28 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(stride_q.skipped_count, 3)
             self.assertEqual(raw_q.qsize(), 4)
             self.assertEqual([raw_q.get_nowait() for _ in range(4)], ["item_0", "item_2", "item_4", None])
+
+            stride_3_q: queue.Queue = queue.Queue()
+            proxy_3 = _StrideQueueProxy(stride_3_q, stride=3)
+            proxy_3.reset_phase(skip_head=3)
+            for idx in range(11):
+                proxy_3.put(f"f_{idx}")
+            proxy_3.put(None)
+            self.assertEqual(
+                [stride_3_q.get_nowait() for _ in range(stride_3_q.qsize())],
+                ["f_3", "f_6", "f_9", None],
+            )
+
+            stride_1_q: queue.Queue = queue.Queue()
+            proxy_1 = _StrideQueueProxy(stride_1_q, stride=1)
+            proxy_1.reset_phase(skip_head=2)
+            for idx in range(5):
+                proxy_1.put(f"s1_{idx}")
+            proxy_1.put(None)
+            self.assertEqual(
+                [stride_1_q.get_nowait() for _ in range(stride_1_q.qsize())],
+                ["s1_2", "s1_3", "s1_4", None],
+            )
 
             # 4. Pushing 16 warp frames (8 kept after stride-2) caps queue at 6, and oversized frames resize <= 512px.
             for idx in range(16):
@@ -431,6 +454,98 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertTrue(sdk.audio2motion_queue.empty())
             self.assertEqual(total_2, 6)
             self.assertEqual([item[0] for item in emitted_after_cancel], [0, 1, 2, 3, 4, 5])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):
+                asyncio.run(_exercise())
+
+    def test_ditto_clip_render_with_lip_sync_lead(self) -> None:
+        class _RecordingQueue(queue.Queue):
+            def __init__(self) -> None:
+                super().__init__()
+                self.kept_items: list[Any] = []
+
+            def put(self, item: Any, *args: Any, **kwargs: Any) -> None:
+                self.kept_items.append(item)
+                super().put(item, *args, **kwargs)
+
+        class _LeadFakeStreamSDK:
+            last_instance = None
+
+            def __init__(self, cfg_pkl: str, data_root: str) -> None:
+                self.audio2motion_queue: queue.Queue = queue.Queue()
+                self.motion_stitch_queue: queue.Queue = queue.Queue()
+                self.warp_f3d_queue = _RecordingQueue()
+                self.decode_f3d_queue: queue.Queue = queue.Queue()
+                self.worker_exception = None
+                self.chunk_counter = 0
+                self.raw_frame_idx = 0
+                _LeadFakeStreamSDK.last_instance = self
+
+            def setup(self, source_path: str, output_path: str, **kwargs) -> None:
+                pass
+
+            def run_chunk(self, audio_chunk: np.ndarray, chunksize: tuple[int, int, int] = (3, 5, 2)) -> None:
+                self.chunk_counter += 1
+                if self.chunk_counter % 2 == 0:
+                    for _ in range(10):
+                        self.warp_f3d_queue.put(f"raw_{self.raw_frame_idx}")
+                        self.raw_frame_idx += 1
+                    while not self.warp_f3d_queue.empty():
+                        _ = self.warp_f3d_queue.get_nowait()
+                        self.writer(np.full((64, 64, 3), 128, dtype=np.uint8), fmt="rgb")
+
+            def close(self) -> None:
+                pass
+
+        backend = DittoStreamBackend.__new__(DittoStreamBackend)
+        backend.ditto_repo = Path(".")
+        backend.cfg_pkl = Path("cfg.pkl")
+        backend.data_root = Path("data")
+        backend.default_source = None
+        backend.sampling_timesteps = 8
+        backend.overlap_v2 = 70
+        backend.render_stride = 2
+        backend.jpeg_max_size = 448
+        backend.jpeg_quality = 68
+        backend.lip_sync_lead_ms = 120
+        backend.lip_sync_lead_frames = 3
+        backend._sdk_cls = _LeadFakeStreamSDK
+
+        state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
+        wav_bytes = self._make_wav_bytes(duration_sec=0.28, sample_rate=16000)  # 7 raw + 5 close-mouth = 12 frames
+
+        async def _exercise() -> None:
+            await backend.prepare_session(state)
+            sdk = _LeadFakeStreamSDK.last_instance
+            assert sdk is not None
+            sink = getattr(state, "_ditto_sink")
+            inner_q = sdk.warp_f3d_queue._inner
+            inner_q.kept_items.clear()
+            sdk.chunk_counter = 0
+            sdk.raw_frame_idx = 0
+
+            emitted: list[tuple[int, float, bytes]] = []
+
+            async def _on_frame(idx: int, fps: float, jpeg_bytes: bytes) -> None:
+                emitted.append((idx, fps, jpeg_bytes))
+
+            total, out_fps = await backend.render_clip(
+                state=state,
+                clip_id="clip_lead_120",
+                audio_bytes=wav_bytes,
+                audio_format="wav",
+                is_cancelled=lambda: False,
+                on_frame=_on_frame,
+            )
+            # 12 raw frames + 3 lead frames = 15 input -> padded to 20; skip_head=3, stride=2 => raw_3,5,...,19 (9 sink frames).
+            # expected_emit_frames = ceil(12/2) = 6.
+            self.assertEqual(total, 6)
+            self.assertAlmostEqual(out_fps, 12.5)
+            self.assertEqual([item[0] for item in emitted], [0, 1, 2, 3, 4, 5])
+            self.assertEqual(inner_q.kept_items[:4], ["raw_3", "raw_5", "raw_7", "raw_9"])
+            self.assertEqual(len(inner_q.kept_items), 9)
+            self.assertIsNone(sink.pop_exact_next())
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):

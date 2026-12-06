@@ -66,11 +66,12 @@ elif os.path.exists(local_ckpt) and not os.path.exists(drive_ckpt):
   --port 8765 \
   --mode ditto \
   --token my-secret-token \
-  --sampling-timesteps 6 \
+  --sampling-timesteps 5 \
   --overlap-v2 65 \
-  --render-stride 2 \
-  --jpeg-max-size 400 \
-  --jpeg-quality 62 \
+  --render-stride 3 \
+  --jpeg-max-size 360 \
+  --jpeg-quality 60 \
+  --lip-sync-lead-ms 120 \
   --ditto-repo /content/ditto-talkinghead \
   --cfg-pkl /content/ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_pytorch.pkl \
   --data-root /content/ditto-talkinghead/checkpoints/ditto_pytorch \
@@ -92,21 +93,22 @@ print("\n🌐 本次手机填写的地址:", urls[-1] if urls else "暂未获取
 
 | 显卡型号 | 推荐参数组合 | 目标帧率 |
 | :--- | :--- | :--- |
-| **L4 (24GB)** | `--sampling-timesteps 6 --overlap-v2 65 --render-stride 2 --jpeg-max-size 400 --jpeg-quality 62` | **12.5 fps** |
-| **T4 (16GB)** | `--sampling-timesteps 4 --overlap-v2 65 --render-stride 3 --jpeg-max-size 360 --jpeg-quality 60` | **8.3 fps**（防止算力不足卡顿） |
+| **L4 (24GB)** | `--sampling-timesteps 5 --overlap-v2 65 --render-stride 3 --jpeg-max-size 360 --jpeg-quality 60 --lip-sync-lead-ms 120` | **8.3 fps**（跨国隧道实测稳定不堵车） |
+| **T4 (16GB)** | `--sampling-timesteps 4 --overlap-v2 65 --render-stride 3 --jpeg-max-size 360 --jpeg-quality 60 --lip-sync-lead-ms 120` | **8.3 fps**（防止算力不足卡顿） |
 
-> 如果平时经常在 Colab 抽到 T4，可直接把单元格 2 写成 T4 那组参数，L4 也能无缝通用。
+> 如果平时经常在 Colab 抽到 T4，可直接把单元格 2 写成 T4 那组参数，L4 也能无缝通用；若国内直连带宽充裕且仅用 L4，可将 `--render-stride` 调回 `2`（12.5 fps）。
 
 ### 常用参数说明
 
 | 参数 | 当前推荐值 | 说明 |
 | :--- | :--- | :--- |
 | `--token` | `my-secret-token` | Bearer 鉴权密钥，需与 App「数字人管理」一致 |
-| `--sampling-timesteps` | `6` | 扩散步数（`4~10`，越小越快，画质略降） |
+| `--sampling-timesteps` | `5` | 扩散步数（`4~10`，越小越快，画质略降） |
 | `--overlap-v2` | `65` | 在线滑动窗口重叠帧（`65` 对应每批 15 帧，`70` 对应每批 10 帧） |
-| `--render-stride` | `2` | 渲染抽帧步长（`2` = 12.5 fps，`3` = 8.3 fps，带宽吃紧时可改 `3`） |
-| `--jpeg-max-size` | `400` | 下发图片长边像素上限（`360~512`） |
-| `--jpeg-quality` | `62` | 下发 JPEG 压缩质量（`55~72`，跨国隧道建议 `55~65`） |
+| `--render-stride` | `3` | 渲染抽帧步长（`2` = 12.5 fps，`3` = 8.3 fps，跨国隧道推荐 `3`） |
+| `--jpeg-max-size` | `360` | 下发图片长边像素上限（`360~512`） |
+| `--jpeg-quality` | `60` | 下发 JPEG 压缩质量（`55~72`，跨国隧道建议 `55~65`） |
+| `--lip-sync-lead-ms` | `120` | 嘴型相位提前量（`0~400` ms，按 40ms 步进，抵消管道/UI 滞后；觉得嘴型还慢就改 `160`/`200`，略超前则改 `80`） |
 
 > 每次 `cloudflared` 重启会分配新的 `https://xxxx.trycloudflare.com` 临时域名，需在 App「数字人管理 → 远端服务地址」同步更新后点一次「测试连接」。
 

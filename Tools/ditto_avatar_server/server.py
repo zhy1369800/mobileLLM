@@ -382,6 +382,7 @@ class _StrideQueueProxy:
         self._inner = inner_queue
         self.stride = max(1, int(stride))
         self._seen = 0
+        self._skip_head = 0
         self.skipped_count = 0
 
     def put(self, item: Any, *args: Any, **kwargs: Any) -> None:
@@ -390,13 +391,14 @@ class _StrideQueueProxy:
             return
         idx = self._seen
         self._seen += 1
-        if idx % self.stride != 0:
+        if idx < self._skip_head or (idx - self._skip_head) % self.stride != 0:
             self.skipped_count += 1
             return
         self._inner.put(item, *args, **kwargs)
 
-    def reset_phase(self) -> None:
+    def reset_phase(self, skip_head: int = 0) -> None:
         self._seen = 0
+        self._skip_head = max(0, int(skip_head))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -495,6 +497,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         render_stride: int = 2,
         jpeg_max_size: int = 448,
         jpeg_quality: int = 68,
+        lip_sync_lead_ms: int = 120,
     ) -> None:
         self.ditto_repo = ditto_repo
         self.cfg_pkl = cfg_pkl
@@ -505,6 +508,8 @@ class DittoStreamBackend(AvatarRenderBackend):
         self.render_stride = max(1, min(int(render_stride), 4))
         self.jpeg_max_size = max(256, min(int(jpeg_max_size), 1024))
         self.jpeg_quality = max(45, min(int(jpeg_quality), 95))
+        self.lip_sync_lead_ms = max(0, min(int(lip_sync_lead_ms), 400))
+        self.lip_sync_lead_frames = int(round(self.lip_sync_lead_ms / 40.0))
         self._sdk_cls: Any = None
         self._load_sdk_class()
 
@@ -642,7 +647,8 @@ class DittoStreamBackend(AvatarRenderBackend):
                 if hasattr(sdk, "tmp_output_path") and os.path.exists(sdk.tmp_output_path):
                     os.remove(sdk.tmp_output_path)
 
-            if self.render_stride > 1 and getattr(sdk, "warp_f3d_queue", None) is not None:
+            lead_frames = int(getattr(self, "lip_sync_lead_frames", 0))
+            if (self.render_stride > 1 or lead_frames > 0) and getattr(sdk, "warp_f3d_queue", None) is not None:
                 sdk.warp_f3d_queue = _StrideQueueProxy(sdk.warp_f3d_queue, stride=self.render_stride)
 
             sink = _MemoryFrameSink(
@@ -689,13 +695,15 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_clip_mode", False)
         setattr(state, "_ditto_needs_quiet_drain", False)
         logger.info(
-            "[Ditto] StreamSDK ready (overlap_v2=%d steps=%d stride=%d fp16=%s jpeg=%dpx@q%d)",
+            "[Ditto] StreamSDK ready (overlap_v2=%d steps=%d stride=%d fp16=%s jpeg=%dpx@q%d lead_ms=%d(%df))",
             self.overlap_v2,
             self.sampling_timesteps,
             self.render_stride,
             fp16_enabled,
             self.jpeg_max_size,
             self.jpeg_quality,
+            int(getattr(self, "lip_sync_lead_ms", 0)),
+            int(getattr(self, "lip_sync_lead_frames", 0)),
         )
 
     async def on_interrupt(self, state: SessionState) -> None:
@@ -909,9 +917,11 @@ class DittoStreamBackend(AvatarRenderBackend):
                     [samples, np.zeros((self.CLIP_CLOSE_MOUTH_PAD_SAMPLES,), dtype=np.float32)]
                 )
 
+            lead_frames = int(getattr(self, "lip_sync_lead_frames", 0))
             raw_frames = max(1, int(round(float(samples.size) / 640.0)))
             valid_clip_len = max(5, 80 - self.overlap_v2)
-            padded_frames = ((raw_frames + valid_clip_len - 1) // valid_clip_len) * valid_clip_len
+            total_input_frames = raw_frames + lead_frames
+            padded_frames = ((total_input_frames + valid_clip_len - 1) // valid_clip_len) * valid_clip_len
             num_chunks = max(1, padded_frames // 5)
             chunks_per_batch = max(1, valid_clip_len // 5)
 
@@ -926,10 +936,18 @@ class DittoStreamBackend(AvatarRenderBackend):
             sink.clear()
             warp_q = getattr(sdk, "warp_f3d_queue", None)
             if hasattr(warp_q, "reset_phase"):
-                warp_q.reset_phase()
+                warp_q.reset_phase(skip_head=lead_frames)
 
-            expected_emit_frames = (raw_frames + self.render_stride - 1) // self.render_stride
-            expected_total_sink_frames = (padded_frames + self.render_stride - 1) // self.render_stride
+            rem_total_frames = max(0, padded_frames - lead_frames)
+            expected_total_sink_frames = (
+                (rem_total_frames + self.render_stride - 1) // self.render_stride
+                if rem_total_frames > 0
+                else 0
+            )
+            expected_emit_frames = min(
+                expected_total_sink_frames,
+                (raw_frames + self.render_stride - 1) // self.render_stride,
+            )
 
             def _feed_batches() -> None:
                 for batch_start in range(0, num_chunks, chunks_per_batch):
@@ -1401,6 +1419,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--render-stride", type=int, default=2, help="Render every Nth frame on GPU (2 = 12.5fps real-time)")
     parser.add_argument("--jpeg-max-size", type=int, default=448, help="Max edge px for streamed JPEG frames (Ditto mode)")
     parser.add_argument("--jpeg-quality", type=int, default=68, help="JPEG quality 45-95 for streamed frames (Ditto mode)")
+    parser.add_argument("--lip-sync-lead-ms", type=int, default=120, help="Advance lip motion by N ms (0-400, 40ms step) to cancel pipeline/UI lag")
     return parser.parse_args()
 
 
@@ -1436,6 +1455,7 @@ def main() -> None:
             render_stride=args.render_stride,
             jpeg_max_size=args.jpeg_max_size,
             jpeg_quality=args.jpeg_quality,
+            lip_sync_lead_ms=args.lip_sync_lead_ms,
         )
 
     ws_backend = select_ws_backend()
