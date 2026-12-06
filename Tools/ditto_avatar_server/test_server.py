@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.websockets import WebSocketDisconnect
 
-from server import MockAvatarBackend, create_app, verify_bearer_token
+from server import MockAvatarBackend, SessionState, create_app, effective_render_interval, verify_bearer_token
 
 
 class DittoAvatarServerTests(unittest.TestCase):
@@ -91,6 +91,23 @@ class DittoAvatarServerTests(unittest.TestCase):
             ws.send_bytes(pcm)
             next_frame = ws.receive_bytes()
             self.assertEqual(next_frame[:2], b"\xff\xd8")
+
+    def test_effective_render_interval_throttles_thinking_and_idle(self) -> None:
+        state = SessionState(fps=25, voice_state="thinking")
+        self.assertAlmostEqual(effective_render_interval(state, now=10.0), 0.5)
+
+        state.voice_state = "idle"
+        self.assertAlmostEqual(effective_render_interval(state, now=10.0), 0.5)
+
+        # Active micro-expression restores full frame rate
+        state.expression = "wink"
+        state.expression_until = 12.0
+        self.assertAlmostEqual(effective_render_interval(state, now=10.0), 1.0 / 25.0)
+
+        # Speaking state always runs at full frame rate
+        state.expression = None
+        state.voice_state = "speaking"
+        self.assertAlmostEqual(effective_render_interval(state, now=10.0), 1.0 / 25.0)
 
 
 if __name__ == "__main__":

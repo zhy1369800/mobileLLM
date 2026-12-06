@@ -151,6 +151,10 @@ final class RemoteStreamAvatarTests: XCTestCase {
         XCTAssertEqual(container.remoteAvatarAPIKey(), "my-bearer-token")
         XCTAssertEqual(container.remoteAvatarCredentialRevision, initialRevision + 1)
 
+        // Saving the same token again is idempotent and should not bump revision
+        container.saveRemoteAvatarAPIKey("my-bearer-token")
+        XCTAssertEqual(container.remoteAvatarCredentialRevision, initialRevision + 1)
+
         container.saveRemoteAvatarAPIKey("   ")
         XCTAssertEqual(container.remoteAvatarAPIKey(), "")
         XCTAssertEqual(container.remoteAvatarCredentialRevision, initialRevision + 2)

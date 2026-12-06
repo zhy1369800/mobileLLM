@@ -228,6 +228,15 @@ class DittoStreamBackend(AvatarRenderBackend):
         return buf.getvalue()
 
 
+def effective_render_interval(state: SessionState, now: float) -> float:
+    """Throttles background frame pushes to 2 fps while thinking/idle with no active audio or expression."""
+    base_interval = 1.0 / max(10, min(state.fps, 30))
+    has_active_expression = bool(state.expression and now <= state.expression_until)
+    if state.voice_state in ("thinking", "idle") and not has_active_expression and state.pcm_queue.empty():
+        return 0.5
+    return base_interval
+
+
 def decode_portrait_base64(raw_b64: Optional[str]) -> Optional[Image.Image]:
     if not raw_b64:
         return None
@@ -269,7 +278,7 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
         async def render_loop() -> None:
             nonlocal prepared
             while True:
-                interval = 1.0 / max(10, min(state.fps, 30))
+                interval = effective_render_interval(state, time.monotonic())
                 chunk: Optional[bytes] = None
                 try:
                     chunk = await asyncio.wait_for(state.pcm_queue.get(), timeout=interval)

@@ -520,6 +520,7 @@ public final class AppContainer {
     /// Persists or clears the remote digital human API token in the Keychain.
     public func saveRemoteAvatarAPIKey(_ key: String) {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != remoteAvatarAPIKey() else { return }
         if trimmed.isEmpty {
             try? openAICredentials.deleteAPIKey(serviceID: AppSettings.remoteAvatarKeychainServiceID)
         } else {

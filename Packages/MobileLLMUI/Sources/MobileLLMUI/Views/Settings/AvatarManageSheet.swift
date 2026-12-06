@@ -26,6 +26,7 @@ struct AvatarManageSheet: View {
     @State private var isTestingHealth = false
     @State private var healthStatusText: String?
     @State private var healthStatusIsOK = false
+    @FocusState private var isRemoteTokenFocused: Bool
 
     @State private var activeImporterTarget: ImporterTarget?
     @State private var showFileImporter = false
@@ -100,7 +101,10 @@ struct AvatarManageSheet: View {
         #endif
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("完成") { dismiss() }
+                Button("完成") {
+                    commitRemoteTokenIfNeeded()
+                    dismiss()
+                }
             }
         }
         .fileImporter(
@@ -125,6 +129,7 @@ struct AvatarManageSheet: View {
             }
         }
         .onDisappear {
+            commitRemoteTokenIfNeeded()
             importTask?.cancel()
             importTask = nil
             cleanupStagedModel()
@@ -219,15 +224,23 @@ struct AvatarManageSheet: View {
                                 .textInputAutocapitalization(.never)
                                 #endif
                                 .autocorrectionDisabled()
-                                .onChange(of: remoteTokenDraft) { _, newValue in
-                                    container.saveRemoteAvatarAPIKey(newValue)
+                                .focused($isRemoteTokenFocused)
+                                .onSubmit {
+                                    commitRemoteTokenIfNeeded()
+                                }
+                                .onChange(of: isRemoteTokenFocused) { _, focused in
+                                    if !focused {
+                                        commitRemoteTokenIfNeeded()
+                                    }
+                                }
+                                .onChange(of: remoteTokenDraft) { _, _ in
                                     healthStatusText = nil
                                 }
 
                             if !remoteTokenDraft.isEmpty {
                                 Button {
                                     remoteTokenDraft = ""
-                                    container.saveRemoteAvatarAPIKey("")
+                                    commitRemoteTokenIfNeeded()
                                     healthStatusText = nil
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
@@ -777,10 +790,15 @@ struct AvatarManageSheet: View {
         }
     }
 
+    private func commitRemoteTokenIfNeeded() {
+        guard hasLoadedRemoteToken else { return }
+        container.saveRemoteAvatarAPIKey(remoteTokenDraft)
+    }
+
     private func runRemoteHealthCheck() {
         let baseURL = settings.remoteAvatarBaseURL
         let token = remoteTokenDraft
-        container.saveRemoteAvatarAPIKey(token)
+        commitRemoteTokenIfNeeded()
         isTestingHealth = true
         healthStatusText = nil
         Task { @MainActor in
