@@ -16,6 +16,7 @@ import contextlib
 import hmac
 import io
 import json
+import logging
 import os
 import sys
 import time
@@ -27,6 +28,9 @@ import numpy as np
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import JSONResponse
 from PIL import Image, ImageDraw, ImageEnhance
+from starlette.websockets import WebSocketState
+
+logger = logging.getLogger("uvicorn.error")
 
 
 def verify_bearer_token(expected_token: str, authorization: Optional[str]) -> bool:
@@ -276,29 +280,61 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
         state = SessionState()
         prepared = False
         sender_task: Optional[asyncio.Task[None]] = None
+        send_lock = asyncio.Lock()
+        closed_event = asyncio.Event()
+        audio_chunks_received = 0
+        audio_bytes_received = 0
+
+        async def safe_send_text(text_payload: str) -> None:
+            if closed_event.is_set() or websocket.client_state != WebSocketState.CONNECTED:
+                return
+            async with send_lock:
+                if closed_event.is_set() or websocket.client_state != WebSocketState.CONNECTED:
+                    return
+                await websocket.send_text(text_payload)
+
+        async def safe_send_bytes(byte_payload: bytes) -> bool:
+            if closed_event.is_set() or websocket.client_state != WebSocketState.CONNECTED:
+                return False
+            async with send_lock:
+                if closed_event.is_set() or websocket.client_state != WebSocketState.CONNECTED:
+                    return False
+                await websocket.send_bytes(byte_payload)
+                return True
 
         async def render_loop() -> None:
             nonlocal prepared
-            while True:
-                interval = effective_render_interval(state, time.monotonic())
-                chunk: Optional[bytes] = None
-                try:
-                    chunk = await asyncio.wait_for(state.pcm_queue.get(), timeout=interval)
-                except asyncio.TimeoutError:
-                    chunk = None
+            try:
+                while not closed_event.is_set():
+                    interval = effective_render_interval(state, time.monotonic())
+                    chunk: Optional[bytes] = None
+                    try:
+                        chunk = await asyncio.wait_for(state.pcm_queue.get(), timeout=interval)
+                    except asyncio.TimeoutError:
+                        chunk = None
 
-                if not prepared:
-                    await backend.prepare_session(state)
-                    prepared = True
+                    if closed_event.is_set():
+                        break
 
-                jpeg_bytes = await backend.render_next_frame(state, chunk)
-                if jpeg_bytes:
-                    await websocket.send_bytes(jpeg_bytes)
+                    if not prepared:
+                        await backend.prepare_session(state)
+                        prepared = True
+
+                    jpeg_bytes = await backend.render_next_frame(state, chunk)
+                    if jpeg_bytes:
+                        sent = await safe_send_bytes(jpeg_bytes)
+                        if not sent:
+                            break
+            except asyncio.CancelledError:
+                raise
+            except (WebSocketDisconnect, RuntimeError, ConnectionResetError, AssertionError):
+                closed_event.set()
 
         try:
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
+                    closed_event.set()
                     break
 
                 if "text" in message and message["text"] is not None:
@@ -309,50 +345,85 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                         state.fps = int(payload.get("fps") or 25)
                         state.sample_rate = int(payload.get("sample_rate") or 16000)
                         portrait_b64 = payload.get("portrait_jpeg_base64")
+                        has_portrait = False
                         if portrait_b64:
                             try:
                                 state.portrait_image = decode_portrait_base64(portrait_b64)
+                                has_portrait = state.portrait_image is not None
                             except Exception:
                                 pass
                         await backend.prepare_session(state)
                         prepared = True
-                        await websocket.send_text(json.dumps({"type": "ready", "backend": backend.name}))
+                        logger.info(
+                            "[AvatarWS] hello model=%s fps=%d sample_rate=%d portrait=%s",
+                            state.model_id,
+                            state.fps,
+                            state.sample_rate,
+                            has_portrait,
+                        )
+                        await safe_send_text(json.dumps({"type": "ready", "backend": backend.name}))
                         if sender_task is None:
                             sender_task = asyncio.create_task(render_loop())
                     elif msg_type == "state":
                         state.voice_state = str(payload.get("state") or "idle")
+                        logger.info("[AvatarWS] state -> %s", state.voice_state)
                     elif msg_type == "expression":
                         state.expression = payload.get("name")
                         state.expression_intensity = float(payload.get("intensity") or 0.8)
                         duration = float(payload.get("duration") or 3.0)
                         state.expression_until = time.monotonic() + max(0.2, duration)
+                        logger.info(
+                            "[AvatarWS] expression=%s intensity=%.2f duration=%.1fs",
+                            state.expression,
+                            state.expression_intensity,
+                            duration,
+                        )
                     elif msg_type == "interrupt":
+                        dropped = 0
                         while not state.pcm_queue.empty():
                             try:
                                 state.pcm_queue.get_nowait()
+                                dropped += 1
                             except asyncio.QueueEmpty:
                                 break
                         await backend.on_interrupt(state)
+                        logger.info("[AvatarWS] interrupt (dropped_pcm_chunks=%d)", dropped)
 
                 elif "bytes" in message and message["bytes"] is not None:
                     pcm_bytes = message["bytes"]
                     if not pcm_bytes:
                         continue
+                    audio_chunks_received += 1
+                    audio_bytes_received += len(pcm_bytes)
+                    if audio_chunks_received == 1 or audio_chunks_received % 25 == 0:
+                        logger.info(
+                            "[AvatarWS] audio chunks=%d total_kb=%.1f",
+                            audio_chunks_received,
+                            audio_bytes_received / 1024.0,
+                        )
                     if state.pcm_queue.full():
                         with contextlib.suppress(asyncio.QueueEmpty):
                             state.pcm_queue.get_nowait()
                     await state.pcm_queue.put(pcm_bytes)
 
         except WebSocketDisconnect:
-            pass
+            closed_event.set()
         except Exception as exc:
+            closed_event.set()
+            logger.warning("[AvatarWS] session error: %s", exc)
             with contextlib.suppress(Exception):
-                await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
+                await safe_send_text(json.dumps({"type": "error", "message": str(exc)}))
         finally:
+            closed_event.set()
             if sender_task is not None:
                 sender_task.cancel()
                 with contextlib.suppress(BaseException):
                     await sender_task
+            logger.info(
+                "[AvatarWS] closed (audio_chunks=%d total_kb=%.1f)",
+                audio_chunks_received,
+                audio_bytes_received / 1024.0,
+            )
 
     return app
 
