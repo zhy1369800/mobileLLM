@@ -18,8 +18,11 @@ struct VoiceAvatarStageView: View {
     let isVisible: Bool
     let isSceneActive: Bool
     var topSafeAreaInset: CGFloat = 0
+    var showControls: Bool = true
     let onTapStage: () -> Void
     let onOpenManager: () -> Void
+    var onToggleControls: (() -> Void)? = nil
+    var onControlInteraction: (() -> Void)? = nil
 
     private var session: VoiceChatSession { container.voiceChat }
     private var controller: AvatarController { container.avatarController }
@@ -73,6 +76,8 @@ struct VoiceAvatarStageView: View {
                     .frame(height: topSafeAreaInset + 20)
                     Spacer()
                 }
+                .opacity(showControls ? 1 : 0)
+                .animation(.easeInOut(duration: 0.25), value: showControls)
                 .allowsHitTesting(false)
             }
 
@@ -98,11 +103,30 @@ struct VoiceAvatarStageView: View {
                     engineFallbackBadge
                 }
                 Spacer()
-                floatingControlRail
+                if showControls {
+                    floatingControlRail
+                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+                } else if let onToggleControls {
+                    Button {
+                        onToggleControls()
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .frame(width: 28, height: 28)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(0.62)
+                    .accessibilityLabel("Show avatar controls")
+                    .transition(.opacity)
+                }
             }
             .padding(.horizontal, Theme.Space.lg)
-            .padding(.top, topSafeAreaInset + Theme.Space.sm)
+            .padding(.top, showControls ? (topSafeAreaInset + Theme.Space.sm) : (max(topSafeAreaInset, 12) + 4))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .animation(.easeInOut(duration: 0.24), value: showControls)
 
             // Bottom-center character name & live activity capsule (isolated so speech transcripts do not re-render 3D stage)
             VStack(spacing: 6) {
@@ -197,6 +221,7 @@ struct VoiceAvatarStageView: View {
     private var floatingControlRail: some View {
         VStack(spacing: 10) {
             Button {
+                onControlInteraction?()
                 if session.isActive {
                     session.stop()
                 } else if container.chat.hasModel {
@@ -215,6 +240,7 @@ struct VoiceAvatarStageView: View {
             .accessibilityLabel(session.isActive ? "End voice call" : "Start voice call")
 
             Button {
+                onControlInteraction?()
                 onTapStage()
             } label: {
                 Image(systemName: stageSecondaryIcon)
@@ -229,6 +255,7 @@ struct VoiceAvatarStageView: View {
             Menu {
                 ForEach(AvatarExpression.allCases) { expression in
                     Button {
+                        onControlInteraction?()
                         controller.triggerExpression(expression)
                     } label: {
                         Label(expression.displayName, systemImage: expression.systemImage)
@@ -244,6 +271,7 @@ struct VoiceAvatarStageView: View {
             .accessibilityLabel("Trigger avatar expression")
 
             Button {
+                onControlInteraction?()
                 onOpenManager()
             } label: {
                 Image(systemName: "person.crop.rectangle.stack")

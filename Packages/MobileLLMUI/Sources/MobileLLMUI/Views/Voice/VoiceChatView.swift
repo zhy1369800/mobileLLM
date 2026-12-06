@@ -30,6 +30,22 @@ public struct VoiceChatView: View {
     @State private var subtitleViewportHeight: CGFloat = 0
     @State private var didCopySubtitle = false
     @State private var copyResetTask: Task<Void, Never>? = nil
+    @State private var showAvatarControls = true
+    @State private var avatarControlsHideTask: Task<Void, Never>? = nil
+
+    private var hasPresentedSheet: Bool {
+        showModelSwitcher
+            || showToolPicker
+            || showToolsSheet
+            || showSkillPicker
+            || showSkillsManage
+            || showBargeInSettings
+            || showAvatarManager
+    }
+
+    private var isAvatarControlsVisible: Bool {
+        container.settings.avatarPresentationMode != .avatar || hasPresentedSheet || showAvatarControls
+    }
 
     public init(container: AppContainer, onOpenModels: @escaping () -> Void) {
         self.container = container
@@ -88,6 +104,8 @@ public struct VoiceChatView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(isImmersiveRemoteStage ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(isAvatarMode && !isAvatarControlsVisible ? .hidden : .visible, for: .navigationBar)
+        .animation(.easeInOut(duration: 0.25), value: isAvatarControlsVisible)
         .toolbar(.hidden, for: .tabBar)
         #endif
         .toolbar {
@@ -127,12 +145,41 @@ public struct VoiceChatView: View {
         .onAppear {
             isVisible = true
             session.isScreenVisible = true
+            if container.settings.avatarPresentationMode == .avatar {
+                scheduleAvatarControlsAutoHide(after: session.isActive ? 1.0 : 3.0)
+            }
         }
         .onDisappear {
             isVisible = false
             session.isScreenVisible = false
             copyResetTask?.cancel()
             copyResetTask = nil
+            avatarControlsHideTask?.cancel()
+            avatarControlsHideTask = nil
+            showAvatarControls = true
+        }
+        .onChange(of: session.isActive) { _, active in
+            guard container.settings.avatarPresentationMode == .avatar else { return }
+            if active {
+                hideAvatarControls()
+            }
+        }
+        .onChange(of: container.settings.avatarPresentationMode) { _, mode in
+            if mode == .avatar {
+                revealAvatarControls(autoHideAfter: 3.0)
+            } else {
+                avatarControlsHideTask?.cancel()
+                avatarControlsHideTask = nil
+                showAvatarControls = true
+            }
+        }
+        .onChange(of: hasPresentedSheet) { _, presented in
+            if presented {
+                avatarControlsHideTask?.cancel()
+                avatarControlsHideTask = nil
+            } else if container.settings.avatarPresentationMode == .avatar {
+                scheduleAvatarControlsAutoHide(after: 3.5)
+            }
         }
         .sheet(isPresented: $showModelSwitcher) {
             ModelSwitcherSheet(container: container, onOpenModels: onOpenModels)
@@ -1031,8 +1078,19 @@ public struct VoiceChatView: View {
                     isVisible: isVisible,
                     isSceneActive: scenePhase == .active,
                     topSafeAreaInset: topInset,
-                    onTapStage: handleOrbTap,
-                    onOpenManager: { showAvatarManager = true }
+                    showControls: isAvatarControlsVisible,
+                    onTapStage: handleAvatarStageTap,
+                    onOpenManager: { showAvatarManager = true },
+                    onToggleControls: {
+                        if showAvatarControls {
+                            hideAvatarControls()
+                        } else {
+                            revealAvatarControls()
+                        }
+                    },
+                    onControlInteraction: {
+                        revealAvatarControls()
+                    }
                 )
                 .frame(height: stageVisibleHeight + topInset)
                 .clipped()
@@ -1087,6 +1145,54 @@ public struct VoiceChatView: View {
             }
         case .listening:
             break
+        }
+    }
+
+    private func handleAvatarStageTap() {
+        switch session.state {
+        case .speaking, .thinking:
+            session.interruptAndListen()
+        case .idle, .denied, .unavailable:
+            handleOrbTap()
+        case .listening:
+            if showAvatarControls {
+                hideAvatarControls()
+            } else {
+                revealAvatarControls()
+            }
+        }
+    }
+
+    private func scheduleAvatarControlsAutoHide(after seconds: Double = 3.5) {
+        avatarControlsHideTask?.cancel()
+        guard container.settings.avatarPresentationMode == .avatar, !hasPresentedSheet else {
+            avatarControlsHideTask = nil
+            return
+        }
+        avatarControlsHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled,
+                  container.settings.avatarPresentationMode == .avatar,
+                  !hasPresentedSheet
+            else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showAvatarControls = false
+            }
+        }
+    }
+
+    private func revealAvatarControls(autoHideAfter seconds: Double = 4.0) {
+        withAnimation(.easeInOut(duration: 0.24)) {
+            showAvatarControls = true
+        }
+        scheduleAvatarControlsAutoHide(after: seconds)
+    }
+
+    private func hideAvatarControls() {
+        avatarControlsHideTask?.cancel()
+        avatarControlsHideTask = nil
+        withAnimation(.easeInOut(duration: 0.24)) {
+            showAvatarControls = false
         }
     }
 }
