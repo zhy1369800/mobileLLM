@@ -1043,8 +1043,12 @@ public struct VoiceChatView: View {
                         .padding(.top, Theme.Space.xs)
                 }
 
-                VoiceAvatarChatFeedView(chat: chat, session: session)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VoiceAvatarChatFeedView(
+                    chat: chat,
+                    session: session,
+                    floatingStyle: isImmersive
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if let agentRuns = container.agentRuns, let activeID = chat.activeID {
                     AgentDockedBar(store: agentRuns, conversationID: activeID)
@@ -1090,6 +1094,7 @@ public struct VoiceChatView: View {
 private struct VoiceAvatarChatFeedView: View {
     let chat: ChatStore
     let session: VoiceChatSession
+    var floatingStyle: Bool = false
 
     var body: some View {
         let history = (chat.activeConversation?.messagesAfterContextClear ?? []).filter { msg in
@@ -1106,7 +1111,7 @@ private struct VoiceAvatarChatFeedView: View {
 
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: Theme.Space.sm) {
+                LazyVStack(alignment: .leading, spacing: floatingStyle ? Theme.Space.xs : Theme.Space.sm) {
                     if history.isEmpty && !showLiveAssistant && !showLiveUser {
                         VStack(spacing: Theme.Space.xs) {
                             Text("数字人视频通话已就绪")
@@ -1124,7 +1129,8 @@ private struct VoiceAvatarChatFeedView: View {
                             VoiceAvatarChatBubble(
                                 isUser: msg.role == .user,
                                 text: msg.answer,
-                                isLive: false
+                                isLive: false,
+                                floatingStyle: floatingStyle
                             )
                             .id(msg.id)
                         }
@@ -1133,7 +1139,8 @@ private struct VoiceAvatarChatFeedView: View {
                             VoiceAvatarChatBubble(
                                 isUser: false,
                                 text: streamingAnswer.isEmpty ? "正在组织语言…" : streamingAnswer,
-                                isLive: true
+                                isLive: true,
+                                floatingStyle: floatingStyle
                             )
                             .id("avatar-live-assistant")
                         }
@@ -1142,7 +1149,8 @@ private struct VoiceAvatarChatFeedView: View {
                             VoiceAvatarChatBubble(
                                 isUser: true,
                                 text: liveUser,
-                                isLive: true
+                                isLive: true,
+                                floatingStyle: floatingStyle
                             )
                             .id("avatar-live-user")
                         }
@@ -1156,6 +1164,21 @@ private struct VoiceAvatarChatFeedView: View {
                 .padding(.vertical, Theme.Space.sm)
             }
             .scrollIndicators(.hidden)
+            .mask {
+                if floatingStyle {
+                    VStack(spacing: 0) {
+                        LinearGradient(
+                            colors: [.clear, .black],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 18)
+                        Color.black
+                    }
+                } else {
+                    Color.black
+                }
+            }
             .onChange(of: history.count) { _, _ in
                 withAnimation(Motion.canvas) {
                     proxy.scrollTo("avatar-feed-bottom", anchor: .bottom)
@@ -1223,29 +1246,57 @@ private struct VoiceAvatarChatBubble: View {
     let isUser: Bool
     let text: String
     let isLive: Bool
+    var floatingStyle: Bool = false
 
     var body: some View {
-        HStack {
-            if isUser { Spacer(minLength: 48) }
+        if floatingStyle {
+            HStack {
+                if isUser { Spacer(minLength: 48) }
 
+                renderedText
+                    .font(.subheadline.weight(isUser ? .medium : .regular))
+                    .foregroundStyle(isUser ? Theme.accent : Theme.textPrimary)
+                    .lineSpacing(3)
+                    .multilineTextAlignment(isUser ? .trailing : .leading)
+                    .padding(.vertical, 3)
+
+                if !isUser { Spacer(minLength: 48) }
+            }
+        } else {
+            HStack {
+                if isUser { Spacer(minLength: 48) }
+
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        isUser ? Theme.accentSoft : Theme.surface,
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+                            .strokeBorder(
+                                isLive ? Theme.accent.opacity(0.35) : Theme.hairline,
+                                lineWidth: 1
+                            )
+                    )
+
+                if !isUser { Spacer(minLength: 48) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var renderedText: some View {
+        if let attributed = try? AttributedString(
+            markdown: text,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            Text(attributed)
+        } else {
             Text(text)
-                .font(.subheadline)
-                .foregroundStyle(Theme.textPrimary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    isUser ? Theme.accentSoft : Theme.surface,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
-                        .strokeBorder(
-                            isLive ? Theme.accent.opacity(0.35) : Theme.hairline,
-                            lineWidth: 1
-                        )
-                )
-
-            if !isUser { Spacer(minLength: 48) }
         }
     }
 }
