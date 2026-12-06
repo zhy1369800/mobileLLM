@@ -497,7 +497,16 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
         return true
     }
 
+    private static func isBucketReadyToPlay(_ bucket: ClipBucket) -> Bool {
+        if bucket.isCancelled { return false }
+        if bucket.isComplete { return !bucket.frames.isEmpty }
+        let effectiveFPS = bucket.fps > 0 ? bucket.fps : 12.5
+        let prebufferCount = max(6, Int(ceil(effectiveFPS * 1.2)))
+        return bucket.frames[0] != nil && bucket.frames.count >= prebufferCount
+    }
+
     public func storeFrame(clipID: String, index: Int, fps: Double, image: CGImage) {
+        var waitersToResume: [CheckedContinuation<Bool, Never>] = []
         lock.lock()
         if buckets[clipID] == nil {
             buckets[clipID] = ClipBucket()
@@ -507,7 +516,18 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
             buckets[clipID]?.fps = fps
         }
         buckets[clipID]?.frames[index] = image
+        if let bucket = buckets[clipID],
+           Self.isBucketReadyToPlay(bucket),
+           !bucket.waiters.isEmpty
+        {
+            waitersToResume = Array(bucket.waiters.values)
+            buckets[clipID]?.waiters.removeAll(keepingCapacity: false)
+        }
         lock.unlock()
+
+        for waiter in waitersToResume {
+            waiter.resume(returning: true)
+        }
     }
 
     public func markComplete(clipID: String, totalFrames: Int?, fps: Double?, cancelled: Bool) {
@@ -536,17 +556,20 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
         }
     }
 
-    public func waitUntilReady(clipID: String, timeoutSeconds: Double = 8.0) async -> Bool {
+    public func waitUntilReady(clipID: String, timeoutSeconds: Double = 10.0) async -> Bool {
         lock.lock()
         if let bucket = buckets[clipID] {
             if bucket.isCancelled {
                 lock.unlock()
                 return false
             }
-            if bucket.isComplete {
-                let ready = !bucket.frames.isEmpty
+            if Self.isBucketReadyToPlay(bucket) {
                 lock.unlock()
-                return ready
+                return true
+            }
+            if bucket.isComplete {
+                lock.unlock()
+                return false
             }
         }
         lock.unlock()
@@ -568,10 +591,14 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
                         continuation.resume(returning: false)
                         return
                     }
-                    if bucket.isComplete {
-                        let ready = !bucket.frames.isEmpty
+                    if Self.isBucketReadyToPlay(bucket) {
                         lock.unlock()
-                        continuation.resume(returning: ready)
+                        continuation.resume(returning: true)
+                        return
+                    }
+                    if bucket.isComplete {
+                        lock.unlock()
+                        continuation.resume(returning: false)
                         return
                     }
                     buckets[clipID]?.waiters[waiterID] = continuation
@@ -882,12 +909,12 @@ public final class RemoteStreamAvatarClient {
         }
     }
 
-    /// Ensures the clip audio has been uploaded and waits for its rendered frame batch to finish.
+    /// Ensures the clip audio has been uploaded and waits for its prebuffer or complete batch.
     public nonisolated func prepareClip(
         clipID: String,
         audioData: Data,
         format: String,
-        timeoutSeconds: Double = 8.0
+        timeoutSeconds: Double = 10.0
     ) async -> Bool {
         guard transport.isConnectedAndReady, !audioData.isEmpty else { return false }
         prewarmClip(clipID: clipID, audioData: audioData, format: format)
@@ -1354,7 +1381,7 @@ public final class RemoteStreamAvatarEngine: AvatarEngine {
         clipID: String,
         audioData: Data,
         format: String,
-        timeoutSeconds: Double = 8.0
+        timeoutSeconds: Double = 10.0
     ) async -> Bool {
         await client.prepareClip(
             clipID: clipID,

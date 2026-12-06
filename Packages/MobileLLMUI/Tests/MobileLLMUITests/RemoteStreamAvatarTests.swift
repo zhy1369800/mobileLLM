@@ -204,24 +204,24 @@ final class RemoteStreamAvatarTests: XCTestCase {
         XCTAssertEqual(decoded.jpegData, fakeJPEG)
     }
 
-    func testClipFrameStoreSynchronizesCompletionAndLookup() async throws {
-        func makeSolidCGImage(red: UInt8) throws -> CGImage {
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            var pixel: [UInt8] = [red, 100, 120, 255]
-            let ctx = try XCTUnwrap(
-                CGContext(
-                    data: &pixel,
-                    width: 1,
-                    height: 1,
-                    bitsPerComponent: 8,
-                    bytesPerRow: 4,
-                    space: colorSpace,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                )
+    private func makeSolidCGImage(red: UInt8) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var pixel: [UInt8] = [red, 100, 120, 255]
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: &pixel,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             )
-            return try XCTUnwrap(ctx.makeImage())
-        }
+        )
+        return try XCTUnwrap(ctx.makeImage())
+    }
 
+    func testClipFrameStoreSynchronizesCompletionAndLookup() async throws {
         let store = RemoteClipFrameStore()
         XCTAssertTrue(store.registerIfNeeded(clipID: "clip_1"))
         XCTAssertFalse(store.registerIfNeeded(clipID: "clip_1"))
@@ -255,5 +255,39 @@ final class RemoteStreamAvatarTests: XCTestCase {
         cancelledTask.cancel()
         let cancelledResult = await cancelledTask.value
         XCTAssertFalse(cancelledResult)
+    }
+
+    func testClipFrameStoreStreamsPlaybackOncePrebufferReached() async throws {
+        let store = RemoteClipFrameStore()
+        XCTAssertTrue(store.registerIfNeeded(clipID: "clip_long"))
+
+        let waitTask = Task {
+            await store.waitUntilReady(clipID: "clip_long", timeoutSeconds: 5.0)
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        // At 10 fps, 1.2s prebuffer requires ceil(10 * 1.2) = 12 frames including index 0 (without clip_end).
+        for idx in 0..<12 {
+            store.storeFrame(
+                clipID: "clip_long",
+                index: idx,
+                fps: 10.0,
+                image: try makeSolidCGImage(red: UInt8(idx * 10))
+            )
+        }
+
+        let readyWithoutEnd = await waitTask.value
+        XCTAssertTrue(readyWithoutEnd)
+
+        // Subsequent frames arriving during playback remain selectable in real time.
+        for idx in 12..<15 {
+            store.storeFrame(
+                clipID: "clip_long",
+                index: idx,
+                fps: 10.0,
+                image: try makeSolidCGImage(red: UInt8(idx * 10))
+            )
+        }
+        XCTAssertEqual(store.frameSelection(for: "clip_long", elapsedSeconds: 1.35)?.index, 13)
     }
 }

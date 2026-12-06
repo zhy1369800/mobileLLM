@@ -1896,7 +1896,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         if let hooks = currentRemoteClipSyncHooks(), hooks.isActive() {
             isClipSyncMode = true
             let clipID = RemoteAvatarProtocol.clipIdentifier(for: data)
-            let ready = await hooks.prepareClip(clipID, data, ext, 8.0)
+            let ready = await hooks.prepareClip(clipID, data, ext, 10.0)
             try Task.checkCancellation()
             guard currentGeneration() == expectedGen else { throw CancellationError() }
             if ready {
