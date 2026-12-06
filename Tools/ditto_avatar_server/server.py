@@ -27,7 +27,7 @@ from typing import Any, Optional
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import JSONResponse
-from PIL import Image, ImageDraw, ImageEnhance
+from PIL import Image, ImageDraw
 from starlette.websockets import WebSocketState
 
 logger = logging.getLogger("uvicorn.error")
@@ -117,34 +117,36 @@ class MockAvatarBackend(AvatarRenderBackend):
 
         base = state.portrait_image or self.default_portrait or self._build_placeholder()
         frame = base.copy()
-
-        # Subtle breathing / speaking brightness pulse so motion is visibly alive even in mock mode.
         state.frame_index += 1
-        pulse = 1.0 + 0.03 * np.sin(state.frame_index * 0.2) + 0.04 * state.audio_level
-        frame = ImageEnhance.Brightness(frame).enhance(float(pulse))
 
         if self.debug_overlay:
             draw = ImageDraw.Draw(frame, "RGBA")
             w, h = frame.size
 
-            # Mouth energy bar at the lower-center
-            bar_w = int(w * 0.42)
+            # Draw in the center vertical safe-band so overlays remain visible even on tall portraits.
+            bar_w = int(w * 0.48)
             bar_x0 = (w - bar_w) // 2
-            bar_y0 = h - 56
-            draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + 10), radius=5, fill=(15, 18, 24, 170))
+            bar_y0 = int(h * 0.64)
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + 10), radius=5, fill=(15, 18, 24, 175))
             fill_w = int(bar_w * min(max(state.audio_level, 0.04), 1.0))
-            fill_color = (94, 210, 164, 235) if state.voice_state == "speaking" else (130, 165, 225, 200)
+            fill_color = (94, 210, 164, 240) if state.voice_state == "speaking" else (130, 165, 225, 210)
             draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + fill_w, bar_y0 + 10), radius=5, fill=fill_color)
 
-            # Status & active micro-expression badge
             active_expr = None
             if state.expression and now <= state.expression_until:
                 active_expr = f"{state.expression} ({state.expression_intensity:.2f})"
             label = f"STATE: {state.voice_state.upper()}"
             if active_expr:
                 label += f"  |  EXPR: {active_expr}"
-            draw.rounded_rectangle((16, 16, min(w - 16, 16 + len(label) * 7 + 20), 42), radius=8, fill=(15, 18, 24, 175))
-            draw.text((26, 23), label, fill=(240, 244, 250, 245))
+            badge_w = min(w - 32, len(label) * 7 + 24)
+            badge_x0 = max(16, (w - badge_w) // 2)
+            badge_y0 = int(h * 0.32)
+            draw.rounded_rectangle(
+                (badge_x0, badge_y0, badge_x0 + badge_w, badge_y0 + 26),
+                radius=8,
+                fill=(15, 18, 24, 185),
+            )
+            draw.text((badge_x0 + 12, badge_y0 + 7), label, fill=(240, 244, 250, 250))
 
         buf = io.BytesIO()
         frame.save(buf, format="JPEG", quality=84)
@@ -304,9 +306,11 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
 
         async def render_loop() -> None:
             nonlocal prepared
+            last_emit_at = 0.0
             try:
                 while not closed_event.is_set():
                     interval = effective_render_interval(state, time.monotonic())
+                    base_interval = 1.0 / max(10, min(state.fps, 30))
                     chunk: Optional[bytes] = None
                     try:
                         chunk = await asyncio.wait_for(state.pcm_queue.get(), timeout=interval)
@@ -316,10 +320,28 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                     if closed_event.is_set():
                         break
 
+                    # Pace frame emission to base_interval and coalesce bursty small PCM packets.
+                    elapsed = time.monotonic() - last_emit_at
+                    if elapsed < base_interval:
+                        await asyncio.sleep(base_interval - elapsed)
+                        if closed_event.is_set():
+                            break
+
+                    if chunk is not None:
+                        parts = [chunk]
+                        while not state.pcm_queue.empty():
+                            try:
+                                parts.append(state.pcm_queue.get_nowait())
+                            except asyncio.QueueEmpty:
+                                break
+                        if len(parts) > 1:
+                            chunk = b"".join(parts)
+
                     if not prepared:
                         await backend.prepare_session(state)
                         prepared = True
 
+                    last_emit_at = time.monotonic()
                     jpeg_bytes = await backend.render_next_frame(state, chunk)
                     if jpeg_bytes:
                         sent = await safe_send_bytes(jpeg_bytes)
