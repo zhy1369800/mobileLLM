@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import queue
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,6 +136,8 @@ class DittoAvatarServerTests(unittest.TestCase):
                 self.setup_kwargs: dict = {}
                 self.run_chunks: list[tuple[int, tuple[int, int, int]]] = []
                 self.writer = _DummyWriter()
+                self.warp_f3d_queue: queue.Queue = queue.Queue()
+                self.decode_f3d_queue: queue.Queue = queue.Queue()
                 self.worker_exception = None
                 self.closed = False
                 _FakeStreamSDK.last_instance = self
@@ -168,7 +171,7 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertTrue(sdk.setup_kwargs.get("online_mode"))
             self.assertEqual(sdk.setup_kwargs.get("overlap_v2"), 70)
             self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 10)
-            self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2)), (6480, (3, 5, 2))])
+            self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2))] * 4)
 
             # 1. Without new rendered frames: 1st call yields initial fallback, 2nd yields empty bytes.
             first_fallback = await backend.render_next_frame(state, None)
@@ -180,11 +183,12 @@ class DittoAvatarServerTests(unittest.TestCase):
             t = np.arange(6480, dtype=np.float32) / 16000.0
             pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype(np.int16).tobytes()
             await backend.ingest_pcm(state, pcm)
-            self.assertEqual(len(sdk.run_chunks), 3)
+            self.assertEqual(len(sdk.run_chunks), 5)
             self.assertEqual(sdk.run_chunks[-1], (6480, (3, 5, 2)))
 
             # 3. Pushing 6 oversized (600x800) frames resizes <= 512px and drops stale lag frames.
             for idx in range(6):
+                sdk.warp_f3d_queue.put(f"frame_{idx}")
                 frame_arr = np.full((600, 800, 3), idx * 30, dtype=np.uint8)
                 sdk.writer(frame_arr, fmt="rgb")
             sink = getattr(state, "_ditto_sink")
@@ -195,6 +199,22 @@ class DittoAvatarServerTests(unittest.TestCase):
             with Image.open(io.BytesIO(frame)) as decoded:
                 self.assertLessEqual(max(decoded.size), 512)
             self.assertGreater(sink.dropped_count, 0)
+            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 2)
+
+            # 4. _drain_queue_keep_tail preserves shutdown sentinel None.
+            sentinel_q: queue.Queue = queue.Queue()
+            sentinel_q.put("old_1")
+            sentinel_q.put("old_2")
+            sentinel_q.put(None)
+            DittoStreamBackend._drain_queue_keep_tail(sentinel_q, keep=0)
+            self.assertEqual(sentinel_q.get_nowait(), None)
+            self.assertTrue(sentinel_q.empty())
+
+            # 5. on_interrupt flushes pending SDK warp & sink queues.
+            sdk.warp_f3d_queue.put("stale_after_interrupt")
+            await backend.on_interrupt(state)
+            self.assertTrue(sdk.warp_f3d_queue.empty())
+            self.assertTrue(sink.frames.empty())
 
             sdk.worker_exception = ValueError("boom")
             with self.assertRaises(RuntimeError):

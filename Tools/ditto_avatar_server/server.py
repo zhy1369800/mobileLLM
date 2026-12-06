@@ -76,6 +76,9 @@ class AvatarRenderBackend:
     async def on_interrupt(self, state: SessionState) -> None:
         return None
 
+    async def on_voice_state_change(self, state: SessionState, prev_state: str, new_state: str) -> None:
+        return None
+
     async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
         raise NotImplementedError
 
@@ -226,7 +229,54 @@ class DittoStreamBackend(AvatarRenderBackend):
     WINDOW_SAMPLES = sum(CHUNKSIZE) * 640 + 80  # 6480 samples (~405ms @ 16kHz)
     STEP_SAMPLES = CHUNKSIZE[1] * 640          # 3200 samples (200ms stride)
     ONLINE_OVERLAP_V2 = 70                     # valid_clip_len = 80 - 70 = 10 frames (0.4s)
-    WARMUP_CHUNKS = 2                          # 2 chunks (10 frames) to initialize d0
+    WARMUP_CHUNKS = 4                          # 4 chunks: 2 for d0 init + 2 to warm up cuDNN benchmark
+    MAX_PENDING_WARP_FRAMES = 2                # Keep warp queue bounded so motion stays synced with audio
+
+    @staticmethod
+    def _enable_cuda_fast_math() -> None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.backends.cudnn.benchmark = True
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _drain_queue_keep_tail(q: Any, keep: int) -> int:
+        if q is None or not hasattr(q, "qsize") or not hasattr(q, "get_nowait"):
+            return 0
+        dropped = 0
+        while q.qsize() > keep:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                # Preserve StreamSDK shutdown sentinel if close() is in flight.
+                with contextlib.suppress(queue.Full):
+                    q.put_nowait(None)
+                break
+            dropped += 1
+        return dropped
+
+    @classmethod
+    def _trim_sdk_queues(cls, sdk: Any, keep_warp: int = 2, flush_all: bool = False) -> int:
+        if flush_all:
+            total = 0
+            for attr in (
+                "motion_stitch_queue",
+                "warp_f3d_queue",
+                "decode_f3d_queue",
+                "putback_queue",
+                "writer_queue",
+            ):
+                total += cls._drain_queue_keep_tail(getattr(sdk, attr, None), keep=0)
+            return total
+        return cls._drain_queue_keep_tail(getattr(sdk, "warp_f3d_queue", None), keep=keep_warp)
 
     def __init__(
         self,
@@ -277,6 +327,7 @@ class DittoStreamBackend(AvatarRenderBackend):
             raise RuntimeError("Ditto 模式需要底图：请在 App 导入人像底图，或启动时传入 --source-image。")
 
         def _init_sdk() -> tuple[Any, _MemoryFrameSink, bytes]:
+            self._enable_cuda_fast_math()
             sdk = self._sdk_cls(str(self.cfg_pkl), str(self.data_root))
             output_stub = str(runtime_dir / f"stream_{id(state)}.mp4")
             sdk.setup(
@@ -299,10 +350,20 @@ class DittoStreamBackend(AvatarRenderBackend):
                 jpeg_quality=self.jpeg_quality,
             )
             sdk.writer = sink
-            # Warm up motion chunks so audio2motion initializes `d0` before first spoken word.
+            # Warm up motion + CUDA kernels (d0 + cuDNN benchmark) before first spoken word.
             warmup_window = np.zeros((self.WINDOW_SAMPLES,), dtype=np.float32)
             for _ in range(self.WARMUP_CHUNKS):
                 sdk.run_chunk(warmup_window, chunksize=self.CHUNKSIZE)
+            if getattr(sdk, "thread_list", None):
+                deadline = time.monotonic() + 6.0
+                while sink.rendered_count < 1 and time.monotonic() < deadline:
+                    if getattr(sdk, "worker_exception", None) is not None:
+                        break
+                    time.sleep(0.05)
+                self._trim_sdk_queues(sdk, flush_all=True)
+                sink.clear()
+                sink.rendered_count = 0
+                sink.dropped_count = 0
 
             fallback_jpeg = b""
             with Image.open(source_path) as img:
@@ -317,6 +378,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_sent_initial_fallback", False)
         setattr(state, "_ditto_fed_windows", 0)
         setattr(state, "_ditto_sent_frames", 0)
+        setattr(state, "_ditto_skipped_warp_frames", 0)
         logger.info(
             "[Ditto] StreamSDK ready (window=%d step=%d overlap_v2=%d steps=%d jpeg=%dpx@q%d)",
             self.WINDOW_SAMPLES,
@@ -330,9 +392,22 @@ class DittoStreamBackend(AvatarRenderBackend):
     async def on_interrupt(self, state: SessionState) -> None:
         state.audio_level = 0.0
         setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
+        sdk = getattr(state, "_ditto_sdk", None)
+        if sdk is not None:
+            self._trim_sdk_queues(sdk, flush_all=True)
         sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
         if sink is not None:
             sink.clear()
+
+    async def on_voice_state_change(self, state: SessionState, prev_state: str, new_state: str) -> None:
+        if prev_state == "speaking" and new_state in ("listening", "idle"):
+            setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
+            sdk = getattr(state, "_ditto_sdk", None)
+            if sdk is not None:
+                skipped = self._trim_sdk_queues(sdk, keep_warp=self.MAX_PENDING_WARP_FRAMES, flush_all=False)
+                if skipped:
+                    prev_skipped = int(getattr(state, "_ditto_skipped_warp_frames", 0))
+                    setattr(state, "_ditto_skipped_warp_frames", prev_skipped + skipped)
 
     async def close_session(self, state: SessionState) -> None:
         sdk = getattr(state, "_ditto_sdk", None)
@@ -393,6 +468,10 @@ class DittoStreamBackend(AvatarRenderBackend):
                         int(audio_buf.size),
                     )
         setattr(state, "_ditto_audio_buf", audio_buf)
+        skipped = self._trim_sdk_queues(sdk, keep_warp=self.MAX_PENDING_WARP_FRAMES, flush_all=False)
+        if skipped:
+            prev_skipped = int(getattr(state, "_ditto_skipped_warp_frames", 0))
+            setattr(state, "_ditto_skipped_warp_frames", prev_skipped + skipped)
         self._raise_if_worker_failed(sdk)
 
     async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
@@ -404,6 +483,11 @@ class DittoStreamBackend(AvatarRenderBackend):
         if pcm_chunk:
             await self.ingest_pcm(state, pcm_chunk)
 
+        skipped = self._trim_sdk_queues(sdk, keep_warp=self.MAX_PENDING_WARP_FRAMES, flush_all=False)
+        if skipped:
+            prev_skipped = int(getattr(state, "_ditto_skipped_warp_frames", 0))
+            setattr(state, "_ditto_skipped_warp_frames", prev_skipped + skipped)
+
         self._raise_if_worker_failed(sdk)
 
         frame_jpeg = sink.pop_latest_or_next()
@@ -413,10 +497,11 @@ class DittoStreamBackend(AvatarRenderBackend):
             setattr(state, "_ditto_sent_frames", sent_frames)
             if sent_frames == 1 or sent_frames % 25 == 0:
                 logger.info(
-                    "[Ditto] rendered_frames=%d sent=%d dropped=%d queued=%d kb=%.1f",
+                    "[Ditto] rendered_frames=%d sent=%d dropped=%d skipped_warp=%d queued=%d kb=%.1f",
                     sink.rendered_count,
                     sent_frames,
                     sink.dropped_count,
+                    int(getattr(state, "_ditto_skipped_warp_frames", 0)),
                     sink.frames.qsize(),
                     len(frame_jpeg) / 1024.0,
                 )
@@ -628,7 +713,9 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                         if sender_task is None:
                             sender_task = asyncio.create_task(render_loop())
                     elif msg_type == "state":
+                        prev_state = state.voice_state
                         state.voice_state = str(payload.get("state") or "idle")
+                        await backend.on_voice_state_change(state, prev_state, state.voice_state)
                         logger.info("[AvatarWS] state -> %s", state.voice_state)
                     elif msg_type == "expression":
                         state.expression = payload.get("name")
@@ -704,7 +791,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ditto-repo", type=Path, default=Path("./ditto-talkinghead"))
     parser.add_argument("--cfg-pkl", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl"))
     parser.add_argument("--data-root", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_trt_Ampere_Plus"))
-    parser.add_argument("--sampling-timesteps", type=int, default=10, help="Diffusion steps for Ditto (lower is faster)")
+    parser.add_argument("--sampling-timesteps", type=int, default=6, help="Diffusion steps for Ditto (lower is faster)")
     parser.add_argument("--jpeg-max-size", type=int, default=512, help="Max edge px for streamed JPEG frames (Ditto mode)")
     parser.add_argument("--jpeg-quality", type=int, default=72, help="JPEG quality 45-95 for streamed frames (Ditto mode)")
     return parser.parse_args()
