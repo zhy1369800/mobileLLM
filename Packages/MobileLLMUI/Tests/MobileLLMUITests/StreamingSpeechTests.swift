@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import AVFoundation
 import XCTest
 @testable import MobileLLMUI
 
@@ -1204,5 +1205,147 @@ final class StreamingSpeechTests: XCTestCase {
 
         XCTAssertTrue(appleEngine.spokenSegments.isEmpty)
         XCTAssertEqual(coordinator.lastPlaybackError, "Streaming synthesis failed")
+    }
+
+    func testLocalMLXUsesWholeSentencePathAndPrefetchCallbackWhenClipSyncActive() async {
+        final class MockVoiceSink: VoiceAudioOutputSink, @unchecked Sendable {
+            let prefersClipSyncedEncodedPlayback: Bool
+            init(prefersClipSyncedEncodedPlayback: Bool) {
+                self.prefersClipSyncedEncodedPlayback = prefersClipSyncedEncodedPlayback
+            }
+            func enqueuePCMBuffer(_ buffer: AVAudioPCMBuffer) {}
+            func drainEnqueuedPlayback() async throws {}
+            func playEncodedAudio(_ data: Data) async throws {}
+            func stopPlayback() {}
+        }
+
+        let s1 = "第一句本地语音用来验证整句锁相路径。"
+        let s2 = "第二句继续触发预合成并上报回调。"
+
+        // 1. When remote clip-sync is active, even streaming-capable Local MLX takes whole-sentence synthesize + play.
+        let settingsSync = makeSettings(autoSpeak: true)
+        settingsSync.ttsEngineKind = .localMLX
+        settingsSync.localMLXBatchLimits = "24,28,38,55,75"
+        let syncEngine = MockStreamingPrefetchTTSEngine(supportsIncrementalStreaming: true)
+        let syncCoordinator = StreamingSpeechCoordinator(
+            engine: MockTTSEngine(),
+            localMLXEngine: syncEngine,
+            settings: settingsSync
+        )
+        syncCoordinator.isVoiceCallActive = true
+        syncCoordinator.externalOutputSink = MockVoiceSink(prefersClipSyncedEncodedPlayback: true)
+
+        @MainActor
+        final class PayloadRecorder {
+            var payloads: [Data] = []
+        }
+
+        let recorder = PayloadRecorder()
+        syncCoordinator.onPrefetchedAudioReady = { data in
+            recorder.payloads.append(data)
+        }
+
+        syncCoordinator.speakMessage(text: "\(s1)\(s2)", messageID: UUID())
+        for _ in 0..<30 where syncCoordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(syncEngine.streamedSegments.isEmpty)
+        XCTAssertEqual(syncEngine.synthesizedSegments, [s1, s2])
+        XCTAssertEqual(syncEngine.playedSegments, [s1, s2])
+        XCTAssertEqual(recorder.payloads, [Data(s2.utf8)])
+
+        // 2. Outside remote clip-sync (prefersClipSyncedEncodedPlayback == false), incremental streaming remains intact.
+        let settingsNormal = makeSettings(autoSpeak: true)
+        settingsNormal.ttsEngineKind = .localMLX
+        settingsNormal.localMLXBatchLimits = "24,28,38,55,75"
+        let normalEngine = MockStreamingPrefetchTTSEngine(supportsIncrementalStreaming: true)
+        let normalCoordinator = StreamingSpeechCoordinator(
+            engine: MockTTSEngine(),
+            localMLXEngine: normalEngine,
+            settings: settingsNormal
+        )
+        normalCoordinator.isVoiceCallActive = true
+        normalCoordinator.externalOutputSink = MockVoiceSink(prefersClipSyncedEncodedPlayback: false)
+
+        normalCoordinator.speakMessage(text: "\(s1)\(s2)", messageID: UUID())
+        for _ in 0..<30 where normalCoordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(normalEngine.streamedSegments, [s1])
+        XCTAssertEqual(normalEngine.playedSegments, [s2])
+    }
+
+    func testAppleSystemTTSEncodeWAVSupportsFloat32AndInt16PCM() throws {
+        XCTAssertTrue(AppleSystemTTSEngine.encodeWAV(buffers: []).isEmpty)
+
+        // 1. Float32 non-interleaved stereo -> 16-bit interleaved WAV.
+        let floatFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 2, interleaved: false)
+        )
+        let floatBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: 2))
+        floatBuf.frameLength = 2
+        let floatChannels = try XCTUnwrap(floatBuf.floatChannelData)
+        floatChannels[0][0] = 0.5
+        floatChannels[1][0] = -0.5
+        floatChannels[0][1] = 1.0
+        floatChannels[1][1] = 0.0
+
+        let stereoWAV = AppleSystemTTSEngine.encodeWAV(buffers: [floatBuf])
+        XCTAssertEqual(stereoWAV.count, 44 + 8)
+        XCTAssertEqual(RemoteAvatarProtocol.audioFormatExtension(for: stereoWAV), "wav")
+        XCTAssertEqual(String(decoding: stereoWAV.prefix(4), as: UTF8.self), "RIFF")
+        XCTAssertEqual(String(decoding: stereoWAV[8..<12], as: UTF8.self), "WAVE")
+
+        func readUInt16LE(_ data: Data, at offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+        func readInt16LE(_ data: Data, at offset: Int) -> Int16 {
+            Int16(bitPattern: readUInt16LE(data, at: offset))
+        }
+
+        XCTAssertEqual(readUInt16LE(stereoWAV, at: 22), 2)
+        XCTAssertEqual(readUInt32LE(stereoWAV, at: 24), 24_000)
+        XCTAssertEqual(readUInt16LE(stereoWAV, at: 34), 16)
+        XCTAssertEqual(readUInt32LE(stereoWAV, at: 40), 8)
+        XCTAssertEqual(readInt16LE(stereoWAV, at: 44), 16_384)
+        XCTAssertEqual(readInt16LE(stereoWAV, at: 46), -16_384)
+        XCTAssertEqual(readInt16LE(stereoWAV, at: 48), 32_767)
+        XCTAssertEqual(readInt16LE(stereoWAV, at: 50), 0)
+
+        // 2. Multiple Int16 interleaved mono buffers -> concatenated WAV.
+        let int16Format = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)
+        )
+        let bufA = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: int16Format, frameCapacity: 2))
+        bufA.frameLength = 2
+        if let mData = bufA.audioBufferList.pointee.mBuffers.mData {
+            let ptr = mData.assumingMemoryBound(to: Int16.self)
+            ptr[0] = 100
+            ptr[1] = -200
+        }
+        let bufB = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: int16Format, frameCapacity: 2))
+        bufB.frameLength = 2
+        if let mData = bufB.audioBufferList.pointee.mBuffers.mData {
+            let ptr = mData.assumingMemoryBound(to: Int16.self)
+            ptr[0] = 300
+            ptr[1] = -400
+        }
+
+        let monoWAV = AppleSystemTTSEngine.encodeWAV(buffers: [bufA, bufB])
+        XCTAssertEqual(monoWAV.count, 44 + 8)
+        XCTAssertEqual(readUInt16LE(monoWAV, at: 22), 1)
+        XCTAssertEqual(readUInt32LE(monoWAV, at: 24), 16_000)
+        XCTAssertEqual(readInt16LE(monoWAV, at: 44), 100)
+        XCTAssertEqual(readInt16LE(monoWAV, at: 46), -200)
+        XCTAssertEqual(readInt16LE(monoWAV, at: 48), 300)
+        XCTAssertEqual(readInt16LE(monoWAV, at: 50), -400)
     }
 }

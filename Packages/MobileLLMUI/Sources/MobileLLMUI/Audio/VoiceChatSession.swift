@@ -862,6 +862,7 @@ public final class VoiceChatSession {
         observationTask?.cancel()
         observationTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            self.syncFineLipSyncMode()
             await Task.yield()
 
             while !Task.isCancelled, self.sessionToken == token, self.isActive {
@@ -921,7 +922,6 @@ public final class VoiceChatSession {
         playbackController.setFineLipSyncEnabled(enabled)
         let clipSyncEligible = isAvatarStage
             && settings.avatarEngineKind == .remoteStream
-            && settings.ttsEngineKind == .cloudOpenAI
         playbackController.setRemoteClipSyncEligible(clipSyncEligible)
     }
 
@@ -1638,6 +1638,11 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         let hooks = remoteClipSyncEligible ? clipSyncHooks : nil
         lock.unlock()
         return hooks
+    }
+
+    var prefersClipSyncedEncodedPlayback: Bool {
+        guard let hooks = currentRemoteClipSyncHooks() else { return false }
+        return hooks.isActive()
     }
 
     func setFineLipSyncEnabled(_ enabled: Bool) {

@@ -108,6 +108,43 @@ public final class AppleSystemTTSEngine: TTSEngine {
             defer { isSpeaking = false }
             let tokenBox = writeTokenBox
 
+            if sink.prefersClipSyncedEncodedPlayback {
+                let accumulator = PCMWAVAccumulator()
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        self.activeUtteranceToken = token
+                        self.activeContinuation = continuation
+                        tokenBox.set(token)
+                        synth.write(utterance) { [weak self] buffer in
+                            guard tokenBox.current() == token else { return }
+                            guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+                            if pcm.frameLength == 0 {
+                                tokenBox.clearIfMatches(token)
+                                Task { @MainActor [weak self] in
+                                    self?.handleUtteranceCompleted(token: token, cancelled: false)
+                                }
+                            } else {
+                                accumulator.append(pcm)
+                            }
+                        }
+                    }
+                    try Task.checkCancellation()
+                    let wavData = accumulator.makeWAVData()
+                    guard !wavData.isEmpty else { return }
+                    self.isSpeaking = true
+                    try await sink.playEncodedAudio(wavData)
+                } onCancel: {
+                    tokenBox.clearIfMatches(token)
+                    accumulator.reset()
+                    sink.stopPlayback()
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeUtteranceToken == token else { return }
+                        self.stop()
+                    }
+                }
+                return
+            }
+
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     self.activeUtteranceToken = token
@@ -383,6 +420,180 @@ public final class AppleSystemTTSEngine: TTSEngine {
         }
     }
     #endif
+
+    /// Encodes one or more `AVAudioPCMBuffer` chunks into a single standard 16-bit PCM RIFF/WAVE payload.
+    nonisolated static func encodeWAV(buffers: [AVAudioPCMBuffer]) -> Data {
+        var pcmData = Data()
+        var sampleRate: UInt32 = 0
+        var channelCount: UInt16 = 0
+        for buffer in buffers {
+            appendPCMBuffer(
+                buffer,
+                into: &pcmData,
+                sampleRate: &sampleRate,
+                channelCount: &channelCount
+            )
+        }
+        return finalizeWAVData(pcmData: pcmData, sampleRate: sampleRate, channelCount: channelCount)
+    }
+
+    private nonisolated static func appendPCMBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        into pcmData: inout Data,
+        sampleRate: inout UInt32,
+        channelCount: inout UInt16
+    ) {
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0 else { return }
+        let format = buffer.format
+        let sr = UInt32(max(1, Int(format.sampleRate.rounded())))
+        let ch = UInt16(max(1, min(Int(format.channelCount), Int(UInt16.max))))
+        if channelCount == 0 {
+            sampleRate = sr
+            channelCount = ch
+        } else if sampleRate != sr || channelCount != ch {
+            return
+        }
+
+        let chCount = Int(ch)
+        let isInterleaved = format.isInterleaved
+
+        switch format.commonFormat {
+        case .pcmFormatInt16:
+            if !isInterleaved, let channels = buffer.int16ChannelData {
+                pcmData.reserveCapacity(pcmData.count + frameLength * chCount * 2)
+                for frame in 0..<frameLength {
+                    for channel in 0..<chCount {
+                        appendLE(channels[channel][frame], to: &pcmData)
+                    }
+                }
+            } else if isInterleaved {
+                let audioBuffer = buffer.audioBufferList.pointee.mBuffers
+                guard let mData = audioBuffer.mData else { return }
+                let count = min(frameLength * chCount, Int(audioBuffer.mDataByteSize) / MemoryLayout<Int16>.size)
+                guard count > 0 else { return }
+                pcmData.reserveCapacity(pcmData.count + count * 2)
+                let ptr = mData.assumingMemoryBound(to: Int16.self)
+                for idx in 0..<count {
+                    appendLE(ptr[idx], to: &pcmData)
+                }
+            }
+        case .pcmFormatFloat32:
+            if !isInterleaved, let channels = buffer.floatChannelData {
+                pcmData.reserveCapacity(pcmData.count + frameLength * chCount * 2)
+                for frame in 0..<frameLength {
+                    for channel in 0..<chCount {
+                        appendLE(floatSampleToInt16(channels[channel][frame]), to: &pcmData)
+                    }
+                }
+            } else if isInterleaved {
+                let audioBuffer = buffer.audioBufferList.pointee.mBuffers
+                guard let mData = audioBuffer.mData else { return }
+                let count = min(frameLength * chCount, Int(audioBuffer.mDataByteSize) / MemoryLayout<Float>.size)
+                guard count > 0 else { return }
+                pcmData.reserveCapacity(pcmData.count + count * 2)
+                let ptr = mData.assumingMemoryBound(to: Float.self)
+                for idx in 0..<count {
+                    appendLE(floatSampleToInt16(ptr[idx]), to: &pcmData)
+                }
+            }
+        case .pcmFormatInt32:
+            if !isInterleaved, let channels = buffer.int32ChannelData {
+                pcmData.reserveCapacity(pcmData.count + frameLength * chCount * 2)
+                for frame in 0..<frameLength {
+                    for channel in 0..<chCount {
+                        appendLE(Int16(clamping: channels[channel][frame] >> 16), to: &pcmData)
+                    }
+                }
+            } else if isInterleaved {
+                let audioBuffer = buffer.audioBufferList.pointee.mBuffers
+                guard let mData = audioBuffer.mData else { return }
+                let count = min(frameLength * chCount, Int(audioBuffer.mDataByteSize) / MemoryLayout<Int32>.size)
+                guard count > 0 else { return }
+                pcmData.reserveCapacity(pcmData.count + count * 2)
+                let ptr = mData.assumingMemoryBound(to: Int32.self)
+                for idx in 0..<count {
+                    appendLE(Int16(clamping: ptr[idx] >> 16), to: &pcmData)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private nonisolated static func finalizeWAVData(
+        pcmData: Data,
+        sampleRate: UInt32,
+        channelCount: UInt16
+    ) -> Data {
+        guard !pcmData.isEmpty, sampleRate > 0, channelCount > 0 else { return Data() }
+        let byteRate = sampleRate &* UInt32(channelCount) &* 2
+        let blockAlign = channelCount &* 2
+        let subchunk2Size = UInt32(clamping: pcmData.count)
+        let chunkSize = UInt32(36) &+ subchunk2Size
+
+        var wav = Data(capacity: 44 + pcmData.count)
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendLE(chunkSize, to: &wav)
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendLE(UInt32(16), to: &wav)
+        appendLE(UInt16(1), to: &wav) // PCM
+        appendLE(channelCount, to: &wav)
+        appendLE(sampleRate, to: &wav)
+        appendLE(byteRate, to: &wav)
+        appendLE(blockAlign, to: &wav)
+        appendLE(UInt16(16), to: &wav)
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendLE(subchunk2Size, to: &wav)
+        wav.append(pcmData)
+        return wav
+    }
+
+    private nonisolated static func floatSampleToInt16(_ sample: Float) -> Int16 {
+        let clamped = sample.isFinite ? min(max(sample, -1.0), 1.0) : 0.0
+        return Int16((clamped * 32_767.0).rounded())
+    }
+
+    private nonisolated static func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+        var little = value.littleEndian
+        withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+
+    private final class PCMWAVAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pcmData = Data()
+        private var sampleRate: UInt32 = 0
+        private var channelCount: UInt16 = 0
+
+        func append(_ buffer: AVAudioPCMBuffer) {
+            lock.lock()
+            AppleSystemTTSEngine.appendPCMBuffer(
+                buffer,
+                into: &pcmData,
+                sampleRate: &sampleRate,
+                channelCount: &channelCount
+            )
+            lock.unlock()
+        }
+
+        func makeWAVData() -> Data {
+            lock.lock()
+            let data = pcmData
+            let sr = sampleRate
+            let ch = channelCount
+            lock.unlock()
+            return AppleSystemTTSEngine.finalizeWAVData(pcmData: data, sampleRate: sr, channelCount: ch)
+        }
+
+        func reset() {
+            lock.lock()
+            pcmData.removeAll(keepingCapacity: false)
+            sampleRate = 0
+            channelCount = 0
+            lock.unlock()
+        }
+    }
 
     private final class WriteTokenBox: @unchecked Sendable {
         private let lock = NSLock()

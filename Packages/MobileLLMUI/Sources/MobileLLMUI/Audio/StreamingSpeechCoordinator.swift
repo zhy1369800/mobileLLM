@@ -430,7 +430,9 @@ public final class StreamingSpeechCoordinator {
                 var currentTextToSpeak: String?
 
                 do {
-                    if let streamingEngine = targetEngine as? any StreamingTTSEngine,
+                    let prefersClipSyncedPlayback = self.externalOutputSink?.prefersClipSyncedEncodedPlayback == true
+                    if !prefersClipSyncedPlayback,
+                       let streamingEngine = targetEngine as? any StreamingTTSEngine,
                        streamingEngine.supportsIncrementalStreaming,
                        self.prefetchedChunk == nil
                     {

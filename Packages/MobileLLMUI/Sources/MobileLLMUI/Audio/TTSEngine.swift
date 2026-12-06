@@ -7,10 +7,15 @@ import Foundation
 /// Routing TTS output through the same `AVAudioEngine` provides hardware VPIO AEC
 /// with an exact speaker reference signal for full-duplex barge-in.
 public protocol VoiceAudioOutputSink: AnyObject, Sendable {
+    var prefersClipSyncedEncodedPlayback: Bool { get }
     func enqueuePCMBuffer(_ buffer: AVAudioPCMBuffer)
     func drainEnqueuedPlayback() async throws
     func playEncodedAudio(_ data: Data) async throws
     func stopPlayback()
+}
+
+public extension VoiceAudioOutputSink {
+    var prefersClipSyncedEncodedPlayback: Bool { false }
 }
 
 /// Metadata describing an available voice for a TTS engine.
