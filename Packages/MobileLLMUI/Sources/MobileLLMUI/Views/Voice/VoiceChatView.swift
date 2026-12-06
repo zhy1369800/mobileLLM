@@ -1016,7 +1016,7 @@ public struct VoiceChatView: View {
     private var avatarCompanionLayout: some View {
         GeometryReader { geo in
             let topInset = geo.safeAreaInsets.top
-            let stageVisibleHeight = max(240, min(geo.size.height * 0.46, 420))
+            let stageVisibleHeight = max(260, min(geo.size.height * 0.52, 460))
             VStack(spacing: 0) {
                 VoiceAvatarStageView(
                     container: container,

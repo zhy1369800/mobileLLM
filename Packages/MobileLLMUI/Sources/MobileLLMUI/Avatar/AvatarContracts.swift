@@ -260,6 +260,7 @@ public struct AvatarStageRenderContext {
     public let voiceState: VoiceChatState
     public let isPaused: Bool
     public let preferredFPS: Int
+    public let topSafeAreaInset: CGFloat
     public let remoteBaseURL: String
     public let remoteModelID: String
     public let remoteAPIKeyProvider: @MainActor () -> String
@@ -278,6 +279,7 @@ public struct AvatarStageRenderContext {
         voiceState: VoiceChatState,
         isPaused: Bool,
         preferredFPS: Int = 60,
+        topSafeAreaInset: CGFloat = 0,
         remoteBaseURL: String,
         remoteModelID: String,
         remoteAPIKeyProvider: @escaping @MainActor () -> String = { "" },
@@ -295,6 +297,7 @@ public struct AvatarStageRenderContext {
         self.voiceState = voiceState
         self.isPaused = isPaused
         self.preferredFPS = preferredFPS
+        self.topSafeAreaInset = topSafeAreaInset
         self.remoteBaseURL = remoteBaseURL
         self.remoteModelID = remoteModelID
         self.remoteAPIKeyProvider = remoteAPIKeyProvider

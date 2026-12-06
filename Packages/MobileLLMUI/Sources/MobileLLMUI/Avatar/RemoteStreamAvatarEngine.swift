@@ -993,6 +993,7 @@ private struct RemoteAvatarStageView: View {
                     }
                 }
                 .padding(Theme.Space.lg)
+                .padding(.top, context.topSafeAreaInset)
             }
 
             if case .error(let reason) = client.connectionState, activeImage != nil {
@@ -1009,7 +1010,7 @@ private struct RemoteAvatarStageView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.top, Theme.Space.sm)
+                    .padding(.top, context.topSafeAreaInset + Theme.Space.sm)
                     Spacer()
                 }
             }

@@ -139,6 +139,7 @@ struct VoiceAvatarStageView: View {
                 voiceState: session.state,
                 hasActiveExpression: hasActiveExpression
             ),
+            topSafeAreaInset: topSafeAreaInset,
             remoteBaseURL: settings.remoteAvatarBaseURL,
             remoteModelID: settings.remoteAvatarModelID,
             remoteAPIKeyProvider: { container.remoteAvatarAPIKey() },

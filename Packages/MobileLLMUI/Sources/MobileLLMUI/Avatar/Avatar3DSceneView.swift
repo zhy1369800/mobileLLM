@@ -37,6 +37,7 @@ public final class Builtin3DAvatarEngine: AvatarEngine {
                 voiceState: context.voiceState,
                 isPaused: context.isPaused,
                 preferredFPS: context.preferredFPS,
+                topSafeAreaInset: context.topSafeAreaInset,
                 hasSpokenSentence: !context.spokenSentenceProvider()
                     .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 visemeProvider: context.visemeProvider,
@@ -63,6 +64,7 @@ public struct Avatar3DSceneView: View {
     public let voiceState: VoiceChatState
     public let isPaused: Bool
     public let preferredFPS: Int
+    public let topSafeAreaInset: CGFloat
     public let hasSpokenSentence: Bool
     public let visemeProvider: @Sendable () -> AvatarVisemeFrame
     public let levelProvider: @Sendable () -> Float
@@ -75,6 +77,7 @@ public struct Avatar3DSceneView: View {
         voiceState: VoiceChatState,
         isPaused: Bool = false,
         preferredFPS: Int = 60,
+        topSafeAreaInset: CGFloat = 0,
         hasSpokenSentence: Bool = false,
         visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
         levelProvider: @escaping @Sendable () -> Float,
@@ -85,6 +88,7 @@ public struct Avatar3DSceneView: View {
         self.voiceState = voiceState
         self.isPaused = isPaused
         self.preferredFPS = preferredFPS
+        self.topSafeAreaInset = topSafeAreaInset
         self.hasSpokenSentence = hasSpokenSentence
         self.visemeProvider = visemeProvider
         self.levelProvider = levelProvider
@@ -122,7 +126,7 @@ public struct Avatar3DSceneView: View {
                     .padding(.vertical, 4)
                     .background(Theme.surface.opacity(0.9), in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.hairline))
-                    .padding(.top, 10)
+                    .padding(.top, topSafeAreaInset + 10)
                     .padding(.leading, 14)
                     .allowsHitTesting(false)
             }
