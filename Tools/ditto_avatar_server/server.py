@@ -18,6 +18,7 @@ import io
 import json
 import logging
 import os
+import queue
 import sys
 import time
 from dataclasses import dataclass, field
@@ -73,6 +74,9 @@ class AvatarRenderBackend:
 
     async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
         raise NotImplementedError
+
+    async def close_session(self, state: SessionState) -> None:
+        return None
 
 
 class MockAvatarBackend(AvatarRenderBackend):
@@ -153,10 +157,44 @@ class MockAvatarBackend(AvatarRenderBackend):
         return buf.getvalue()
 
 
+class _MemoryFrameSink:
+    """Replaces Ditto's disk VideoWriter so rendered RGB frames stream straight to WebSocket."""
+
+    def __init__(self, max_frames: int = 48) -> None:
+        self.frames: queue.Queue[bytes] = queue.Queue(maxsize=max_frames)
+
+    def __call__(self, img_rgb: np.ndarray, fmt: str = "rgb") -> None:
+        buf = io.BytesIO()
+        Image.fromarray(img_rgb).save(buf, format="JPEG", quality=85)
+        jpeg_bytes = buf.getvalue()
+        if self.frames.full():
+            with contextlib.suppress(queue.Empty):
+                self.frames.get_nowait()
+        with contextlib.suppress(queue.Full):
+            self.frames.put_nowait(jpeg_bytes)
+
+    def pop_latest_or_next(self) -> Optional[bytes]:
+        try:
+            return self.frames.get_nowait()
+        except queue.Empty:
+            return None
+
+    def clear(self) -> None:
+        while not self.frames.empty():
+            with contextlib.suppress(queue.Empty):
+                self.frames.get_nowait()
+
+    def close(self) -> None:
+        self.clear()
+
+
 class DittoStreamBackend(AvatarRenderBackend):
     """Bridges `antgroup/ditto-talkinghead` StreamSDK for GPU real-time talking-head synthesis."""
 
     name = "ditto-talkinghead"
+    CHUNKSIZE = (3, 5, 2)
+    WINDOW_SAMPLES = sum(CHUNKSIZE) * 640 + 80  # 6480 samples (~405ms @ 16kHz)
+    STEP_SAMPLES = CHUNKSIZE[1] * 640          # 3200 samples (200ms stride)
 
     def __init__(
         self,
@@ -187,7 +225,9 @@ class DittoStreamBackend(AvatarRenderBackend):
         self._sdk_cls = StreamSDK
 
     async def prepare_session(self, state: SessionState) -> None:
-        # Ditto StreamSDK expects a filesystem image path during `setup`.
+        if getattr(state, "_ditto_sdk", None) is not None:
+            return
+
         runtime_dir = Path(os.getenv("TMPDIR", "/tmp")) / "mobilellm_ditto_sessions"
         runtime_dir.mkdir(parents=True, exist_ok=True)
         source_path: Optional[Path] = self.default_source
@@ -198,42 +238,80 @@ class DittoStreamBackend(AvatarRenderBackend):
         if source_path is None or not source_path.is_file():
             raise RuntimeError("Ditto 模式需要底图：请在 App 导入人像底图，或启动时传入 --source-image。")
 
-        sdk = self._sdk_cls(str(self.cfg_pkl), str(self.data_root))
-        output_stub = str(runtime_dir / f"stream_{id(state)}.mp4")
-        sdk.setup(str(source_path), output_stub, online_mode=True)
-        # Keep reference on SessionState dynamically
+        def _init_sdk() -> tuple[Any, _MemoryFrameSink, bytes]:
+            sdk = self._sdk_cls(str(self.cfg_pkl), str(self.data_root))
+            output_stub = str(runtime_dir / f"stream_{id(state)}.mp4")
+            sdk.setup(str(source_path), output_stub, online_mode=True)
+
+            # Close unused disk writer and redirect rendered frames into memory sink.
+            with contextlib.suppress(Exception):
+                sdk.writer.close()
+            with contextlib.suppress(Exception):
+                if hasattr(sdk, "tmp_output_path") and os.path.exists(sdk.tmp_output_path):
+                    os.remove(sdk.tmp_output_path)
+
+            sink = _MemoryFrameSink()
+            sdk.writer = sink
+            # Warm up first motion chunk so audio2motion initializes `d0` before first spoken word.
+            sdk.run_chunk(np.zeros((self.WINDOW_SAMPLES,), dtype=np.float32), chunksize=self.CHUNKSIZE)
+
+            fallback_jpeg = b""
+            with Image.open(source_path) as img:
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, format="JPEG", quality=85)
+                fallback_jpeg = buf.getvalue()
+            return sdk, sink, fallback_jpeg
+
+        sdk, sink, fallback_jpeg = await asyncio.to_thread(_init_sdk)
         setattr(state, "_ditto_sdk", sdk)
+        setattr(state, "_ditto_sink", sink)
+        setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
+        setattr(state, "_ditto_last_jpeg", fallback_jpeg)
+        logger.info("[Ditto] StreamSDK ready (window=%d step=%d)", self.WINDOW_SAMPLES, self.STEP_SAMPLES)
 
     async def on_interrupt(self, state: SessionState) -> None:
         state.audio_level = 0.0
+        setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
+        sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
+        if sink is not None:
+            sink.clear()
+
+    async def close_session(self, state: SessionState) -> None:
+        sdk = getattr(state, "_ditto_sdk", None)
+        if sdk is not None:
+            setattr(state, "_ditto_sdk", None)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(sdk.close)
 
     async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
         sdk = getattr(state, "_ditto_sdk", None)
-        if sdk is None:
+        sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
+        if sdk is None or sink is None:
             raise RuntimeError("Ditto StreamSDK 尚未初始化。")
 
-        def _step() -> Optional[np.ndarray]:
-            if pcm_chunk:
-                audio_f32 = np.frombuffer(pcm_chunk, dtype=np.int16).astype(np.float32) / 32768.0
-                if audio_f32.size > 0:
-                    sdk.run_chunk(audio_f32, chunksize=(3, 5, 2))
-            if hasattr(sdk, "writer_queue") and not sdk.writer_queue.empty():
-                frame_rgb = sdk.writer_queue.get_nowait()
-                return frame_rgb
-            return None
+        audio_buf: np.ndarray = getattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
+        if pcm_chunk:
+            incoming = np.frombuffer(pcm_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+            if incoming.size > 0:
+                audio_buf = np.concatenate([audio_buf, incoming])
 
-        frame_rgb = await asyncio.to_thread(_step)
-        if frame_rgb is None:
-            if state.portrait_image is not None:
-                buf = io.BytesIO()
-                state.portrait_image.save(buf, format="JPEG", quality=85)
-                return buf.getvalue()
-            return b""
+        def _feed_windows(buf: np.ndarray) -> np.ndarray:
+            while buf.size >= self.WINDOW_SAMPLES:
+                window = buf[: self.WINDOW_SAMPLES]
+                sdk.run_chunk(window, chunksize=self.CHUNKSIZE)
+                buf = buf[self.STEP_SAMPLES :]
+            return buf
 
-        img = Image.fromarray(frame_rgb)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=85)
-        return buf.getvalue()
+        if audio_buf.size >= self.WINDOW_SAMPLES:
+            audio_buf = await asyncio.to_thread(_feed_windows, audio_buf)
+        setattr(state, "_ditto_audio_buf", audio_buf)
+
+        frame_jpeg = sink.pop_latest_or_next()
+        if frame_jpeg:
+            setattr(state, "_ditto_last_jpeg", frame_jpeg)
+            return frame_jpeg
+
+        return getattr(state, "_ditto_last_jpeg", b"")
 
 
 def effective_render_interval(state: SessionState, now: float) -> float:
@@ -441,6 +519,7 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                 sender_task.cancel()
                 with contextlib.suppress(BaseException):
                     await sender_task
+            await backend.close_session(state)
             logger.info(
                 "[AvatarWS] closed (audio_chunks=%d total_kb=%.1f)",
                 audio_chunks_received,
