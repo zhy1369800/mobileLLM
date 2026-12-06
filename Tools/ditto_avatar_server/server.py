@@ -171,6 +171,7 @@ class AvatarRenderBackend:
         state: SessionState,
         is_cancelled: Callable[[], bool],
         on_preview_frame: Callable[[bytes], Awaitable[None]],
+        on_idle_reset: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         return None
 
@@ -1211,6 +1212,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         state: SessionState,
         is_cancelled: Callable[[], bool],
         on_preview_frame: Callable[[bytes], Awaitable[None]],
+        on_idle_reset: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         sdk = getattr(state, "_ditto_sdk", None)
         sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
@@ -1230,6 +1232,8 @@ class DittoStreamBackend(AvatarRenderBackend):
             fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
             if fallback_jpeg and not is_cancelled():
                 await on_preview_frame(fallback_jpeg)
+            if on_idle_reset is not None and not is_cancelled():
+                await on_idle_reset()
             return
 
         out_fps = 25.0 / float(self.render_stride)
@@ -1250,6 +1254,8 @@ class DittoStreamBackend(AvatarRenderBackend):
                 fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
                 if fallback_jpeg and not is_cancelled():
                     await on_preview_frame(fallback_jpeg)
+                if on_idle_reset is not None and not is_cancelled():
+                    await on_idle_reset()
                 return
 
             valid_clip_len = max(5, 80 - self.overlap_v2)
@@ -1359,6 +1365,13 @@ class DittoStreamBackend(AvatarRenderBackend):
                         await on_preview_frame(frame_jpeg)
                         if idx + 1 < len(transition_frames):
                             await asyncio.sleep(self.EXPRESSION_RESET_BLEND_INTERVAL)
+                    if (
+                        on_idle_reset is not None
+                        and not is_cancelled()
+                        and state.voice_state != "speaking"
+                        and not clip_lock.locked()
+                    ):
+                        await on_idle_reset()
 
 
 def effective_render_interval(state: SessionState, now: float) -> float:
@@ -1679,6 +1692,16 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                                         return
                                     await safe_send_bytes(frame_bytes)
 
+                                async def _send_idle_reset() -> None:
+                                    if (
+                                        closed_event.is_set()
+                                        or state.expression_seq != seq
+                                        or state.voice_state == "speaking"
+                                        or not clip_queue.empty()
+                                    ):
+                                        return
+                                    await safe_send_text(json.dumps({"type": "idle_reset"}))
+
                                 await backend.on_expression_change(
                                     state=state,
                                     is_cancelled=lambda: (
@@ -1688,6 +1711,7 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                                         or not clip_queue.empty()
                                     ),
                                     on_preview_frame=_send_preview,
+                                    on_idle_reset=_send_idle_reset,
                                 )
                             except asyncio.CancelledError:
                                 raise

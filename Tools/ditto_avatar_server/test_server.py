@@ -675,12 +675,23 @@ class DittoAvatarServerTests(unittest.TestCase):
             state.expression_intensity = 1.0
             state.expression_until = time.monotonic() + 5.0
             preview_frames: list[bytes] = []
+            idle_reset_count = 0
 
             async def _on_preview(jpeg_bytes: bytes) -> None:
                 preview_frames.append(jpeg_bytes)
 
-            await backend.on_expression_change(state, lambda: False, _on_preview)
+            async def _on_idle_reset() -> None:
+                nonlocal idle_reset_count
+                idle_reset_count += 1
+
+            await backend.on_expression_change(
+                state,
+                lambda: False,
+                _on_preview,
+                on_idle_reset=_on_idle_reset,
+            )
             self.assertEqual(len(preview_frames), 14)
+            self.assertEqual(idle_reset_count, 1)
             self.assertTrue(all(frame[:2] == b"\xff\xd8" for frame in preview_frames))
             self.assertEqual(preview_frames[-1], getattr(state, "_ditto_last_jpeg", b""))
             blended = DittoStreamBackend._blend_jpeg_transition(preview_frames[9], preview_frames[-1], steps=4, quality=68)
@@ -693,31 +704,53 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_roll"]), 5.0, places=4)
             self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 3.5, places=4)
 
-            # 3. Switching back to neutral restores defaults and emits 1 fallback portrait JPEG.
+            # 3. Switching back to neutral restores defaults, emits fallback JPEG, and triggers idle_reset.
             state.expression = "neutral"
             neutral_frames: list[bytes] = []
+            neutral_reset_count = 0
 
             async def _on_neutral(jpeg_bytes: bytes) -> None:
                 neutral_frames.append(jpeg_bytes)
 
-            await backend.on_expression_change(state, lambda: False, _on_neutral)
+            async def _on_neutral_reset() -> None:
+                nonlocal neutral_reset_count
+                neutral_reset_count += 1
+
+            await backend.on_expression_change(
+                state,
+                lambda: False,
+                _on_neutral,
+                on_idle_reset=_on_neutral_reset,
+            )
             self.assertEqual(len(neutral_frames), 1)
+            self.assertEqual(neutral_reset_count, 1)
             self.assertGreater(float(sdk.condition_handler.emo_seq[0, 4]), 0.9)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 0]), 0.85, places=4)
             self.assertEqual(sdk.motion_stitch.overall_ctrl_info, {"delta_pitch": 2})
 
-            # 4. During speaking, on_expression_change updates emo/pose without preview bursts.
+            # 4. During speaking, on_expression_change updates emo/pose without preview bursts or idle_reset.
             state.voice_state = "speaking"
             state.expression = "shy"
             state.expression_intensity = 1.0
             state.expression_until = time.monotonic() + 5.0
             speaking_previews: list[bytes] = []
+            speaking_reset_count = 0
 
             async def _on_speaking_preview(jpeg_bytes: bytes) -> None:
                 speaking_previews.append(jpeg_bytes)
 
-            await backend.on_expression_change(state, lambda: False, _on_speaking_preview)
+            async def _on_speaking_reset() -> None:
+                nonlocal speaking_reset_count
+                speaking_reset_count += 1
+
+            await backend.on_expression_change(
+                state,
+                lambda: False,
+                _on_speaking_preview,
+                on_idle_reset=_on_speaking_reset,
+            )
             self.assertEqual(speaking_previews, [])
+            self.assertEqual(speaking_reset_count, 0)
             self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), -3.0, places=4)
 
             state.expression = "surprised"

@@ -1091,10 +1091,12 @@ public final class RemoteStreamAvatarClient {
         currentFrame = nil
     }
 
-    private func scheduleIdlePortraitReset() {
+    private func scheduleIdlePortraitReset(delayMilliseconds: Int = 120) {
         idleResetTask?.cancel()
         idleResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
+            if delayMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            }
             guard !Task.isCancelled, let self else { return }
             guard self.lastSentVoiceState != .speaking, self.fallbackPortrait != nil else { return }
             withAnimation(.easeInOut(duration: 0.42)) {
@@ -1260,6 +1262,10 @@ public final class RemoteStreamAvatarClient {
                     fps: msg.fps,
                     cancelled: msg.cancelled ?? false
                 )
+            }
+        case "idle_reset":
+            if lastSentVoiceState != .speaking {
+                scheduleIdlePortraitReset(delayMilliseconds: 0)
             }
         case "error":
             clipStore.clearAll()
