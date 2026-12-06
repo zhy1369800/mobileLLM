@@ -17,6 +17,7 @@ struct VoiceAvatarStageView: View {
     @Bindable var container: AppContainer
     let isVisible: Bool
     let isSceneActive: Bool
+    var topSafeAreaInset: CGFloat = 0
     let onTapStage: () -> Void
     let onOpenManager: () -> Void
 
@@ -58,6 +59,23 @@ struct VoiceAvatarStageView: View {
                 .animation(Motion.select, value: activeThinkingClipURL != nil)
             }
 
+            // Subtle top scrim so status bar & transparent navigation bar remain legible over bright portraits
+            if topSafeAreaInset > 0 {
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        stops: [
+                            .init(color: Theme.bg.opacity(0.28), location: 0),
+                            .init(color: .clear, location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: topSafeAreaInset + 20)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
             // Bottom gradient blend into the chat message stream
             VStack(spacing: 0) {
                 Spacer()
@@ -83,7 +101,7 @@ struct VoiceAvatarStageView: View {
                 floatingControlRail
             }
             .padding(.horizontal, Theme.Space.lg)
-            .padding(.top, Theme.Space.sm)
+            .padding(.top, topSafeAreaInset + Theme.Space.sm)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
             // Bottom-center character name & live activity capsule (isolated so speech transcripts do not re-render 3D stage)

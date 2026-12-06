@@ -82,6 +82,7 @@ public struct VoiceChatView: View {
         }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(isAvatarMode ? .hidden : .automatic, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         #endif
         .toolbar {
@@ -1014,16 +1015,18 @@ public struct VoiceChatView: View {
 
     private var avatarCompanionLayout: some View {
         GeometryReader { geo in
-            let stageHeight = max(230, min(geo.size.height * 0.45, 420))
+            let topInset = geo.safeAreaInsets.top
+            let stageVisibleHeight = max(240, min(geo.size.height * 0.46, 420))
             VStack(spacing: 0) {
                 VoiceAvatarStageView(
                     container: container,
                     isVisible: isVisible,
                     isSceneActive: scenePhase == .active,
+                    topSafeAreaInset: topInset,
                     onTapStage: handleOrbTap,
                     onOpenManager: { showAvatarManager = true }
                 )
-                .frame(height: stageHeight)
+                .frame(height: stageVisibleHeight + topInset)
                 .clipped()
 
                 if !chat.activeSkills.isEmpty {
@@ -1053,6 +1056,8 @@ public struct VoiceChatView: View {
                     )
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height + topInset, alignment: .top)
+            .offset(y: -topInset)
         }
     }
 
