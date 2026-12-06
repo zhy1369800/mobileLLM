@@ -431,6 +431,17 @@ class DittoStreamBackend(AvatarRenderBackend):
     EXPRESSION_PREVIEW_HOLD_SECONDS = 1.2
     EXPRESSION_RESET_BLEND_STEPS = 4
     EXPRESSION_RESET_BLEND_INTERVAL = 0.045
+    DEFAULT_TAIL_AMBIENT_NOISE_STD = 0.001
+
+    @staticmethod
+    def _make_ambient_silence(count: int, noise_std: float) -> np.ndarray:
+        if count <= 0:
+            return np.zeros((0,), dtype=np.float32)
+        std = max(0.0, min(float(noise_std), 0.005))
+        if std <= 0.0:
+            return np.zeros((count,), dtype=np.float32)
+        noise = np.random.default_rng().normal(0.0, std, size=count).astype(np.float32)
+        return np.clip(noise, -std * 3.0, std * 3.0)
 
     # Official Ditto condition_handler 8-dim emo indices:
     # ['Angry', 'Disgust', 'Fear', 'Happy', 'Neutral', 'Sad', 'Surprise', 'Contempt']
@@ -691,6 +702,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         jpeg_max_size: int = 480,
         jpeg_quality: int = 68,
         lip_sync_lead_ms: int = 200,
+        tail_ambient_noise_std: float = DEFAULT_TAIL_AMBIENT_NOISE_STD,
     ) -> None:
         self.ditto_repo = ditto_repo
         self.cfg_pkl = cfg_pkl
@@ -703,6 +715,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         self.jpeg_quality = max(45, min(int(jpeg_quality), 95))
         self.lip_sync_lead_ms = max(0, min(int(lip_sync_lead_ms), 400))
         self.lip_sync_lead_frames = int(round(self.lip_sync_lead_ms / 40.0))
+        self.tail_ambient_noise_std = max(0.0, min(float(tail_ambient_noise_std), 0.005))
         self._sdk_cls: Any = None
         self._load_sdk_class()
 
@@ -1107,9 +1120,10 @@ class DittoStreamBackend(AvatarRenderBackend):
             if is_cancelled():
                 return 0, out_fps
 
+            noise_std = float(getattr(self, "tail_ambient_noise_std", self.DEFAULT_TAIL_AMBIENT_NOISE_STD))
             if samples.size > 0:
                 samples = np.concatenate(
-                    [samples, np.zeros((self.CLIP_CLOSE_MOUTH_PAD_SAMPLES,), dtype=np.float32)]
+                    [samples, self._make_ambient_silence(self.CLIP_CLOSE_MOUTH_PAD_SAMPLES, noise_std)]
                 )
 
             lead_frames = int(getattr(self, "lip_sync_lead_frames", 0))
@@ -1125,6 +1139,8 @@ class DittoStreamBackend(AvatarRenderBackend):
             body = np.zeros((body_len,), dtype=np.float32)
             if samples.size > 0:
                 body[: samples.size] = samples
+            if body_len > samples.size:
+                body[samples.size :] = self._make_ambient_silence(body_len - int(samples.size), noise_std)
             right_pad = np.zeros((self.CHUNKSIZE[2] * 640 + 80,), dtype=np.float32)
             padded_audio = np.concatenate([left_pad, body, right_pad])
 
@@ -1264,7 +1280,8 @@ class DittoStreamBackend(AvatarRenderBackend):
             chunks_per_batch = max(1, valid_clip_len // 5)
 
             left_pad = np.zeros((self.CHUNKSIZE[0] * 640,), dtype=np.float32)
-            body = np.zeros((padded_frames * 640,), dtype=np.float32)
+            noise_std = float(getattr(self, "tail_ambient_noise_std", self.DEFAULT_TAIL_AMBIENT_NOISE_STD))
+            body = self._make_ambient_silence(padded_frames * 640, noise_std)
             right_pad = np.zeros((self.CHUNKSIZE[2] * 640 + 80,), dtype=np.float32)
             padded_audio = np.concatenate([left_pad, body, right_pad])
 
@@ -1834,6 +1851,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jpeg-max-size", type=int, default=480, help="Max edge px for streamed JPEG frames (Ditto mode)")
     parser.add_argument("--jpeg-quality", type=int, default=68, help="JPEG quality 45-95 for streamed frames (Ditto mode)")
     parser.add_argument("--lip-sync-lead-ms", type=int, default=200, help="Advance lip motion by N ms (0-400, 40ms step) to cancel pipeline/UI lag")
+    parser.add_argument(
+        "--tail-ambient-noise-std",
+        type=float,
+        default=DittoStreamBackend.DEFAULT_TAIL_AMBIENT_NOISE_STD,
+        help="Micro ambient noise std (0.0-0.005, ~-60dB) on Ditto tail silence to keep subtle head motion",
+    )
     return parser.parse_args()
 
 
@@ -1870,6 +1893,7 @@ def main() -> None:
             jpeg_max_size=args.jpeg_max_size,
             jpeg_quality=args.jpeg_quality,
             lip_sync_lead_ms=args.lip_sync_lead_ms,
+            tail_ambient_noise_std=args.tail_ambient_noise_std,
         )
 
     ws_backend = select_ws_backend()

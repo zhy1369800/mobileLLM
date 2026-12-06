@@ -586,6 +586,21 @@ class DittoAvatarServerTests(unittest.TestCase):
         )
         self.assertEqual(hubert_l4[0][0], "CUDAExecutionProvider")
 
+    def test_make_ambient_silence_bounds(self) -> None:
+        zeros = DittoStreamBackend._make_ambient_silence(1600, 0.0)
+        self.assertEqual(zeros.shape, (1600,))
+        self.assertTrue(np.all(zeros == 0.0))
+
+        ambient = DittoStreamBackend._make_ambient_silence(3200, 0.001)
+        self.assertEqual(ambient.shape, (3200,))
+        rms = float(np.sqrt(np.mean(ambient * ambient)))
+        self.assertGreater(rms, 0.0005)
+        self.assertLess(rms, 0.002)
+        self.assertLessEqual(float(np.max(np.abs(ambient))), 0.003 + 1e-6)
+
+        clamped = DittoStreamBackend._make_ambient_silence(3200, 1.0)
+        self.assertLessEqual(float(np.max(np.abs(clamped))), 0.015 + 1e-6)
+
     def test_ditto_expression_mapping_and_preview_rendering(self) -> None:
         # 1. Verify 8-dim softmax mapping aligns with official Ditto condition_handler order.
         smile_vec = DittoStreamBackend._build_emo_vector([3], 1.0)
