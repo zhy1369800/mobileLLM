@@ -464,6 +464,18 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def select_ws_backend() -> str:
+    """Prefers sans-io WebSocket implementations to avoid websockets.legacy close drain AssertionError."""
+    import importlib.util
+    from uvicorn.config import WS_PROTOCOLS
+
+    if "websockets-sansio" in WS_PROTOCOLS:
+        return "websockets-sansio"
+    if "wsproto" in WS_PROTOCOLS and importlib.util.find_spec("wsproto") is not None:
+        return "wsproto"
+    return "auto"
+
+
 def main() -> None:
     import uvicorn
 
@@ -481,8 +493,10 @@ def main() -> None:
             default_source=args.source_image,
         )
 
+    ws_backend = select_ws_backend()
+    logger.info("[AvatarServer] starting mode=%s ws=%s", backend.name, ws_backend)
     app = create_app(backend=backend, api_token=args.token)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", ws=ws_backend)
 
 
 if __name__ == "__main__":
