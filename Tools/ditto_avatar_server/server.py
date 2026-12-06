@@ -202,11 +202,13 @@ class DittoStreamBackend(AvatarRenderBackend):
         cfg_pkl: Path,
         data_root: Path,
         default_source: Optional[Path] = None,
+        sampling_timesteps: int = 10,
     ) -> None:
         self.ditto_repo = ditto_repo
         self.cfg_pkl = cfg_pkl
         self.data_root = data_root
         self.default_source = default_source
+        self.sampling_timesteps = max(2, min(int(sampling_timesteps), 50))
         self._sdk_cls: Any = None
         self._load_sdk_class()
 
@@ -241,7 +243,12 @@ class DittoStreamBackend(AvatarRenderBackend):
         def _init_sdk() -> tuple[Any, _MemoryFrameSink, bytes]:
             sdk = self._sdk_cls(str(self.cfg_pkl), str(self.data_root))
             output_stub = str(runtime_dir / f"stream_{id(state)}.mp4")
-            sdk.setup(str(source_path), output_stub, online_mode=True)
+            sdk.setup(
+                str(source_path),
+                output_stub,
+                online_mode=True,
+                sampling_timesteps=self.sampling_timesteps,
+            )
 
             # Close unused disk writer and redirect rendered frames into memory sink.
             with contextlib.suppress(Exception):
@@ -540,6 +547,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ditto-repo", type=Path, default=Path("./ditto-talkinghead"))
     parser.add_argument("--cfg-pkl", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl"))
     parser.add_argument("--data-root", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_trt_Ampere_Plus"))
+    parser.add_argument("--sampling-timesteps", type=int, default=10, help="Diffusion steps for Ditto (lower is faster)")
     return parser.parse_args()
 
 
@@ -570,6 +578,7 @@ def main() -> None:
             cfg_pkl=args.cfg_pkl,
             data_root=args.data_root,
             default_source=args.source_image,
+            sampling_timesteps=args.sampling_timesteps,
         )
 
     ws_backend = select_ws_backend()
