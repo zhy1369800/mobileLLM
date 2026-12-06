@@ -154,6 +154,8 @@ class DittoAvatarServerTests(unittest.TestCase):
         backend.data_root = Path("data")
         backend.default_source = None
         backend.sampling_timesteps = 10
+        backend.jpeg_max_size = 512
+        backend.jpeg_quality = 72
         backend._sdk_cls = _FakeStreamSDK
 
         state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
@@ -168,12 +170,31 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 10)
             self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2)), (6480, (3, 5, 2))])
 
-            sdk.writer(np.zeros((64, 64, 3), dtype=np.uint8), fmt="rgb")
+            # 1. Without new rendered frames: 1st call yields initial fallback, 2nd yields empty bytes.
+            first_fallback = await backend.render_next_frame(state, None)
+            self.assertEqual(first_fallback[:2], b"\xff\xd8")
+            second_idle = await backend.render_next_frame(state, None)
+            self.assertEqual(second_idle, b"")
+
+            # 2. ingest_pcm with 6480 sine PCM16 samples triggers 1 more run_chunk call.
+            t = np.arange(6480, dtype=np.float32) / 16000.0
+            pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype(np.int16).tobytes()
+            await backend.ingest_pcm(state, pcm)
+            self.assertEqual(len(sdk.run_chunks), 3)
+            self.assertEqual(sdk.run_chunks[-1], (6480, (3, 5, 2)))
+
+            # 3. Pushing 6 oversized (600x800) frames resizes <= 512px and drops stale lag frames.
+            for idx in range(6):
+                frame_arr = np.full((600, 800, 3), idx * 30, dtype=np.uint8)
+                sdk.writer(frame_arr, fmt="rgb")
             sink = getattr(state, "_ditto_sink")
-            self.assertEqual(sink.rendered_count, 1)
+            self.assertEqual(sink.rendered_count, 6)
 
             frame = await backend.render_next_frame(state, None)
             self.assertEqual(frame[:2], b"\xff\xd8")
+            with Image.open(io.BytesIO(frame)) as decoded:
+                self.assertLessEqual(max(decoded.size), 512)
+            self.assertGreater(sink.dropped_count, 0)
 
             sdk.worker_exception = ValueError("boom")
             with self.assertRaises(RuntimeError):
