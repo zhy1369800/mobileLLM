@@ -508,7 +508,58 @@ class DittoStreamBackend(AvatarRenderBackend):
         self._sdk_cls: Any = None
         self._load_sdk_class()
 
+    @staticmethod
+    def _normalize_ort_providers(providers: Any) -> Any:
+        if not providers:
+            return providers
+        safe_cuda_opts = {
+            "cudnn_conv_algo_search": "HEURISTIC",
+            "cudnn_conv_use_max_workspace": "0",
+            "arena_extend_strategy": "kSameAsRequested",
+        }
+        normalized = []
+        for entry in providers:
+            if entry == "CUDAExecutionProvider":
+                normalized.append(("CUDAExecutionProvider", dict(safe_cuda_opts)))
+            elif (
+                isinstance(entry, (tuple, list))
+                and len(entry) == 2
+                and entry[0] == "CUDAExecutionProvider"
+                and isinstance(entry[1], dict)
+            ):
+                merged = dict(safe_cuda_opts)
+                merged.update(entry[1])
+                normalized.append(("CUDAExecutionProvider", merged))
+            else:
+                normalized.append(entry)
+        return normalized
+
+    @classmethod
+    def _patch_onnxruntime_cuda_options(cls) -> None:
+        """Prevents ORT CUDAExecutionProvider from requesting >16GB cuDNN workspace on 15GB T4."""
+        try:
+            import onnxruntime as ort
+
+            orig_init = ort.InferenceSession.__init__
+            if getattr(orig_init, "_mobilellm_patched", False):
+                return
+
+            def _safe_ort_init(self_sess: Any, *args: Any, **kwargs: Any) -> Any:
+                if "providers" in kwargs and kwargs["providers"] is not None:
+                    kwargs["providers"] = cls._normalize_ort_providers(kwargs["providers"])
+                elif len(args) >= 3 and args[2] is not None:
+                    args_list = list(args)
+                    args_list[2] = cls._normalize_ort_providers(args_list[2])
+                    args = tuple(args_list)
+                return orig_init(self_sess, *args, **kwargs)
+
+            setattr(_safe_ort_init, "_mobilellm_patched", True)
+            ort.InferenceSession.__init__ = _safe_ort_init  # type: ignore[method-assign]
+        except Exception:
+            pass
+
     def _load_sdk_class(self) -> None:
+        self._patch_onnxruntime_cuda_options()
         if not self.ditto_repo.exists():
             raise RuntimeError(f"未找到 Ditto 仓库目录：{self.ditto_repo}")
         repo_str = str(self.ditto_repo.resolve())
@@ -537,6 +588,7 @@ class DittoStreamBackend(AvatarRenderBackend):
             raise RuntimeError("Ditto 模式需要底图：请在 App 导入人像底图，或启动时传入 --source-image。")
 
         def _init_sdk() -> tuple[Any, _MemoryFrameSink, bytes, bool]:
+            self._patch_onnxruntime_cuda_options()
             sdk = self._sdk_cls(str(self.cfg_pkl), str(self.data_root))
             fp16_enabled = self._enable_cuda_fast_math_and_fp16(sdk)
             output_stub = str(runtime_dir / f"stream_{id(state)}.mp4")

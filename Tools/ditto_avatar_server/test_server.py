@@ -436,6 +436,24 @@ class DittoAvatarServerTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):
                 asyncio.run(_exercise())
 
+    def test_normalize_ort_providers_caps_cudnn_workspace(self) -> None:
+        normalized = DittoStreamBackend._normalize_ort_providers(
+            [
+                "CUDAExecutionProvider",
+                ("CUDAExecutionProvider", {"device_id": 0, "cudnn_conv_use_max_workspace": "1"}),
+                "CPUExecutionProvider",
+            ]
+        )
+        self.assertEqual(normalized[0][0], "CUDAExecutionProvider")
+        self.assertEqual(normalized[0][1]["cudnn_conv_algo_search"], "HEURISTIC")
+        self.assertEqual(normalized[0][1]["cudnn_conv_use_max_workspace"], "0")
+        self.assertEqual(normalized[0][1]["arena_extend_strategy"], "kSameAsRequested")
+
+        self.assertEqual(normalized[1][1]["device_id"], 0)
+        self.assertEqual(normalized[1][1]["cudnn_conv_use_max_workspace"], "1")
+        self.assertEqual(normalized[1][1]["cudnn_conv_algo_search"], "HEURISTIC")
+        self.assertEqual(normalized[2], "CPUExecutionProvider")
+
 
 if __name__ == "__main__":
     unittest.main()
