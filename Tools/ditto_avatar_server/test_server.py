@@ -668,7 +668,8 @@ class DittoAvatarServerTests(unittest.TestCase):
             assert sdk is not None
             sdk.chunk_counter = 0
 
-            # 2. Idle wink triggers Happy emo, low left eye_open, head roll/pitch, and emits 10 preview frames.
+            # 2. Idle wink triggers Happy emo, low left eye_open, head roll/pitch (+ = tilt up),
+            # emits 10 preview frames, then returns to closed-mouth fallback JPEG after hold.
             state.voice_state = "listening"
             state.expression = "wink"
             state.expression_intensity = 1.0
@@ -679,13 +680,14 @@ class DittoAvatarServerTests(unittest.TestCase):
                 preview_frames.append(jpeg_bytes)
 
             await backend.on_expression_change(state, lambda: False, _on_preview)
-            self.assertEqual(len(preview_frames), 10)
+            self.assertEqual(len(preview_frames), 11)
             self.assertTrue(all(frame[:2] == b"\xff\xd8" for frame in preview_frames))
+            self.assertEqual(preview_frames[-1], getattr(state, "_ditto_last_jpeg", b""))
             self.assertGreater(float(sdk.condition_handler.emo_seq[0, 3]), 0.9)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 0]), 0.05, places=4)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 1]), 0.85, places=4)
             self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_roll"]), 5.0, places=4)
-            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 1.0, places=4)
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 3.5, places=4)
 
             # 3. Switching back to neutral restores defaults and emits 1 fallback portrait JPEG.
             state.expression = "neutral"
@@ -702,7 +704,7 @@ class DittoAvatarServerTests(unittest.TestCase):
 
             # 4. During speaking, on_expression_change updates emo/pose without preview bursts.
             state.voice_state = "speaking"
-            state.expression = "smile"
+            state.expression = "shy"
             state.expression_intensity = 1.0
             state.expression_until = time.monotonic() + 5.0
             speaking_previews: list[bytes] = []
@@ -710,6 +712,17 @@ class DittoAvatarServerTests(unittest.TestCase):
             async def _on_speaking_preview(jpeg_bytes: bytes) -> None:
                 speaking_previews.append(jpeg_bytes)
 
+            await backend.on_expression_change(state, lambda: False, _on_speaking_preview)
+            self.assertEqual(speaking_previews, [])
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), -3.0, places=4)
+
+            state.expression = "surprised"
+            await backend.on_expression_change(state, lambda: False, _on_speaking_preview)
+            self.assertEqual(speaking_previews, [])
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 7.0, places=4)
+            self.assertGreater(float(sdk.condition_handler.emo_seq[0, 6]), 0.9)
+
+            state.expression = "smile"
             await backend.on_expression_change(state, lambda: False, _on_speaking_preview)
             self.assertEqual(speaking_previews, [])
             self.assertGreater(float(sdk.condition_handler.emo_seq[0, 3]), 0.9)
@@ -735,7 +748,9 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(sdk.motion_stitch.overall_ctrl_info, {"delta_pitch": 2})
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):
+            with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}), mock.patch.object(
+                DittoStreamBackend, "EXPRESSION_PREVIEW_HOLD_SECONDS", 0.02
+            ):
                 asyncio.run(_exercise())
 
 

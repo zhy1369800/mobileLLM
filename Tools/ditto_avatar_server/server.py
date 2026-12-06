@@ -427,18 +427,20 @@ class DittoStreamBackend(AvatarRenderBackend):
     MAX_DOWNSTREAM_FRAMES = 3                  # Cap decode/putback/writer queues during playback
     STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
     CLIP_CLOSE_MOUTH_PAD_SAMPLES = 3200        # Append 0.20s silence so mouth closes smoothly at clip end
+    EXPRESSION_PREVIEW_HOLD_SECONDS = 1.2
 
     # Official Ditto condition_handler 8-dim emo indices:
     # ['Angry', 'Disgust', 'Fear', 'Happy', 'Neutral', 'Sad', 'Surprise', 'Contempt']
+    # Verified on Ditto pipeline: delta_pitch > 0 tilts chin up, < 0 tilts chin down.
     EXPRESSION_PRESETS: dict[str, dict[str, Any]] = {
         "neutral": {"emo": [4]},
-        "smile": {"emo": [3], "delta_pitch": -1.5, "delta_roll": 3.0},
-        "wink": {"emo": [3], "delta_pitch": -1.0, "delta_yaw": -3.0, "delta_roll": 5.0, "wink_left": True},
-        "pout": {"emo": [5, 7], "delta_pitch": 2.0, "delta_roll": -5.0},
-        "puff_cheeks": {"emo": [0, 7], "delta_pitch": 3.0, "delta_yaw": 4.0},
-        "shy": {"emo": [3, 2], "delta_pitch": 5.5, "delta_yaw": 6.5, "delta_roll": -3.5},
-        "surprised": {"emo": [6], "delta_pitch": -4.5, "eye_open_scale": 1.15},
-        "thinking": {"emo": [4, 7], "delta_pitch": -3.5, "delta_yaw": -4.0, "delta_roll": 6.5},
+        "smile": {"emo": [3], "delta_pitch": 2.0, "delta_roll": 3.0},
+        "wink": {"emo": [3], "delta_pitch": 1.5, "delta_yaw": -3.0, "delta_roll": 5.0, "wink_left": True},
+        "pout": {"emo": [5, 7], "delta_pitch": -2.5, "delta_roll": -5.0},
+        "puff_cheeks": {"emo": [0, 7], "delta_pitch": -2.0, "delta_yaw": 4.0},
+        "shy": {"emo": [3, 2], "delta_pitch": -5.0, "delta_yaw": 6.5, "delta_roll": -3.5},
+        "surprised": {"emo": [6], "delta_pitch": 5.0, "eye_open_scale": 1.15},
+        "thinking": {"emo": [4, 7], "delta_pitch": 3.5, "delta_yaw": -4.0, "delta_roll": 6.5},
     }
 
     @staticmethod
@@ -1200,6 +1202,7 @@ class DittoStreamBackend(AvatarRenderBackend):
             return
 
         out_fps = 25.0 / float(self.render_stride)
+        completed_preview = False
         async with clip_lock:
             if is_cancelled() or state.voice_state == "speaking":
                 return
@@ -1292,6 +1295,7 @@ class DittoStreamBackend(AvatarRenderBackend):
                 self._trim_sdk_queues(sdk, flush_all=True)
                 sink.clear()
 
+            completed_preview = (not is_cancelled()) and sent_frames > 0
             logger.info(
                 "[Ditto] expression preview expr=%s frames=%d/%d elapsed=%.2fs",
                 active_expr,
@@ -1299,6 +1303,18 @@ class DittoStreamBackend(AvatarRenderBackend):
                 expected_total_sink_frames,
                 time.monotonic() - t0,
             )
+
+        if completed_preview:
+            fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
+            if fallback_jpeg:
+                hold_s = max(0.0, min(float(self.EXPRESSION_PREVIEW_HOLD_SECONDS), state.expression_until - time.monotonic()))
+                hold_deadline = time.monotonic() + hold_s
+                while time.monotonic() < hold_deadline:
+                    if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
+                        return
+                    await asyncio.sleep(min(0.05, max(0.005, hold_deadline - time.monotonic())))
+                if not is_cancelled() and state.voice_state != "speaking" and not clip_lock.locked():
+                    await on_preview_frame(fallback_jpeg)
 
 
 def effective_render_interval(state: SessionState, now: float) -> float:
