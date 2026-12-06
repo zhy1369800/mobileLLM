@@ -1,0 +1,109 @@
+# Google Colab 一键部署与重连恢复指南
+
+Google Colab 每次分配新虚拟机时都会清空 `/content/` 目录与临时安装的 Python 包（只有挂载的 Google Drive `/content/drive/MyDrive` 会保留）。
+
+按下面步骤建好 Notebook 单元格后，可在任意新 Colab GPU（建议 **L4 24GB**）上快速恢复远端 Ditto 数字人服务；在 Colab 中点击单元格右上角 `⋮ -> 表单 -> 隐藏代码` 即可折叠成一键运行按钮。
+
+---
+
+## 一、单元格 1：一键安装依赖、拉取代码与下载权重
+
+> 仅在新建或重连后的空环境跑一次（约 2~3 分钟）。已避开 `cuda-python 13.x` 导入兼容问题和旧版 `huggingface-cli` 废弃问题。
+
+```python
+#@title 🚀 1. 一键安装 Ditto 依赖与权重（新会话跑一次）
+import os
+
+!pip -q install -U fastapi uvicorn wsproto pillow numpy filetype mediapipe polygraphy huggingface_hub
+!pip -q install "cuda-python==12.8.0"
+
+if not os.path.exists("/content/ditto-talkinghead"):
+    !git clone https://github.com/antgroup/ditto-talkinghead.git /content/ditto-talkinghead
+
+!hf download digital-avatar/ditto-talkinghead --local-dir /content/ditto-talkinghead/checkpoints
+
+# 下载 Cloudflare 免费内网穿透工具
+!wget -q -O /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+!chmod +x /usr/local/bin/cloudflared
+print("✅ 环境与权重全部就绪！请把本地 Tools/ditto_avatar_server/server.py 上传到 /content/server.py。")
+```
+
+### 可选：用 Google Drive 持久化 6.9GB 权重（重连 30 秒复活）
+
+如果不想每次重连都重新下载 `checkpoints`，可在首次下载完后把权重拷进 Google Drive，以后每次重连只需软链接过去：
+
+```python
+#@title 💾 可选：挂载 Google Drive 复用权重缓存
+import os
+from google.colab import drive
+
+drive.mount("/content/drive")
+drive_ckpt = "/content/drive/MyDrive/ditto_checkpoints"
+local_ckpt = "/content/ditto-talkinghead/checkpoints"
+
+if os.path.exists(drive_ckpt) and not os.path.exists(local_ckpt):
+    os.symlink(drive_ckpt, local_ckpt)
+    print("✅ 已从 Google Drive 秒挂载权重！")
+elif os.path.exists(local_ckpt) and not os.path.exists(drive_ckpt):
+    !cp -r {local_ckpt} {drive_ckpt}
+    print("✅ 已备份权重到 Google Drive！")
+```
+
+---
+
+## 二、单元格 2：上传 `server.py` 后一键启动服务与隧道
+
+先将本地仓库中的 [server.py](./server.py) 拖入 Colab 左侧文件栏 `/content/` 目录覆盖，再运行此单元格：
+
+```python
+#@title 🔄 2. 启动 Ditto 服务 + Cloudflare 隧道
+!pkill -f server.py || true
+!pkill -f cloudflared || true
+!sleep 1
+
+!nohup python -u /content/server.py \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --mode ditto \
+  --token my-secret-token \
+  --sampling-timesteps 6 \
+  --overlap-v2 65 \
+  --render-stride 2 \
+  --jpeg-max-size 400 \
+  --jpeg-quality 62 \
+  --ditto-repo /content/ditto-talkinghead \
+  --cfg-pkl /content/ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_pytorch.pkl \
+  --data-root /content/ditto-talkinghead/checkpoints/ditto_pytorch \
+  > /content/server.log 2>&1 &
+
+!nohup cloudflared tunnel --url http://127.0.0.1:8765 > /content/cf.log 2>&1 &
+
+import time, re
+time.sleep(5)
+!cat /content/server.log
+cf_text = open("/content/cf.log").read()
+urls = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", cf_text)
+print("\n🌐 本次手机填写的地址:", urls[-1] if urls else "暂未获取到，请稍后查看 /content/cf.log")
+```
+
+### 常用参数说明
+
+| 参数 | 当前推荐值 | 说明 |
+| :--- | :--- | :--- |
+| `--token` | `my-secret-token` | Bearer 鉴权密钥，需与 App「数字人管理」一致 |
+| `--sampling-timesteps` | `6` | 扩散步数（`4~10`，越小越快，画质略降） |
+| `--overlap-v2` | `65` | 在线滑动窗口重叠帧（`65` 对应每批 15 帧，`70` 对应每批 10 帧） |
+| `--render-stride` | `2` | 渲染抽帧步长（`2` = 12.5 fps，`3` = 8.3 fps，带宽吃紧时可改 `3`） |
+| `--jpeg-max-size` | `400` | 下发图片长边像素上限（`360~512`） |
+| `--jpeg-quality` | `62` | 下发 JPEG 压缩质量（`55~72`，跨国隧道建议 `55~65`） |
+
+> 每次 `cloudflared` 重启会分配新的 `https://xxxx.trycloudflare.com` 临时域名，需在 App「数字人管理 → 远端服务地址」同步更新后点一次「测试连接」。
+
+---
+
+## 三、单元格 3：查看实时服务日志
+
+```python
+#@title 📋 3. 查看最新服务日志
+!tail -n 45 /content/server.log
+```
