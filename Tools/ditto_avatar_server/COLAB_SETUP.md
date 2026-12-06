@@ -154,3 +154,29 @@ print("\n🌐 本次手机填写的地址:", urls[-1] if urls else "暂未获取
    - **L4 / 30系 / 40系（Ampere+）**：直接复用权重包自带的 `ditto_trt_Ampere_Plus`；
    - **T4 等老架构显卡**：需先在目标机器运行 `ditto-talkinghead/scripts/cvt_onnx_to_trt.py` 转换出本地 TensorRT engine；
    - **公网接入**：直接用服务器公网 IP（`http://<IP>:8765`）或 Nginx 反代配置 `wss://` 域名，在 App「数字人管理」填入即可。
+
+---
+
+## 五、后续视频通道演进方向：H.264 + 原生 `VideoToolbox`
+
+当迁移到支持 25~40 fps 满血渲染的 TensorRT 8 GPU 后，如需进一步拉高画质（如 720p@25fps）并大幅压低带宽，**无需引入重型 WebRTC 或商业 RTC SDK**，只需把现有 WebSocket 的视频帧格式从 JPEG 升级为 **H.264**：
+
+### 核心架构
+
+- **视频通道**：服务端以零延迟配置（NVENC / `libx264 -tune zerolatency`）编为 H.264 流，通过现有 WebSocket 下发；客户端用系统原生 `VideoToolbox` 硬解 + `AVSampleBufferDisplayLayer` 渲染。
+- **音频与打断**：完全复用现有 `AVAudioEngine` + VPIO 硬件 AEC + 关键词/自由打断 + 三套 TTS（Apple / 本地 MLX / 云端 TTS），**一行不改**。
+
+### 核心收益
+
+| 对比维度 | 相比当前 JPEG 方案 | 相比引入 WebRTC / 商业 RTC SDK |
+| :--- | :--- | :--- |
+| **App 包体增量** | 仍为 **0 MB**（纯系统框架） | 省去 5~150 MB 第三方库与编译维护 |
+| **带宽与画质** | 带宽降 **3~5 倍**，720p@25fps 仅需 **~60 KB/s** | 同等极低码率 |
+| **音频与 AEC** | 零影响 | 彻底避免 `RTCAudioSession` 抢占 `AVAudioSession` 导致回声或打断失效 |
+| **硬件功耗与开源** | `VideoToolbox` 硬解功耗更低，画面更锐利 | 完全开源可控，无厂商账号与按分钟计费绑定 |
+
+### 保证“秒打断、不花屏”的关键要点
+
+1. **零 B 帧编码**：强制关闭 B 帧（`bf=0`、Baseline Profile），消除解码重排延迟；
+2. **首帧与打断后强制 IDR**：每句 `clip` 开头或打断重开时第一帧必发带 SPS/PPS 的 IDR 关键帧（平时 GOP 设 0.5~1s），避免马赛克/绿屏；
+3. **客户端即时清层**：打断瞬间调用 `AVSampleBufferDisplayLayer.flushAndRemoveImage()` 清空硬解缓冲，切回本地自然闭嘴人像底图，并重置 `CMTimebase` 音画时钟。
