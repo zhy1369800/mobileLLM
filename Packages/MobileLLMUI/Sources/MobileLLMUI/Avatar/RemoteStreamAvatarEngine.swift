@@ -535,6 +535,7 @@ public final class RemoteStreamAvatarClient {
             portraitLoadTask?.cancel()
             portraitLoadTask = nil
             cachedPortraitURL = portraitURL
+            currentFrame = nil
             portraitLoadGeneration &+= 1
 
             if let portraitURL {
@@ -598,6 +599,9 @@ public final class RemoteStreamAvatarClient {
         let endpointKey = "\(wsURL.absoluteString)|\(resolvedModel)|\(ctx.apiKey)|\(portraitMarker)"
 
         if configuredEndpointKey != endpointKey || activeTask == nil {
+            if configuredEndpointKey != endpointKey {
+                currentFrame = nil
+            }
             configuredEndpointKey = endpointKey
             reconnectAttempt = 0
             connect(
@@ -951,7 +955,7 @@ private struct RemoteAvatarStageView: View {
                         .font(.system(size: 36, weight: .light))
                         .foregroundStyle(Theme.accent)
                     if RemoteAvatarProtocol.websocketURL(from: context.remoteBaseURL) == nil {
-                        Text("远端数字人流未连接")
+                        Text("远端 Ditto 未配置")
                             .font(.headline)
                             .foregroundStyle(Theme.textPrimary)
                         Text("请在数字人管理中填写 Ditto 服务地址、Token，并可导入一张人像底图。")
@@ -976,7 +980,7 @@ private struct RemoteAvatarStageView: View {
                                 .foregroundStyle(Theme.textSecondary)
                                 .multilineTextAlignment(.center)
                         case .idle, .connected:
-                            Text("远端数字人已就绪")
+                            Text("远端 Ditto 已就绪")
                                 .font(.headline)
                                 .foregroundStyle(Theme.textPrimary)
                             Text("点击开始语音通话，或在数字人管理中导入 AI 人像底图。")

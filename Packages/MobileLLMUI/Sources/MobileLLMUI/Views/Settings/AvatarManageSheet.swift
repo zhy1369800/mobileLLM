@@ -187,7 +187,7 @@ struct AvatarManageSheet: View {
                 } else if settings.avatarEngineKind == .remoteStream {
                     Divider().background(Theme.hairline)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("远端数字人服务地址（Ditto WebSocket / HTTP）")
+                        Text("Ditto 服务地址（HTTP / WebSocket）")
                             .font(.caption)
                             .foregroundStyle(Theme.textTertiary)
                         TextField(
@@ -238,7 +238,7 @@ struct AvatarManageSheet: View {
                             }
                         }
 
-                        Text("角色 / 模型 ID")
+                        Text("Ditto 角色 / 模型标识（可选）")
                             .font(.caption)
                             .foregroundStyle(Theme.textTertiary)
                         TextField(
@@ -284,10 +284,14 @@ struct AvatarManageSheet: View {
                 }
 
                 if !currentEngine.isReady {
-                    Text(currentEngine.unavailableReason ?? "当前模式为扩展预留槽位，需先配置对应后端才能驱动数字人舞台。")
-                        .font(.caption2)
-                        .foregroundStyle(Theme.fitAmber)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        settings.avatarEngineKind == .remoteStream
+                            ? "需搭配 Tools/ditto_avatar_server 服务端运行，支持 --mode mock 联调与 --mode ditto GPU 推理。"
+                            : "当前模式为扩展预留槽位，需先配置对应后端才能驱动数字人舞台；如需立即体验请切回「原生 3D」。"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(Theme.fitAmber)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .studioCard()

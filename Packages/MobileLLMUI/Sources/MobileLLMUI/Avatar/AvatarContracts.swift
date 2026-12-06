@@ -48,7 +48,7 @@ public enum AvatarEngineKind: String, CaseIterable, Codable, Sendable, Identifia
         switch self {
         case .builtin3D: return "原生 3D (SceneKit)"
         case .localLipSync: return "端侧嘴型 (CoreML / MLX)"
-        case .remoteStream: return "远端数字人流 / API"
+        case .remoteStream: return "远端 Ditto 数字人流"
         }
     }
 
@@ -56,7 +56,7 @@ public enum AvatarEngineKind: String, CaseIterable, Codable, Sendable, Identifia
         switch self {
         case .builtin3D: return "原生 3D"
         case .localLipSync: return "端侧嘴型"
-        case .remoteStream: return "远端 API"
+        case .remoteStream: return "远端 Ditto"
         }
     }
 
@@ -67,7 +67,7 @@ public enum AvatarEngineKind: String, CaseIterable, Codable, Sendable, Identifia
         case .localLipSync:
             return "扩展槽位：后续接入本地 CoreML / MLX 嘴型模型（如 LiteAvatar / FeatherTalk / MuseTalk）。"
         case .remoteStream:
-            return "对接自建 Ditto / LivePortrait 实时数字人 WebSocket 流，支持 Bearer 鉴权与 AI 人像底图。"
+            return "对接自建 Ditto 实时数字人服务（WebSocket 16kHz 音频驱动），支持 Bearer Token 鉴权、AI 人像底图与微表情同步。"
         }
     }
 
@@ -357,7 +357,7 @@ public final class UnconfiguredRemoteStreamAvatarEngine: AvatarEngine {
     public let kind: AvatarEngineKind = .remoteStream
     public let displayName: String = AvatarEngineKind.remoteStream.displayName
     public let isReady: Bool = false
-    public let unavailableReason: String? = "尚未接入远端数字人服务（Ditto / LivePortrait / 火山 / HeyGen）。"
+    public let unavailableReason: String? = "尚未接入远端 Ditto 数字人服务。"
 
     public init() {}
 
