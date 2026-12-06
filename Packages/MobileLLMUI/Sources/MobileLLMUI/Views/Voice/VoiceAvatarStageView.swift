@@ -108,7 +108,8 @@ struct VoiceAvatarStageView: View {
         let settings = container.settings
         let hasActiveExpression = controller.currentExpression != nil
         let isStageIdle = !session.isActive && !hasActiveExpression
-        let isStagePaused = !isVisible || !isSceneActive || activeThinkingClipURL != nil || isStageIdle
+        let pauseForThinkingClip = (activeThinkingClipURL != nil) && (controller.activeEngineKind != .remoteStream)
+        let isStagePaused = !isVisible || !isSceneActive || pauseForThinkingClip || isStageIdle
 
         let context = AvatarStageRenderContext(
             profile: controller.activeProfile,
@@ -123,6 +124,7 @@ struct VoiceAvatarStageView: View {
             remoteBaseURL: settings.remoteAvatarBaseURL,
             remoteModelID: settings.remoteAvatarModelID,
             remoteAPIKeyProvider: { container.remoteAvatarAPIKey() },
+            remoteCredentialRevision: container.remoteAvatarCredentialRevision,
             localLipSyncModelPath: settings.localLipSyncModelPath,
             visemeProvider: { session.currentVisemeFrame() },
             levelProvider: {

@@ -474,6 +474,20 @@ public final class RemoteStreamAvatarClient {
     @ObservationIgnored private var lastSentExpressionIssuedAt: TimeInterval?
     @ObservationIgnored private var cachedPortraitURL: URL?
     @ObservationIgnored private var cachedPortraitBase64: String?
+    @ObservationIgnored private var portraitLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var portraitLoadGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingSyncContext: PendingSyncContext?
+
+    private struct PendingSyncContext {
+        let baseURL: String
+        let modelID: String
+        let apiKey: String
+        let portraitURL: URL?
+        let voiceState: VoiceChatState
+        let preferredFPS: Int
+        let isPaused: Bool
+        let expression: AvatarExpressionRequest?
+    }
 
     public init(urlSession: URLSession = .shared) {
         self.urlSession = urlSession
@@ -506,22 +520,82 @@ public final class RemoteStreamAvatarClient {
         isPaused: Bool,
         expression: AvatarExpressionRequest?
     ) {
-        refreshPortraitIfNeeded(portraitURL: portraitURL)
+        let ctx = PendingSyncContext(
+            baseURL: baseURL,
+            modelID: modelID,
+            apiKey: apiKey,
+            portraitURL: portraitURL,
+            voiceState: voiceState,
+            preferredFPS: preferredFPS,
+            isPaused: isPaused,
+            expression: expression
+        )
 
-        guard let wsURL = RemoteAvatarProtocol.websocketURL(from: baseURL) else {
+        if cachedPortraitURL != portraitURL {
+            portraitLoadTask?.cancel()
+            portraitLoadTask = nil
+            cachedPortraitURL = portraitURL
+            portraitLoadGeneration &+= 1
+
+            if let portraitURL {
+                if RemoteAvatarProtocol.websocketURL(from: baseURL) == nil {
+                    disconnect(clearFrame: true, state: .idle)
+                } else if isPaused {
+                    disconnect(clearFrame: false, state: .idle)
+                }
+                pendingSyncContext = ctx
+                let loadGen = portraitLoadGeneration
+                portraitLoadTask = Task { @MainActor [weak self] in
+                    let loaded = await Self.loadAndEncodePortrait(at: portraitURL)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.portraitLoadGeneration == loadGen
+                    else { return }
+
+                    self.fallbackPortrait = loaded.image
+                    self.cachedPortraitBase64 = loaded.base64
+                    self.portraitLoadTask = nil
+
+                    if let pending = self.pendingSyncContext {
+                        self.pendingSyncContext = nil
+                        self.applySyncContext(pending)
+                    }
+                }
+                return
+            } else {
+                fallbackPortrait = nil
+                cachedPortraitBase64 = nil
+                pendingSyncContext = nil
+            }
+        } else if portraitLoadTask != nil {
+            pendingSyncContext = ctx
+            if RemoteAvatarProtocol.websocketURL(from: baseURL) == nil {
+                disconnect(clearFrame: true, state: .idle)
+            } else if isPaused {
+                disconnect(clearFrame: false, state: .idle)
+            }
+            return
+        }
+
+        pendingSyncContext = nil
+        applySyncContext(ctx)
+    }
+
+    private func applySyncContext(_ ctx: PendingSyncContext) {
+        guard let wsURL = RemoteAvatarProtocol.websocketURL(from: ctx.baseURL) else {
             disconnect(clearFrame: true, state: .idle)
             return
         }
 
-        if isPaused {
+        if ctx.isPaused {
             disconnect(clearFrame: false, state: .idle)
             return
         }
 
-        let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = ctx.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedModel = trimmedModel.isEmpty ? "ditto-default" : trimmedModel
-        let portraitMarker = portraitURL?.path ?? ""
-        let endpointKey = "\(wsURL.absoluteString)|\(resolvedModel)|\(apiKey)|\(portraitMarker)"
+        let portraitMarker = ctx.portraitURL?.path ?? ""
+        let endpointKey = "\(wsURL.absoluteString)|\(resolvedModel)|\(ctx.apiKey)|\(portraitMarker)"
 
         if configuredEndpointKey != endpointKey || activeTask == nil {
             configuredEndpointKey = endpointKey
@@ -529,19 +603,19 @@ public final class RemoteStreamAvatarClient {
             connect(
                 wsURL: wsURL,
                 modelID: resolvedModel,
-                apiKey: apiKey,
-                fps: max(15, min(preferredFPS, 30)),
-                voiceState: voiceState
+                apiKey: ctx.apiKey,
+                fps: max(15, min(ctx.preferredFPS, 30)),
+                voiceState: ctx.voiceState
             )
             return
         }
 
-        if lastSentVoiceState != voiceState {
-            lastSentVoiceState = voiceState
-            sendMessage(.state(voiceState))
+        if lastSentVoiceState != ctx.voiceState {
+            lastSentVoiceState = ctx.voiceState
+            sendMessage(.state(ctx.voiceState))
         }
 
-        pollExpression(expression)
+        pollExpression(ctx.expression)
     }
 
     public func pollExpression(_ expression: AvatarExpressionRequest?) {
@@ -554,6 +628,7 @@ public final class RemoteStreamAvatarClient {
 
     public func disconnect(clearFrame: Bool, state: ConnectionState = .idle) {
         connectionGeneration &+= 1
+        pendingSyncContext = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()
@@ -718,28 +793,18 @@ public final class RemoteStreamAvatarClient {
         return String(data: data, encoding: .utf8)
     }
 
-    private func refreshPortraitIfNeeded(portraitURL: URL?) {
-        guard cachedPortraitURL != portraitURL else { return }
-        cachedPortraitURL = portraitURL
-        guard let portraitURL,
-              let rawData = try? Data(contentsOf: portraitURL)
-        else {
-            fallbackPortrait = nil
-            cachedPortraitBase64 = nil
-            return
-        }
-
-        if let cgImage = Self.decodeCGImageSync(from: rawData) {
-            fallbackPortrait = cgImage
-            if let jpegData = Self.encodeScaledJPEG(cgImage: cgImage, maxDimension: 1024) {
-                cachedPortraitBase64 = jpegData.base64EncodedString()
-            } else {
-                cachedPortraitBase64 = rawData.base64EncodedString()
+    private nonisolated static func loadAndEncodePortrait(at url: URL) async -> (image: CGImage?, base64: String?) {
+        await Task.detached(priority: .userInitiated) {
+            guard let rawData = try? Data(contentsOf: url),
+                  let cgImage = decodeCGImageSync(from: rawData)
+            else {
+                return (nil, nil)
             }
-        } else {
-            fallbackPortrait = nil
-            cachedPortraitBase64 = nil
-        }
+            if let jpegData = encodeScaledJPEG(cgImage: cgImage, maxDimension: 1024) {
+                return (cgImage, jpegData.base64EncodedString())
+            }
+            return (cgImage, rawData.base64EncodedString())
+        }.value
     }
 
     private nonisolated static func decodeCGImage(from data: Data) async -> CGImage? {
@@ -894,12 +959,31 @@ private struct RemoteAvatarStageView: View {
                             .foregroundStyle(Theme.textSecondary)
                             .multilineTextAlignment(.center)
                     } else {
-                        ProgressView()
-                            .controlSize(.regular)
-                        Text(client.connectionState.statusLabel)
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                            .multilineTextAlignment(.center)
+                        switch client.connectionState {
+                        case .connecting:
+                            ProgressView()
+                                .controlSize(.regular)
+                            Text(client.connectionState.statusLabel)
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .multilineTextAlignment(.center)
+                        case .error(let reason):
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Theme.fitAmber)
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .multilineTextAlignment(.center)
+                        case .idle, .connected:
+                            Text("远端数字人已就绪")
+                                .font(.headline)
+                                .foregroundStyle(Theme.textPrimary)
+                            Text("点击开始语音通话，或在数字人管理中导入 AI 人像底图。")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .multilineTextAlignment(.center)
+                        }
                     }
                 }
                 .padding(Theme.Space.lg)
@@ -934,6 +1018,7 @@ private struct RemoteAvatarStageView: View {
         }
         .onChange(of: context.remoteBaseURL) { _, _ in syncClient() }
         .onChange(of: context.remoteModelID) { _, _ in syncClient() }
+        .onChange(of: context.remoteCredentialRevision) { _, _ in syncClient() }
         .onChange(of: context.portraitURL) { _, _ in syncClient() }
         .onChange(of: context.voiceState) { _, _ in syncClient() }
         .onChange(of: context.isPaused) { _, _ in syncClient() }

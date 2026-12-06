@@ -146,9 +146,13 @@ final class RemoteStreamAvatarTests: XCTestCase {
         XCTAssertTrue(remoteEngine.isReady)
         XCTAssertTrue(remoteEngine.supportsExpressions)
 
+        let initialRevision = container.remoteAvatarCredentialRevision
         container.saveRemoteAvatarAPIKey("  my-bearer-token  ")
         XCTAssertEqual(container.remoteAvatarAPIKey(), "my-bearer-token")
+        XCTAssertEqual(container.remoteAvatarCredentialRevision, initialRevision + 1)
+
         container.saveRemoteAvatarAPIKey("   ")
         XCTAssertEqual(container.remoteAvatarAPIKey(), "")
+        XCTAssertEqual(container.remoteAvatarCredentialRevision, initialRevision + 2)
     }
 }

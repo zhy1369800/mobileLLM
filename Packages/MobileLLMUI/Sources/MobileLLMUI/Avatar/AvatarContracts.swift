@@ -263,6 +263,7 @@ public struct AvatarStageRenderContext {
     public let remoteBaseURL: String
     public let remoteModelID: String
     public let remoteAPIKeyProvider: @MainActor () -> String
+    public let remoteCredentialRevision: UInt64
     public let localLipSyncModelPath: String
     public let visemeProvider: @Sendable () -> AvatarVisemeFrame
     public let levelProvider: @Sendable () -> Float
@@ -280,6 +281,7 @@ public struct AvatarStageRenderContext {
         remoteBaseURL: String,
         remoteModelID: String,
         remoteAPIKeyProvider: @escaping @MainActor () -> String = { "" },
+        remoteCredentialRevision: UInt64 = 0,
         localLipSyncModelPath: String,
         visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
         levelProvider: @escaping @Sendable () -> Float,
@@ -296,6 +298,7 @@ public struct AvatarStageRenderContext {
         self.remoteBaseURL = remoteBaseURL
         self.remoteModelID = remoteModelID
         self.remoteAPIKeyProvider = remoteAPIKeyProvider
+        self.remoteCredentialRevision = remoteCredentialRevision
         self.localLipSyncModelPath = localLipSyncModelPath
         self.visemeProvider = visemeProvider
         self.levelProvider = levelProvider

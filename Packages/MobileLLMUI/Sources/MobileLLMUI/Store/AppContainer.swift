@@ -25,6 +25,8 @@ public final class AppContainer {
     public let speech: StreamingSpeechCoordinator
     public let chat: ChatStore
     public let voiceChat: VoiceChatSession
+    /// Incremented whenever the remote avatar Bearer token changes so live stages reconnect immediately.
+    public private(set) var remoteAvatarCredentialRevision: UInt64 = 0
     /// The per-conversation skill packs (Skills v1). Persisted beside the conversation records + tool
     /// memory; surfaced to the composer's Skill menu and the management screen.
     public let skills: SkillStore
@@ -523,6 +525,7 @@ public final class AppContainer {
         } else {
             try? openAICredentials.saveAPIKey(trimmed, serviceID: AppSettings.remoteAvatarKeychainServiceID)
         }
+        remoteAvatarCredentialRevision &+= 1
     }
 
     /// Free the resident model's weights while idle (app backgrounded, or the user left the chat), but
