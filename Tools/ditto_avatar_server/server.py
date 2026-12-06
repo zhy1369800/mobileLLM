@@ -599,6 +599,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_skipped_warp_frames", 0)
         setattr(state, "_ditto_clip_lock", asyncio.Lock())
         setattr(state, "_ditto_clip_mode", False)
+        setattr(state, "_ditto_needs_quiet_drain", False)
         logger.info(
             "[Ditto] StreamSDK ready (overlap_v2=%d steps=%d stride=%d fp16=%s jpeg=%dpx@q%d)",
             self.overlap_v2,
@@ -612,12 +613,52 @@ class DittoStreamBackend(AvatarRenderBackend):
     async def on_interrupt(self, state: SessionState) -> None:
         state.audio_level = 0.0
         setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
+        setattr(state, "_ditto_needs_quiet_drain", True)
         sdk = getattr(state, "_ditto_sdk", None)
         if sdk is not None:
             self._trim_sdk_queues(sdk, flush_all=True)
         sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
         if sink is not None:
             sink.clear()
+
+    async def _drain_after_cancel_if_needed(
+        self,
+        state: SessionState,
+        sdk: Any,
+        sink: _MemoryFrameSink,
+    ) -> None:
+        if not getattr(state, "_ditto_needs_quiet_drain", False):
+            return
+        self._trim_sdk_queues(sdk, flush_all=True)
+        sink.clear()
+
+        if getattr(sdk, "thread_list", None):
+            queue_attrs = (
+                "audio2motion_queue",
+                "motion_stitch_queue",
+                "warp_f3d_queue",
+                "decode_f3d_queue",
+                "putback_queue",
+                "writer_queue",
+            )
+            quiet_since = time.monotonic()
+            deadline = quiet_since + 0.9
+            while time.monotonic() < deadline:
+                trimmed = self._trim_sdk_queues(sdk, flush_all=True)
+                had_sink_frames = sink.pop_exact_next() is not None
+                if had_sink_frames:
+                    sink.clear()
+                any_non_empty = any(
+                    (q := getattr(sdk, attr, None)) is not None and hasattr(q, "empty") and not q.empty()
+                    for attr in queue_attrs
+                )
+                if trimmed > 0 or had_sink_frames or any_non_empty:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= 0.12:
+                    break
+                await asyncio.sleep(0.02)
+
+        setattr(state, "_ditto_needs_quiet_drain", False)
 
     async def on_voice_state_change(self, state: SessionState, prev_state: str, new_state: str) -> None:
         if prev_state == "speaking" and new_state in ("listening", "idle"):
@@ -769,6 +810,7 @@ class DittoStreamBackend(AvatarRenderBackend):
             if sdk is None or sink is None:
                 raise RuntimeError("Ditto StreamSDK 尚未初始化。")
             self._raise_if_worker_failed(sdk)
+            await self._drain_after_cancel_if_needed(state, sdk, sink)
 
             samples = await asyncio.to_thread(decode_audio_to_float32_16k, audio_bytes, audio_format)
             if is_cancelled():
@@ -816,6 +858,7 @@ class DittoStreamBackend(AvatarRenderBackend):
                 while received < expected_total_sink_frames and time.monotonic() < deadline:
                     self._raise_if_worker_failed(sdk)
                     if is_cancelled():
+                        setattr(state, "_ditto_needs_quiet_drain", True)
                         await feed_task
                         self._trim_sdk_queues(sdk, flush_all=True)
                         sink.clear()

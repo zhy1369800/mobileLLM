@@ -1879,8 +1879,10 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         let expectedGen = currentGeneration()
         let ext = Self.encodedAudioFileExtension(for: data)
 
+        var isClipSyncMode = false
         var activeClipSync: (clipID: String, hooks: RemoteAvatarClipSyncHooks)?
         if let hooks = currentRemoteClipSyncHooks(), hooks.isActive() {
+            isClipSyncMode = true
             let clipID = RemoteAvatarProtocol.clipIdentifier(for: data)
             let ready = await hooks.prepareClip(clipID, data, ext, 8.0)
             try Task.checkCancellation()
@@ -1892,7 +1894,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         }
 
         let baseRenderSample = currentPlayerRenderSampleTime()
-        let suppressStreamTap = activeClipSync != nil
+        let suppressStreamTap = isClipSyncMode
 
         try await Task.detached(priority: .userInitiated) { [weak self] in
             guard let self, self.currentGeneration() == expectedGen else { throw CancellationError() }

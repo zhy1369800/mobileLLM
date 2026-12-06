@@ -557,6 +557,11 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                    return
+                }
                 if let bucket = buckets[clipID] {
                     if bucket.isCancelled {
                         lock.unlock()
@@ -899,7 +904,8 @@ public final class RemoteStreamAvatarClient {
         }
         let image = selection.image
         Task { @MainActor [weak self] in
-            self?.currentFrame = image
+            guard let self, self.transport.isConnectedAndReady else { return }
+            self.currentFrame = image
         }
     }
 
@@ -1134,6 +1140,8 @@ public final class RemoteStreamAvatarClient {
             } catch {
                 guard connectionGeneration == generation else { return }
                 transport.detachIfMatches(task)
+                clipStore.clearAll()
+                presentedClipStateBox.reset()
                 activeTask = nil
 
                 let closeCode = task.closeCode

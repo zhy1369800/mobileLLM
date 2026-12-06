@@ -409,6 +409,29 @@ class DittoAvatarServerTests(unittest.TestCase):
             idle_bytes = await backend.render_next_frame(state, None)
             self.assertEqual(idle_bytes, b"")
 
+            # After interrupt, stale items queued by lagging workers are drained before next clip.
+            await backend.on_interrupt(state)
+            self.assertTrue(getattr(state, "_ditto_needs_quiet_drain", False))
+            sdk.audio2motion_queue.put("stale_lmdm_tail")
+            sink.frames.put_nowait(b"\xff\xd8stale")
+            emitted_after_cancel: list[tuple[int, float, bytes]] = []
+
+            async def _on_frame_after_cancel(idx: int, fps: float, jpeg_bytes: bytes) -> None:
+                emitted_after_cancel.append((idx, fps, jpeg_bytes))
+
+            total_2, _ = await backend.render_clip(
+                state=state,
+                clip_id="clip_after_cancel",
+                audio_bytes=wav_bytes,
+                audio_format="wav",
+                is_cancelled=lambda: False,
+                on_frame=_on_frame_after_cancel,
+            )
+            self.assertFalse(getattr(state, "_ditto_needs_quiet_drain", True))
+            self.assertTrue(sdk.audio2motion_queue.empty())
+            self.assertEqual(total_2, 4)
+            self.assertEqual([item[0] for item in emitted_after_cancel], [0, 1, 2, 3])
+
         with tempfile.TemporaryDirectory() as tmpdir:
             with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):
                 asyncio.run(_exercise())

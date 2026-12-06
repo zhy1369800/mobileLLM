@@ -246,5 +246,14 @@ final class RemoteStreamAvatarTests: XCTestCase {
 
         store.clearAll()
         XCTAssertNil(store.frame(for: "clip_1", elapsedSeconds: 0.0))
+
+        // Waiting on an already-cancelled Task returns false promptly without waiting full timeout.
+        XCTAssertTrue(store.registerIfNeeded(clipID: "clip_cancelled"))
+        let cancelledTask = Task {
+            await store.waitUntilReady(clipID: "clip_cancelled", timeoutSeconds: 5.0)
+        }
+        cancelledTask.cancel()
+        let cancelledResult = await cancelledTask.value
+        XCTAssertFalse(cancelledResult)
     }
 }
