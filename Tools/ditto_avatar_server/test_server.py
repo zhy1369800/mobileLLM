@@ -20,6 +20,7 @@ from server import (
     DittoStreamBackend,
     MockAvatarBackend,
     SessionState,
+    _StrideQueueProxy,
     create_app,
     effective_render_interval,
     verify_bearer_token,
@@ -136,6 +137,8 @@ class DittoAvatarServerTests(unittest.TestCase):
                 self.setup_kwargs: dict = {}
                 self.run_chunks: list[tuple[int, tuple[int, int, int]]] = []
                 self.writer = _DummyWriter()
+                self.audio2motion_queue: queue.Queue = queue.Queue()
+                self.motion_stitch_queue: queue.Queue = queue.Queue()
                 self.warp_f3d_queue: queue.Queue = queue.Queue()
                 self.decode_f3d_queue: queue.Queue = queue.Queue()
                 self.worker_exception = None
@@ -156,7 +159,9 @@ class DittoAvatarServerTests(unittest.TestCase):
         backend.cfg_pkl = Path("cfg.pkl")
         backend.data_root = Path("data")
         backend.default_source = None
-        backend.sampling_timesteps = 10
+        backend.sampling_timesteps = 4
+        backend.overlap_v2 = 65
+        backend.render_stride = 2
         backend.jpeg_max_size = 512
         backend.jpeg_quality = 72
         backend._sdk_cls = _FakeStreamSDK
@@ -169,9 +174,9 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertIsNotNone(sdk)
             assert sdk is not None
             self.assertTrue(sdk.setup_kwargs.get("online_mode"))
-            self.assertEqual(sdk.setup_kwargs.get("overlap_v2"), 70)
-            self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 10)
-            self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2))] * 4)
+            self.assertEqual(sdk.setup_kwargs.get("overlap_v2"), 65)
+            self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 4)
+            self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2))] * 6)
 
             # 1. Without new rendered frames: 1st call yields initial fallback, 2nd yields empty bytes.
             first_fallback = await backend.render_next_frame(state, None)
@@ -183,11 +188,21 @@ class DittoAvatarServerTests(unittest.TestCase):
             t = np.arange(6480, dtype=np.float32) / 16000.0
             pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype(np.int16).tobytes()
             await backend.ingest_pcm(state, pcm)
-            self.assertEqual(len(sdk.run_chunks), 5)
+            self.assertEqual(len(sdk.run_chunks), 7)
             self.assertEqual(sdk.run_chunks[-1], (6480, (3, 5, 2)))
 
-            # 3. Pushing 15 warp frames caps queue at 10 (1 online batch), and 6 oversized (600x800) frames resize <= 512px.
-            for idx in range(15):
+            # 3. _StrideQueueProxy keeps every Nth frame and preserves None sentinel.
+            raw_q: queue.Queue = queue.Queue()
+            stride_q = _StrideQueueProxy(raw_q, stride=2)
+            for idx in range(6):
+                stride_q.put(f"item_{idx}")
+            stride_q.put(None)
+            self.assertEqual(stride_q.skipped_count, 3)
+            self.assertEqual(raw_q.qsize(), 4)
+            self.assertEqual([raw_q.get_nowait() for _ in range(4)], ["item_0", "item_2", "item_4", None])
+
+            # 4. Pushing 16 warp frames (8 kept after stride-2) caps queue at 6, and oversized frames resize <= 512px.
+            for idx in range(16):
                 sdk.warp_f3d_queue.put(f"frame_{idx}")
             for idx in range(6):
                 frame_arr = np.full((600, 800, 3), idx * 30, dtype=np.uint8)
@@ -200,13 +215,17 @@ class DittoAvatarServerTests(unittest.TestCase):
             with Image.open(io.BytesIO(frame)) as decoded:
                 self.assertLessEqual(max(decoded.size), 512)
             self.assertGreater(sink.dropped_count, 0)
-            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 10)
+            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 6)
 
-            # Ending speech trims warp queue down to <= 3 tail frames.
+            # Ending speech flushes upstream queues and trims downstream warp queue to <= 2 tail frames.
+            sdk.audio2motion_queue.put("aud_tail")
+            sdk.motion_stitch_queue.put("stitch_tail")
             await backend.on_voice_state_change(state, "speaking", "listening")
-            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 3)
+            self.assertTrue(sdk.audio2motion_queue.empty())
+            self.assertTrue(sdk.motion_stitch_queue.empty())
+            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 2)
 
-            # 4. _drain_queue_keep_tail preserves shutdown sentinel None.
+            # 5. _drain_queue_keep_tail preserves shutdown sentinel None.
             sentinel_q: queue.Queue = queue.Queue()
             sentinel_q.put("old_1")
             sentinel_q.put("old_2")
@@ -215,8 +234,9 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(sentinel_q.get_nowait(), None)
             self.assertTrue(sentinel_q.empty())
 
-            # 5. on_interrupt flushes pending SDK warp & sink queues.
-            sdk.warp_f3d_queue.put("stale_after_interrupt")
+            # 6. on_interrupt flushes pending SDK warp & sink queues.
+            sdk.warp_f3d_queue.put("stale_a")
+            sdk.warp_f3d_queue.put("stale_b")
             await backend.on_interrupt(state)
             self.assertTrue(sdk.warp_f3d_queue.empty())
             self.assertTrue(sink.frames.empty())

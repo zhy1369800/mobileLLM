@@ -199,7 +199,7 @@ class _MemoryFrameSink:
         with contextlib.suppress(queue.Full):
             self.frames.put_nowait(jpeg_bytes)
 
-    def pop_latest_or_next(self, max_lag_frames: int = 3) -> Optional[bytes]:
+    def pop_latest_or_next(self, max_lag_frames: int = 2) -> Optional[bytes]:
         while self.frames.qsize() > max_lag_frames:
             try:
                 self.frames.get_nowait()
@@ -220,6 +220,50 @@ class _MemoryFrameSink:
         self.clear()
 
 
+class _FP16CallableProxy:
+    """Runs a PyTorch Ditto submodule under inference_mode + CUDA FP16 autocast."""
+
+    def __init__(self, target: Any, cast_out_fp32: bool = False) -> None:
+        self._target = target
+        self._cast_out_fp32 = cast_out_fp32
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        import torch
+
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+            out = self._target(*args, **kwargs)
+        if self._cast_out_fp32 and isinstance(out, np.ndarray) and out.dtype == np.float16:
+            out = out.astype(np.float32)
+        return out
+
+
+class _StrideQueueProxy:
+    """Decimates frames pushed into warp_f3d_queue so GPU rendering matches real-time playback."""
+
+    def __init__(self, inner_queue: Any, stride: int = 2) -> None:
+        self._inner = inner_queue
+        self.stride = max(1, int(stride))
+        self._seen = 0
+        self.skipped_count = 0
+
+    def put(self, item: Any, *args: Any, **kwargs: Any) -> None:
+        if item is None:
+            self._inner.put(None, *args, **kwargs)
+            return
+        idx = self._seen
+        self._seen += 1
+        if idx % self.stride != 0:
+            self.skipped_count += 1
+            return
+        self._inner.put(item, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class DittoStreamBackend(AvatarRenderBackend):
     """Bridges `antgroup/ditto-talkinghead` StreamSDK for GPU real-time talking-head synthesis."""
 
@@ -228,23 +272,31 @@ class DittoStreamBackend(AvatarRenderBackend):
     CHUNKSIZE = (3, 5, 2)
     WINDOW_SAMPLES = sum(CHUNKSIZE) * 640 + 80  # 6480 samples (~405ms @ 16kHz)
     STEP_SAMPLES = CHUNKSIZE[1] * 640          # 3200 samples (200ms stride)
-    ONLINE_OVERLAP_V2 = 70                     # valid_clip_len = 80 - 70 = 10 frames (0.4s)
-    WARMUP_CHUNKS = 4                          # 4 chunks: 2 for d0 init + 2 to warm up cuDNN benchmark
-    MAX_PENDING_WARP_FRAMES = 10               # Match 10-frame online clip batch (0.4s) so GPU never starves
-    STOP_TAIL_WARP_FRAMES = 3                  # Keep only ~0.12s tail frames when speech ends
+    ONLINE_OVERLAP_V2 = 65                     # valid_clip_len = 80 - 65 = 15 frames (0.6s)
+    MAX_PENDING_WARP_FRAMES = 6                # Cap queued warp frames to prevent buildup
+    MAX_DOWNSTREAM_FRAMES = 3                  # Cap decode/putback/writer queues during playback
+    STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
 
     @staticmethod
-    def _enable_cuda_fast_math() -> None:
+    def _enable_cuda_fast_math_and_fp16(sdk: Any) -> bool:
         try:
             import torch
 
-            if torch.cuda.is_available():
-                torch.backends.cudnn.benchmark = True
-                torch.backends.cuda.matmul.allow_tf32 = True
-                torch.backends.cudnn.allow_tf32 = True
-                torch.set_float32_matmul_precision("high")
+            if not torch.cuda.is_available():
+                return False
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
+            if getattr(sdk, "audio2motion", None) is not None:
+                sdk.audio2motion = _FP16CallableProxy(sdk.audio2motion)
+            if getattr(sdk, "warp_f3d", None) is not None:
+                sdk.warp_f3d = _FP16CallableProxy(sdk.warp_f3d)
+            if getattr(sdk, "decode_f3d", None) is not None:
+                sdk.decode_f3d = _FP16CallableProxy(sdk.decode_f3d, cast_out_fp32=True)
+            return True
         except Exception:
-            pass
+            return False
 
     @staticmethod
     def _drain_queue_keep_tail(q: Any, keep: int) -> int:
@@ -265,10 +317,11 @@ class DittoStreamBackend(AvatarRenderBackend):
         return dropped
 
     @classmethod
-    def _trim_sdk_queues(cls, sdk: Any, keep_warp: int = 2, flush_all: bool = False) -> int:
+    def _trim_sdk_queues(cls, sdk: Any, keep_warp: int = 6, flush_all: bool = False) -> int:
         if flush_all:
             total = 0
             for attr in (
+                "audio2motion_queue",
                 "motion_stitch_queue",
                 "warp_f3d_queue",
                 "decode_f3d_queue",
@@ -277,7 +330,20 @@ class DittoStreamBackend(AvatarRenderBackend):
             ):
                 total += cls._drain_queue_keep_tail(getattr(sdk, attr, None), keep=0)
             return total
-        return cls._drain_queue_keep_tail(getattr(sdk, "warp_f3d_queue", None), keep=keep_warp)
+
+        total = cls._drain_queue_keep_tail(getattr(sdk, "warp_f3d_queue", None), keep=keep_warp)
+        for attr in ("decode_f3d_queue", "putback_queue", "writer_queue"):
+            total += cls._drain_queue_keep_tail(getattr(sdk, attr, None), keep=cls.MAX_DOWNSTREAM_FRAMES)
+        return total
+
+    @classmethod
+    def _flush_speech_tail(cls, sdk: Any, keep_tail: int = 2) -> int:
+        total = 0
+        for attr in ("audio2motion_queue", "motion_stitch_queue"):
+            total += cls._drain_queue_keep_tail(getattr(sdk, attr, None), keep=0)
+        for attr in ("warp_f3d_queue", "decode_f3d_queue", "putback_queue", "writer_queue"):
+            total += cls._drain_queue_keep_tail(getattr(sdk, attr, None), keep=keep_tail)
+        return total
 
     def __init__(
         self,
@@ -285,7 +351,9 @@ class DittoStreamBackend(AvatarRenderBackend):
         cfg_pkl: Path,
         data_root: Path,
         default_source: Optional[Path] = None,
-        sampling_timesteps: int = 10,
+        sampling_timesteps: int = 4,
+        overlap_v2: int = 65,
+        render_stride: int = 2,
         jpeg_max_size: int = 512,
         jpeg_quality: int = 72,
     ) -> None:
@@ -294,6 +362,8 @@ class DittoStreamBackend(AvatarRenderBackend):
         self.data_root = data_root
         self.default_source = default_source
         self.sampling_timesteps = max(2, min(int(sampling_timesteps), 50))
+        self.overlap_v2 = max(50, min(int(overlap_v2), 75))
+        self.render_stride = max(1, min(int(render_stride), 4))
         self.jpeg_max_size = max(256, min(int(jpeg_max_size), 1024))
         self.jpeg_quality = max(45, min(int(jpeg_quality), 95))
         self._sdk_cls: Any = None
@@ -327,15 +397,15 @@ class DittoStreamBackend(AvatarRenderBackend):
         if source_path is None or not source_path.is_file():
             raise RuntimeError("Ditto 模式需要底图：请在 App 导入人像底图，或启动时传入 --source-image。")
 
-        def _init_sdk() -> tuple[Any, _MemoryFrameSink, bytes]:
-            self._enable_cuda_fast_math()
+        def _init_sdk() -> tuple[Any, _MemoryFrameSink, bytes, bool]:
             sdk = self._sdk_cls(str(self.cfg_pkl), str(self.data_root))
+            fp16_enabled = self._enable_cuda_fast_math_and_fp16(sdk)
             output_stub = str(runtime_dir / f"stream_{id(state)}.mp4")
             sdk.setup(
                 str(source_path),
                 output_stub,
                 online_mode=True,
-                overlap_v2=self.ONLINE_OVERLAP_V2,
+                overlap_v2=self.overlap_v2,
                 sampling_timesteps=self.sampling_timesteps,
             )
 
@@ -346,17 +416,22 @@ class DittoStreamBackend(AvatarRenderBackend):
                 if hasattr(sdk, "tmp_output_path") and os.path.exists(sdk.tmp_output_path):
                     os.remove(sdk.tmp_output_path)
 
+            if self.render_stride > 1 and getattr(sdk, "warp_f3d_queue", None) is not None:
+                sdk.warp_f3d_queue = _StrideQueueProxy(sdk.warp_f3d_queue, stride=self.render_stride)
+
             sink = _MemoryFrameSink(
                 max_dimension=self.jpeg_max_size,
                 jpeg_quality=self.jpeg_quality,
             )
             sdk.writer = sink
             # Warm up motion + CUDA kernels (d0 + cuDNN benchmark) before first spoken word.
+            valid_clip_len = max(5, 80 - self.overlap_v2)
+            warmup_chunks = max(2, (valid_clip_len + 4) // 5) * 2
             warmup_window = np.zeros((self.WINDOW_SAMPLES,), dtype=np.float32)
-            for _ in range(self.WARMUP_CHUNKS):
+            for _ in range(warmup_chunks):
                 sdk.run_chunk(warmup_window, chunksize=self.CHUNKSIZE)
             if getattr(sdk, "thread_list", None):
-                deadline = time.monotonic() + 6.0
+                deadline = time.monotonic() + 8.0
                 while sink.rendered_count < 1 and time.monotonic() < deadline:
                     if getattr(sdk, "worker_exception", None) is not None:
                         break
@@ -365,13 +440,16 @@ class DittoStreamBackend(AvatarRenderBackend):
                 sink.clear()
                 sink.rendered_count = 0
                 sink.dropped_count = 0
+                warp_q = getattr(sdk, "warp_f3d_queue", None)
+                if hasattr(warp_q, "skipped_count"):
+                    warp_q.skipped_count = 0
 
             fallback_jpeg = b""
             with Image.open(source_path) as img:
                 fallback_jpeg = _MemoryFrameSink.encode_jpeg(img, self.jpeg_max_size, self.jpeg_quality)
-            return sdk, sink, fallback_jpeg
+            return sdk, sink, fallback_jpeg, fp16_enabled
 
-        sdk, sink, fallback_jpeg = await asyncio.to_thread(_init_sdk)
+        sdk, sink, fallback_jpeg, fp16_enabled = await asyncio.to_thread(_init_sdk)
         setattr(state, "_ditto_sdk", sdk)
         setattr(state, "_ditto_sink", sink)
         setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
@@ -381,11 +459,11 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_sent_frames", 0)
         setattr(state, "_ditto_skipped_warp_frames", 0)
         logger.info(
-            "[Ditto] StreamSDK ready (window=%d step=%d overlap_v2=%d steps=%d jpeg=%dpx@q%d)",
-            self.WINDOW_SAMPLES,
-            self.STEP_SAMPLES,
-            self.ONLINE_OVERLAP_V2,
+            "[Ditto] StreamSDK ready (overlap_v2=%d steps=%d stride=%d fp16=%s jpeg=%dpx@q%d)",
+            self.overlap_v2,
             self.sampling_timesteps,
+            self.render_stride,
+            fp16_enabled,
             self.jpeg_max_size,
             self.jpeg_quality,
         )
@@ -405,7 +483,7 @@ class DittoStreamBackend(AvatarRenderBackend):
             setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
             sdk = getattr(state, "_ditto_sdk", None)
             if sdk is not None:
-                skipped = self._trim_sdk_queues(sdk, keep_warp=self.STOP_TAIL_WARP_FRAMES, flush_all=False)
+                skipped = self._flush_speech_tail(sdk, keep_tail=self.STOP_TAIL_WARP_FRAMES)
                 if skipped:
                     prev_skipped = int(getattr(state, "_ditto_skipped_warp_frames", 0))
                     setattr(state, "_ditto_skipped_warp_frames", prev_skipped + skipped)
@@ -497,12 +575,14 @@ class DittoStreamBackend(AvatarRenderBackend):
             sent_frames = int(getattr(state, "_ditto_sent_frames", 0)) + 1
             setattr(state, "_ditto_sent_frames", sent_frames)
             if sent_frames == 1 or sent_frames % 25 == 0:
+                stride_skipped = int(getattr(getattr(sdk, "warp_f3d_queue", None), "skipped_count", 0))
+                total_skipped = stride_skipped + int(getattr(state, "_ditto_skipped_warp_frames", 0))
                 logger.info(
                     "[Ditto] rendered_frames=%d sent=%d dropped=%d skipped_warp=%d queued=%d kb=%.1f",
                     sink.rendered_count,
                     sent_frames,
                     sink.dropped_count,
-                    int(getattr(state, "_ditto_skipped_warp_frames", 0)),
+                    total_skipped,
                     sink.frames.qsize(),
                     len(frame_jpeg) / 1024.0,
                 )
@@ -792,7 +872,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ditto-repo", type=Path, default=Path("./ditto-talkinghead"))
     parser.add_argument("--cfg-pkl", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl"))
     parser.add_argument("--data-root", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_trt_Ampere_Plus"))
-    parser.add_argument("--sampling-timesteps", type=int, default=6, help="Diffusion steps for Ditto (lower is faster)")
+    parser.add_argument("--sampling-timesteps", type=int, default=4, help="Diffusion steps for Ditto (lower is faster)")
+    parser.add_argument("--overlap-v2", type=int, default=65, help="Online overlap frames 50-75 (lower boosts LMDM FPS)")
+    parser.add_argument("--render-stride", type=int, default=2, help="Render every Nth frame on GPU (2 = 12.5fps real-time)")
     parser.add_argument("--jpeg-max-size", type=int, default=512, help="Max edge px for streamed JPEG frames (Ditto mode)")
     parser.add_argument("--jpeg-quality", type=int, default=72, help="JPEG quality 45-95 for streamed frames (Ditto mode)")
     return parser.parse_args()
@@ -826,6 +908,8 @@ def main() -> None:
             data_root=args.data_root,
             default_source=args.source_image,
             sampling_timesteps=args.sampling_timesteps,
+            overlap_v2=args.overlap_v2,
+            render_stride=args.render_stride,
             jpeg_max_size=args.jpeg_max_size,
             jpeg_quality=args.jpeg_quality,
         )
