@@ -1184,6 +1184,8 @@ public final class RemoteStreamAvatarClient {
                 )
             }
         case "error":
+            clipStore.clearAll()
+            presentedClipStateBox.reset()
             connectionState = .error(msg.message ?? "远端数字人服务返回错误。")
         default:
             break

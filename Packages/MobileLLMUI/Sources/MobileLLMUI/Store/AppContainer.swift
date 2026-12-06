@@ -306,6 +306,7 @@ public final class AppContainer {
                       let remoteEngine,
                       settings.avatarPresentationMode == .avatar,
                       settings.avatarEngineKind == .remoteStream,
+                      settings.ttsEngineKind == .cloudOpenAI,
                       remoteEngine.isStreamingConnected
                 else {
                     return

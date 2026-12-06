@@ -915,9 +915,14 @@ public final class VoiceChatSession {
     }
 
     private func syncFineLipSyncMode() {
-        let enabled = settings.avatarPresentationMode == .avatar
+        let isAvatarStage = settings.avatarPresentationMode == .avatar
+        let enabled = isAvatarStage
             && (settings.avatarEngineKind == .builtin3D || settings.avatarEngineKind == .remoteStream)
         playbackController.setFineLipSyncEnabled(enabled)
+        let clipSyncEligible = isAvatarStage
+            && settings.avatarEngineKind == .remoteStream
+            && settings.ttsEngineKind == .cloudOpenAI
+        playbackController.setRemoteClipSyncEligible(clipSyncEligible)
     }
 
     // MARK: - Keyword Barge-In Verification
@@ -1564,6 +1569,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     private var nextRemoteSendIndex: Int = 0
     private let remoteLeadChunks: Int = 2
     private var fineLipSyncEnabled: Bool = false
+    private var remoteClipSyncEligible: Bool = false
     private var onRemoteAudioActive: (@Sendable () -> Bool)?
     private var onRemotePCM16k: (@Sendable (Data) -> Void)?
     private var onRemoteStopped: (@Sendable () -> Void)?
@@ -1592,9 +1598,15 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         lock.unlock()
     }
 
+    func setRemoteClipSyncEligible(_ enabled: Bool) {
+        lock.lock()
+        remoteClipSyncEligible = enabled
+        lock.unlock()
+    }
+
     private func currentRemoteClipSyncHooks() -> RemoteAvatarClipSyncHooks? {
         lock.lock()
-        let hooks = clipSyncHooks
+        let hooks = remoteClipSyncEligible ? clipSyncHooks : nil
         lock.unlock()
         return hooks
     }
