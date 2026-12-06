@@ -1024,6 +1024,7 @@ public struct VoiceChatView: View {
                     onOpenManager: { showAvatarManager = true }
                 )
                 .frame(height: stageHeight)
+                .clipped()
 
                 if !chat.activeSkills.isEmpty {
                     activeSkillChips

@@ -944,10 +944,12 @@ private struct RemoteAvatarStageView: View {
     var body: some View {
         ZStack {
             if let cgImage = activeImage {
-                Image(decorative: cgImage, scale: 1.0)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Color.clear
+                    .overlay {
+                        Image(decorative: cgImage, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                    }
                     .clipped()
             } else {
                 VStack(spacing: Theme.Space.sm) {

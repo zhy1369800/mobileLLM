@@ -76,7 +76,8 @@ class MockAvatarBackend(AvatarRenderBackend):
 
     name = "ditto-mock"
 
-    def __init__(self, default_source: Optional[Path] = None) -> None:
+    def __init__(self, default_source: Optional[Path] = None, debug_overlay: bool = False) -> None:
+        self.debug_overlay = debug_overlay
         self.default_portrait: Optional[Image.Image] = None
         if default_source and default_source.is_file():
             with Image.open(default_source) as img:
@@ -118,27 +119,28 @@ class MockAvatarBackend(AvatarRenderBackend):
         pulse = 1.0 + 0.03 * np.sin(state.frame_index * 0.2) + 0.04 * state.audio_level
         frame = ImageEnhance.Brightness(frame).enhance(float(pulse))
 
-        draw = ImageDraw.Draw(frame, "RGBA")
-        w, h = frame.size
+        if self.debug_overlay:
+            draw = ImageDraw.Draw(frame, "RGBA")
+            w, h = frame.size
 
-        # Mouth energy bar at the lower-center
-        bar_w = int(w * 0.42)
-        bar_x0 = (w - bar_w) // 2
-        bar_y0 = h - 56
-        draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + 10), radius=5, fill=(15, 18, 24, 170))
-        fill_w = int(bar_w * min(max(state.audio_level, 0.04), 1.0))
-        fill_color = (94, 210, 164, 235) if state.voice_state == "speaking" else (130, 165, 225, 200)
-        draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + fill_w, bar_y0 + 10), radius=5, fill=fill_color)
+            # Mouth energy bar at the lower-center
+            bar_w = int(w * 0.42)
+            bar_x0 = (w - bar_w) // 2
+            bar_y0 = h - 56
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + 10), radius=5, fill=(15, 18, 24, 170))
+            fill_w = int(bar_w * min(max(state.audio_level, 0.04), 1.0))
+            fill_color = (94, 210, 164, 235) if state.voice_state == "speaking" else (130, 165, 225, 200)
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + fill_w, bar_y0 + 10), radius=5, fill=fill_color)
 
-        # Status & active micro-expression badge
-        active_expr = None
-        if state.expression and now <= state.expression_until:
-            active_expr = f"{state.expression} ({state.expression_intensity:.2f})"
-        label = f"STATE: {state.voice_state.upper()}"
-        if active_expr:
-            label += f"  |  EXPR: {active_expr}"
-        draw.rounded_rectangle((16, 16, min(w - 16, 16 + len(label) * 7 + 20), 42), radius=8, fill=(15, 18, 24, 175))
-        draw.text((26, 23), label, fill=(240, 244, 250, 245))
+            # Status & active micro-expression badge
+            active_expr = None
+            if state.expression and now <= state.expression_until:
+                active_expr = f"{state.expression} ({state.expression_intensity:.2f})"
+            label = f"STATE: {state.voice_state.upper()}"
+            if active_expr:
+                label += f"  |  EXPR: {active_expr}"
+            draw.rounded_rectangle((16, 16, min(w - 16, 16 + len(label) * 7 + 20), 42), radius=8, fill=(15, 18, 24, 175))
+            draw.text((26, 23), label, fill=(240, 244, 250, 245))
 
         buf = io.BytesIO()
         frame.save(buf, format="JPEG", quality=84)
@@ -362,6 +364,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--token", default=os.getenv("AVATAR_API_TOKEN", ""))
     parser.add_argument("--mode", choices=["mock", "ditto"], default="mock")
     parser.add_argument("--source-image", type=Path, default=None)
+    parser.add_argument("--debug-overlay", action="store_true", help="Draw mock state & audio level overlay onto frames")
     parser.add_argument("--ditto-repo", type=Path, default=Path("./ditto-talkinghead"))
     parser.add_argument("--cfg-pkl", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl"))
     parser.add_argument("--data-root", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_trt_Ampere_Plus"))
@@ -373,7 +376,10 @@ def main() -> None:
 
     args = parse_args()
     if args.mode == "mock":
-        backend: AvatarRenderBackend = MockAvatarBackend(default_source=args.source_image)
+        backend: AvatarRenderBackend = MockAvatarBackend(
+            default_source=args.source_image,
+            debug_overlay=args.debug_overlay,
+        )
     else:
         backend = DittoStreamBackend(
             ditto_repo=args.ditto_repo,
