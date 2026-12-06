@@ -945,7 +945,7 @@ private struct RemoteAvatarStageView: View {
         ZStack {
             if let cgImage = activeImage {
                 Color.clear
-                    .overlay {
+                    .overlay(alignment: .top) {
                         Image(decorative: cgImage, scale: 1.0)
                             .resizable()
                             .scaledToFill()
