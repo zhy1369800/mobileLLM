@@ -186,9 +186,10 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(len(sdk.run_chunks), 5)
             self.assertEqual(sdk.run_chunks[-1], (6480, (3, 5, 2)))
 
-            # 3. Pushing 6 oversized (600x800) frames resizes <= 512px and drops stale lag frames.
-            for idx in range(6):
+            # 3. Pushing 15 warp frames caps queue at 10 (1 online batch), and 6 oversized (600x800) frames resize <= 512px.
+            for idx in range(15):
                 sdk.warp_f3d_queue.put(f"frame_{idx}")
+            for idx in range(6):
                 frame_arr = np.full((600, 800, 3), idx * 30, dtype=np.uint8)
                 sdk.writer(frame_arr, fmt="rgb")
             sink = getattr(state, "_ditto_sink")
@@ -199,7 +200,11 @@ class DittoAvatarServerTests(unittest.TestCase):
             with Image.open(io.BytesIO(frame)) as decoded:
                 self.assertLessEqual(max(decoded.size), 512)
             self.assertGreater(sink.dropped_count, 0)
-            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 2)
+            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 10)
+
+            # Ending speech trims warp queue down to <= 3 tail frames.
+            await backend.on_voice_state_change(state, "speaking", "listening")
+            self.assertLessEqual(sdk.warp_f3d_queue.qsize(), 3)
 
             # 4. _drain_queue_keep_tail preserves shutdown sentinel None.
             sentinel_q: queue.Queue = queue.Queue()

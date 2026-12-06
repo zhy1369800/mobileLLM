@@ -230,7 +230,8 @@ class DittoStreamBackend(AvatarRenderBackend):
     STEP_SAMPLES = CHUNKSIZE[1] * 640          # 3200 samples (200ms stride)
     ONLINE_OVERLAP_V2 = 70                     # valid_clip_len = 80 - 70 = 10 frames (0.4s)
     WARMUP_CHUNKS = 4                          # 4 chunks: 2 for d0 init + 2 to warm up cuDNN benchmark
-    MAX_PENDING_WARP_FRAMES = 2                # Keep warp queue bounded so motion stays synced with audio
+    MAX_PENDING_WARP_FRAMES = 10               # Match 10-frame online clip batch (0.4s) so GPU never starves
+    STOP_TAIL_WARP_FRAMES = 3                  # Keep only ~0.12s tail frames when speech ends
 
     @staticmethod
     def _enable_cuda_fast_math() -> None:
@@ -404,7 +405,7 @@ class DittoStreamBackend(AvatarRenderBackend):
             setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
             sdk = getattr(state, "_ditto_sdk", None)
             if sdk is not None:
-                skipped = self._trim_sdk_queues(sdk, keep_warp=self.MAX_PENDING_WARP_FRAMES, flush_all=False)
+                skipped = self._trim_sdk_queues(sdk, keep_warp=self.STOP_TAIL_WARP_FRAMES, flush_all=False)
                 if skipped:
                     prev_skipped = int(getattr(state, "_ditto_skipped_warp_frames", 0))
                     setattr(state, "_ditto_skipped_warp_frames", prev_skipped + skipped)
