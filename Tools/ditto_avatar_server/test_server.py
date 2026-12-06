@@ -8,6 +8,7 @@ import os
 import queue
 import struct
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -584,6 +585,158 @@ class DittoAvatarServerTests(unittest.TestCase):
             low_vram_gpu=False,
         )
         self.assertEqual(hubert_l4[0][0], "CUDAExecutionProvider")
+
+    def test_ditto_expression_mapping_and_preview_rendering(self) -> None:
+        # 1. Verify 8-dim softmax mapping aligns with official Ditto condition_handler order.
+        smile_vec = DittoStreamBackend._build_emo_vector([3], 1.0)
+        self.assertEqual(smile_vec.shape, (1, 8))
+        self.assertEqual(int(np.argmax(smile_vec[0])), 3)
+
+        surprised_vec = DittoStreamBackend._build_emo_vector([6], 1.0)
+        self.assertEqual(int(np.argmax(surprised_vec[0])), 6)
+
+        neutral_vec = DittoStreamBackend._build_emo_vector([4], 1.0)
+        self.assertEqual(int(np.argmax(neutral_vec[0])), 4)
+
+        half_smile = DittoStreamBackend._build_emo_vector([3], 0.5)
+        self.assertAlmostEqual(float(half_smile[0, 3]), float(half_smile[0, 4]), places=5)
+
+        class _FakeConditionHandler:
+            def __init__(self) -> None:
+                self.seq_frames = 80
+                base_emo = DittoStreamBackend._softmax_emo([4]).reshape(1, 8)
+                self.emo_lst = base_emo.copy()
+                self.num_emo = 1
+                self.emo_seq = np.repeat(base_emo, 80, axis=0)
+                self.eye_open_lst = np.array([[0.85, 0.85]], dtype=np.float32)
+                self.eye_open_seq = np.repeat(self.eye_open_lst, 80, axis=0)
+
+        class _FakeMotionStitch:
+            def __init__(self, ctrl: dict[str, Any]) -> None:
+                self.overall_ctrl_info = ctrl
+
+        class _ExprFakeStreamSDK:
+            last_instance = None
+
+            def __init__(self, cfg_pkl: str, data_root: str) -> None:
+                self.audio2motion_queue: queue.Queue = queue.Queue()
+                self.motion_stitch_queue: queue.Queue = queue.Queue()
+                self.warp_f3d_queue: queue.Queue = queue.Queue()
+                self.decode_f3d_queue: queue.Queue = queue.Queue()
+                self.worker_exception = None
+                self.chunk_counter = 0
+                self.condition_handler = _FakeConditionHandler()
+                self.overall_ctrl_info: dict[str, Any] = {"delta_pitch": 2}
+                self.motion_stitch = _FakeMotionStitch(self.overall_ctrl_info)
+                _ExprFakeStreamSDK.last_instance = self
+
+            def setup(self, source_path: str, output_path: str, **kwargs) -> None:
+                pass
+
+            def run_chunk(self, audio_chunk: np.ndarray, chunksize: tuple[int, int, int] = (3, 5, 2)) -> None:
+                self.chunk_counter += 1
+                if self.chunk_counter % 2 == 0:
+                    for i in range(10):
+                        self.warp_f3d_queue.put(f"expr_{self.chunk_counter}_{i}")
+                    while not self.warp_f3d_queue.empty():
+                        _ = self.warp_f3d_queue.get_nowait()
+                        self.writer(np.full((64, 64, 3), 128, dtype=np.uint8), fmt="rgb")
+
+            def close(self) -> None:
+                pass
+
+        backend = DittoStreamBackend.__new__(DittoStreamBackend)
+        backend.ditto_repo = Path(".")
+        backend.cfg_pkl = Path("cfg.pkl")
+        backend.data_root = Path("data")
+        backend.default_source = None
+        backend.sampling_timesteps = 8
+        backend.overlap_v2 = 70
+        backend.render_stride = 2
+        backend.jpeg_max_size = 448
+        backend.jpeg_quality = 68
+        backend.lip_sync_lead_ms = 0
+        backend.lip_sync_lead_frames = 0
+        backend._sdk_cls = _ExprFakeStreamSDK
+
+        state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
+        wav_bytes = self._make_wav_bytes(duration_sec=0.28, sample_rate=16000)
+
+        async def _exercise() -> None:
+            await backend.prepare_session(state)
+            sdk = _ExprFakeStreamSDK.last_instance
+            assert sdk is not None
+            sdk.chunk_counter = 0
+
+            # 2. Idle wink triggers Happy emo, low left eye_open, head roll/pitch, and emits 10 preview frames.
+            state.voice_state = "listening"
+            state.expression = "wink"
+            state.expression_intensity = 1.0
+            state.expression_until = time.monotonic() + 5.0
+            preview_frames: list[bytes] = []
+
+            async def _on_preview(jpeg_bytes: bytes) -> None:
+                preview_frames.append(jpeg_bytes)
+
+            await backend.on_expression_change(state, lambda: False, _on_preview)
+            self.assertEqual(len(preview_frames), 10)
+            self.assertTrue(all(frame[:2] == b"\xff\xd8" for frame in preview_frames))
+            self.assertGreater(float(sdk.condition_handler.emo_seq[0, 3]), 0.9)
+            self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 0]), 0.05, places=4)
+            self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 1]), 0.85, places=4)
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_roll"]), 5.0, places=4)
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 1.0, places=4)
+
+            # 3. Switching back to neutral restores defaults and emits 1 fallback portrait JPEG.
+            state.expression = "neutral"
+            neutral_frames: list[bytes] = []
+
+            async def _on_neutral(jpeg_bytes: bytes) -> None:
+                neutral_frames.append(jpeg_bytes)
+
+            await backend.on_expression_change(state, lambda: False, _on_neutral)
+            self.assertEqual(len(neutral_frames), 1)
+            self.assertGreater(float(sdk.condition_handler.emo_seq[0, 4]), 0.9)
+            self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 0]), 0.85, places=4)
+            self.assertEqual(sdk.motion_stitch.overall_ctrl_info, {"delta_pitch": 2})
+
+            # 4. During speaking, on_expression_change updates emo/pose without preview bursts.
+            state.voice_state = "speaking"
+            state.expression = "smile"
+            state.expression_intensity = 1.0
+            state.expression_until = time.monotonic() + 5.0
+            speaking_previews: list[bytes] = []
+
+            async def _on_speaking_preview(jpeg_bytes: bytes) -> None:
+                speaking_previews.append(jpeg_bytes)
+
+            await backend.on_expression_change(state, lambda: False, _on_speaking_preview)
+            self.assertEqual(speaking_previews, [])
+            self.assertGreater(float(sdk.condition_handler.emo_seq[0, 3]), 0.9)
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_roll"]), 3.0, places=4)
+
+            # 5. Once expression expires, render_clip restores defaults automatically.
+            state.expression_until = time.monotonic() - 1.0
+            clip_frames: list[bytes] = []
+
+            async def _on_clip_frame(idx: int, fps: float, jpeg_bytes: bytes) -> None:
+                clip_frames.append(jpeg_bytes)
+
+            await backend.render_clip(
+                state=state,
+                clip_id="clip_after_expr_expiry",
+                audio_bytes=wav_bytes,
+                audio_format="wav",
+                is_cancelled=lambda: False,
+                on_frame=_on_clip_frame,
+            )
+            self.assertEqual(len(clip_frames), 6)
+            self.assertGreater(float(sdk.condition_handler.emo_seq[0, 4]), 0.9)
+            self.assertEqual(sdk.motion_stitch.overall_ctrl_info, {"delta_pitch": 2})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):
+                asyncio.run(_exercise())
 
 
 if __name__ == "__main__":

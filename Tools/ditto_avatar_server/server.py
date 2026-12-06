@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import copy
 import hmac
 import io
 import json
@@ -26,7 +27,7 @@ import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
@@ -144,6 +145,7 @@ class SessionState:
     last_audio_at: float = 0.0
     portrait_image: Optional[Image.Image] = None
     interrupted_seq: int = 0
+    expression_seq: int = 0
     frame_index: int = 0
     pcm_queue: asyncio.Queue[bytes] = field(default_factory=lambda: asyncio.Queue(maxsize=512))
 
@@ -162,6 +164,14 @@ class AvatarRenderBackend:
         return None
 
     async def on_voice_state_change(self, state: SessionState, prev_state: str, new_state: str) -> None:
+        return None
+
+    async def on_expression_change(
+        self,
+        state: SessionState,
+        is_cancelled: Callable[[], bool],
+        on_preview_frame: Callable[[bytes], Awaitable[None]],
+    ) -> None:
         return None
 
     async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
@@ -417,6 +427,155 @@ class DittoStreamBackend(AvatarRenderBackend):
     MAX_DOWNSTREAM_FRAMES = 3                  # Cap decode/putback/writer queues during playback
     STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
     CLIP_CLOSE_MOUTH_PAD_SAMPLES = 3200        # Append 0.20s silence so mouth closes smoothly at clip end
+
+    # Official Ditto condition_handler 8-dim emo indices:
+    # ['Angry', 'Disgust', 'Fear', 'Happy', 'Neutral', 'Sad', 'Surprise', 'Contempt']
+    EXPRESSION_PRESETS: dict[str, dict[str, Any]] = {
+        "neutral": {"emo": [4]},
+        "smile": {"emo": [3], "delta_pitch": -1.5, "delta_roll": 3.0},
+        "wink": {"emo": [3], "delta_pitch": -1.0, "delta_yaw": -3.0, "delta_roll": 5.0, "wink_left": True},
+        "pout": {"emo": [5, 7], "delta_pitch": 2.0, "delta_roll": -5.0},
+        "puff_cheeks": {"emo": [0, 7], "delta_pitch": 3.0, "delta_yaw": 4.0},
+        "shy": {"emo": [3, 2], "delta_pitch": 5.5, "delta_yaw": 6.5, "delta_roll": -3.5},
+        "surprised": {"emo": [6], "delta_pitch": -4.5, "eye_open_scale": 1.15},
+        "thinking": {"emo": [4, 7], "delta_pitch": -3.5, "delta_yaw": -4.0, "delta_roll": 6.5},
+    }
+
+    @staticmethod
+    def _softmax_emo(indices: Sequence[int]) -> np.ndarray:
+        logits = np.zeros((8,), dtype=np.float32)
+        for idx in indices:
+            if 0 <= int(idx) < 8:
+                logits[int(idx)] = 8.0
+        shifted = logits - np.max(logits)
+        exp_vals = np.exp(shifted)
+        return (exp_vals / np.sum(exp_vals)).astype(np.float32)
+
+    @classmethod
+    def _build_emo_vector(cls, indices: Sequence[int], intensity: float) -> np.ndarray:
+        alpha = max(0.0, min(float(intensity), 1.0))
+        neutral_vec = cls._softmax_emo([4])
+        target_vec = cls._softmax_emo(indices)
+        blended = (1.0 - alpha) * neutral_vec + alpha * target_vec
+        return blended.reshape(1, 8).astype(np.float32)
+
+    @staticmethod
+    def _snapshot_expression_defaults(sdk: Any) -> dict[str, Any]:
+        ch = getattr(sdk, "condition_handler", None)
+        motion_stitch = getattr(sdk, "motion_stitch", None)
+
+        base_ctrl: dict[str, Any] = {}
+        raw_ctrl = getattr(motion_stitch, "overall_ctrl_info", None)
+        if not isinstance(raw_ctrl, dict):
+            raw_ctrl = getattr(sdk, "overall_ctrl_info", None)
+        if isinstance(raw_ctrl, dict):
+            base_ctrl = copy.deepcopy(raw_ctrl)
+
+        eye_open_lst = getattr(ch, "eye_open_lst", None) if ch is not None else None
+        eye_open_first = None
+        if isinstance(eye_open_lst, np.ndarray) and eye_open_lst.ndim == 2 and len(eye_open_lst) > 0:
+            eye_open_first = eye_open_lst[0].copy()
+
+        emo_lst = getattr(ch, "emo_lst", None) if ch is not None else None
+        emo_seq = getattr(ch, "emo_seq", None) if ch is not None else None
+        eye_open_seq = getattr(ch, "eye_open_seq", None) if ch is not None else None
+
+        return {
+            "emo_lst": emo_lst.copy() if isinstance(emo_lst, np.ndarray) else copy.deepcopy(emo_lst),
+            "num_emo": getattr(ch, "num_emo", 1) if ch is not None else 1,
+            "emo_seq": emo_seq.copy() if isinstance(emo_seq, np.ndarray) else copy.deepcopy(emo_seq),
+            "eye_open_seq": eye_open_seq.copy() if isinstance(eye_open_seq, np.ndarray) else copy.deepcopy(eye_open_seq),
+            "eye_open_first": eye_open_first,
+            "seq_frames": int(getattr(ch, "seq_frames", 80)) if ch is not None else 80,
+            "overall_ctrl_info": base_ctrl,
+        }
+
+    @staticmethod
+    def _apply_overall_ctrl_info(sdk: Any, new_ctrl: dict[str, Any]) -> None:
+        for owner in (sdk, getattr(sdk, "motion_stitch", None)):
+            if owner is None:
+                continue
+            target = getattr(owner, "overall_ctrl_info", None)
+            if isinstance(target, dict):
+                target.clear()
+                target.update(new_ctrl)
+            elif hasattr(owner, "overall_ctrl_info"):
+                setattr(owner, "overall_ctrl_info", dict(new_ctrl))
+
+    def _sync_expression_to_sdk(
+        self,
+        state: SessionState,
+        sdk: Any,
+        now: Optional[float] = None,
+    ) -> str:
+        defaults = getattr(state, "_ditto_expr_defaults", None)
+        if not isinstance(defaults, dict):
+            defaults = self._snapshot_expression_defaults(sdk)
+            setattr(state, "_ditto_expr_defaults", defaults)
+
+        ch = getattr(sdk, "condition_handler", None)
+        ts = time.monotonic() if now is None else now
+        raw_expr = (state.expression or "").strip().lower()
+        is_active = (
+            bool(raw_expr)
+            and raw_expr != "neutral"
+            and raw_expr in self.EXPRESSION_PRESETS
+            and ts <= state.expression_until
+        )
+
+        if not is_active:
+            if ch is not None:
+                if defaults.get("emo_lst") is not None and hasattr(ch, "emo_lst"):
+                    ch.emo_lst = defaults["emo_lst"].copy() if isinstance(defaults["emo_lst"], np.ndarray) else copy.deepcopy(defaults["emo_lst"])
+                if hasattr(ch, "num_emo"):
+                    ch.num_emo = defaults.get("num_emo", 1)
+                if hasattr(ch, "emo_seq"):
+                    raw_emo_seq = defaults.get("emo_seq")
+                    ch.emo_seq = raw_emo_seq.copy() if isinstance(raw_emo_seq, np.ndarray) else copy.deepcopy(raw_emo_seq)
+                if hasattr(ch, "eye_open_seq"):
+                    raw_eye_seq = defaults.get("eye_open_seq")
+                    ch.eye_open_seq = raw_eye_seq.copy() if isinstance(raw_eye_seq, np.ndarray) else copy.deepcopy(raw_eye_seq)
+            self._apply_overall_ctrl_info(sdk, dict(defaults.get("overall_ctrl_info") or {}))
+            return "neutral"
+
+        preset = self.EXPRESSION_PRESETS[raw_expr]
+        intensity = max(0.0, min(float(state.expression_intensity or 0.8), 1.0))
+
+        if ch is not None:
+            seq_frames = max(1, int(getattr(ch, "seq_frames", defaults.get("seq_frames", 80))))
+            emo_vec = self._build_emo_vector(preset["emo"], intensity)
+            if hasattr(ch, "emo_lst"):
+                ch.emo_lst = emo_vec
+            if hasattr(ch, "num_emo"):
+                ch.num_emo = 1
+            if hasattr(ch, "emo_seq"):
+                ch.emo_seq = np.repeat(emo_vec, seq_frames, axis=0)
+
+            if hasattr(ch, "eye_open_seq"):
+                base_eye_seq = defaults.get("eye_open_seq")
+                eye_seq = None
+                if isinstance(base_eye_seq, np.ndarray) and base_eye_seq.ndim == 2:
+                    eye_seq = base_eye_seq.copy()
+                else:
+                    first_eye = defaults.get("eye_open_first")
+                    if isinstance(first_eye, np.ndarray):
+                        eye_seq = np.stack([first_eye.copy()] * seq_frames, axis=0)
+
+                if eye_seq is not None and eye_seq.shape[1] >= 1:
+                    if preset.get("wink_left"):
+                        wink_val = float(eye_seq[0, 0]) * (1.0 - intensity) + 0.05 * intensity
+                        eye_seq[:, 0] = min(float(eye_seq[0, 0]), wink_val)
+                    elif "eye_open_scale" in preset:
+                        scale = 1.0 + (float(preset["eye_open_scale"]) - 1.0) * intensity
+                        eye_seq = eye_seq * scale
+                ch.eye_open_seq = eye_seq
+
+        new_ctrl = dict(defaults.get("overall_ctrl_info") or {})
+        for key in ("delta_pitch", "delta_yaw", "delta_roll"):
+            if key in preset:
+                new_ctrl[key] = float(new_ctrl.get(key, 0.0)) + float(preset[key]) * intensity
+        self._apply_overall_ctrl_info(sdk, new_ctrl)
+        return raw_expr
 
     @staticmethod
     def _enable_cuda_fast_math_and_fp16(sdk: Any) -> bool:
@@ -694,6 +853,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_clip_lock", asyncio.Lock())
         setattr(state, "_ditto_clip_mode", False)
         setattr(state, "_ditto_needs_quiet_drain", False)
+        setattr(state, "_ditto_expr_defaults", self._snapshot_expression_defaults(sdk))
         logger.info(
             "[Ditto] StreamSDK ready (overlap_v2=%d steps=%d stride=%d fp16=%s jpeg=%dpx@q%d lead_ms=%d(%df))",
             self.overlap_v2,
@@ -907,6 +1067,7 @@ class DittoStreamBackend(AvatarRenderBackend):
                 raise RuntimeError("Ditto StreamSDK 尚未初始化。")
             self._raise_if_worker_failed(sdk)
             await self._drain_after_cancel_if_needed(state, sdk, sink)
+            self._sync_expression_to_sdk(state, sdk)
 
             samples = await asyncio.to_thread(decode_audio_to_float32_16k, audio_bytes, audio_format)
             if is_cancelled():
@@ -1012,6 +1173,133 @@ class DittoStreamBackend(AvatarRenderBackend):
             )
             return sent_frames, out_fps
 
+    async def on_expression_change(
+        self,
+        state: SessionState,
+        is_cancelled: Callable[[], bool],
+        on_preview_frame: Callable[[bytes], Awaitable[None]],
+    ) -> None:
+        sdk = getattr(state, "_ditto_sdk", None)
+        sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
+        if sdk is None or sink is None:
+            return
+
+        active_expr = self._sync_expression_to_sdk(state, sdk)
+        clip_lock = getattr(state, "_ditto_clip_lock", None)
+        if clip_lock is None:
+            clip_lock = asyncio.Lock()
+            setattr(state, "_ditto_clip_lock", clip_lock)
+
+        if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
+            return
+
+        if active_expr == "neutral":
+            fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
+            if fallback_jpeg and not is_cancelled():
+                await on_preview_frame(fallback_jpeg)
+            return
+
+        out_fps = 25.0 / float(self.render_stride)
+        async with clip_lock:
+            if is_cancelled() or state.voice_state == "speaking":
+                return
+            setattr(state, "_ditto_clip_mode", True)
+            setattr(state, "_ditto_sent_initial_fallback", True)
+            self._raise_if_worker_failed(sdk)
+            await self._drain_after_cancel_if_needed(state, sdk, sink)
+            if is_cancelled() or state.voice_state == "speaking":
+                return
+
+            active_expr = self._sync_expression_to_sdk(state, sdk)
+            if active_expr == "neutral":
+                fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
+                if fallback_jpeg and not is_cancelled():
+                    await on_preview_frame(fallback_jpeg)
+                return
+
+            valid_clip_len = max(5, 80 - self.overlap_v2)
+            padded_frames = 2 * valid_clip_len
+            num_chunks = max(1, padded_frames // 5)
+            chunks_per_batch = max(1, valid_clip_len // 5)
+
+            left_pad = np.zeros((self.CHUNKSIZE[0] * 640,), dtype=np.float32)
+            body = np.zeros((padded_frames * 640,), dtype=np.float32)
+            right_pad = np.zeros((self.CHUNKSIZE[2] * 640 + 80,), dtype=np.float32)
+            padded_audio = np.concatenate([left_pad, body, right_pad])
+
+            sink.clear()
+            warp_q = getattr(sdk, "warp_f3d_queue", None)
+            if hasattr(warp_q, "reset_phase"):
+                warp_q.reset_phase(skip_head=0)
+
+            expected_total_sink_frames = (padded_frames + self.render_stride - 1) // self.render_stride
+
+            def _feed_preview_batches() -> None:
+                for batch_start in range(0, num_chunks, chunks_per_batch):
+                    if is_cancelled() or getattr(sdk, "worker_exception", None) is not None:
+                        break
+                    batch_end = min(num_chunks, batch_start + chunks_per_batch)
+                    for idx in range(batch_start, batch_end):
+                        start = idx * self.STEP_SAMPLES
+                        window = padded_audio[start : start + self.WINDOW_SAMPLES]
+                        sdk.run_chunk(window, chunksize=self.CHUNKSIZE)
+
+            t0 = time.monotonic()
+            deadline = t0 + 8.0
+            feed_task = asyncio.create_task(asyncio.to_thread(_feed_preview_batches))
+            received = 0
+            sent_frames = 0
+            last_emit_at = 0.0
+            pace_cap = min(0.06, 1.0 / max(1.0, out_fps))
+            try:
+                while received < expected_total_sink_frames and time.monotonic() < deadline:
+                    self._raise_if_worker_failed(sdk)
+                    if is_cancelled():
+                        setattr(state, "_ditto_needs_quiet_drain", True)
+                        await feed_task
+                        self._trim_sdk_queues(sdk, flush_all=True)
+                        sink.clear()
+                        break
+                    jpeg_bytes = sink.pop_exact_next()
+                    if jpeg_bytes is None:
+                        await asyncio.sleep(0.005)
+                        continue
+                    now_emit = time.monotonic()
+                    if last_emit_at > 0.0:
+                        wait_s = pace_cap - (now_emit - last_emit_at)
+                        if wait_s > 0.002:
+                            await asyncio.sleep(wait_s)
+                            if is_cancelled():
+                                setattr(state, "_ditto_needs_quiet_drain", True)
+                                await feed_task
+                                self._trim_sdk_queues(sdk, flush_all=True)
+                                sink.clear()
+                                break
+                    last_emit_at = time.monotonic()
+                    await on_preview_frame(jpeg_bytes)
+                    sent_frames += 1
+                    received += 1
+                await feed_task
+            except BaseException:
+                setattr(state, "_ditto_needs_quiet_drain", True)
+                with contextlib.suppress(BaseException):
+                    await feed_task
+                self._trim_sdk_queues(sdk, flush_all=True)
+                sink.clear()
+                raise
+
+            if not is_cancelled() and received < expected_total_sink_frames:
+                self._trim_sdk_queues(sdk, flush_all=True)
+                sink.clear()
+
+            logger.info(
+                "[Ditto] expression preview expr=%s frames=%d/%d elapsed=%.2fs",
+                active_expr,
+                sent_frames,
+                expected_total_sink_frames,
+                time.monotonic() - t0,
+            )
+
 
 def effective_render_interval(state: SessionState, now: float) -> float:
     """Throttles background frame pushes to 2 fps while thinking/idle with no active audio or expression."""
@@ -1061,6 +1349,7 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
         sender_task: Optional[asyncio.Task[None]] = None
         ingest_task: Optional[asyncio.Task[None]] = None
         clip_task: Optional[asyncio.Task[None]] = None
+        expr_preview_task: Optional[asyncio.Task[None]] = None
         clip_queue: asyncio.Queue[tuple[int, str, str, bytes]] = asyncio.Queue(maxsize=16)
         clip_generation = 0
         active_clip_count = 0
@@ -1305,13 +1594,51 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                         state.expression_intensity = float(payload.get("intensity") or 0.8)
                         duration = float(payload.get("duration") or 3.0)
                         state.expression_until = time.monotonic() + max(0.2, duration)
+                        state.expression_seq += 1
+                        my_expr_seq = state.expression_seq
+                        if expr_preview_task is not None and not expr_preview_task.done():
+                            expr_preview_task.cancel()
                         logger.info(
                             "[AvatarWS] expression=%s intensity=%.2f duration=%.1fs",
                             state.expression,
                             state.expression_intensity,
                             duration,
                         )
+
+                        async def _run_expression_preview(seq: int) -> None:
+                            if not prepared:
+                                return
+                            try:
+                                async def _send_preview(frame_bytes: bytes) -> None:
+                                    if (
+                                        closed_event.is_set()
+                                        or state.expression_seq != seq
+                                        or state.voice_state == "speaking"
+                                        or not clip_queue.empty()
+                                    ):
+                                        return
+                                    await safe_send_bytes(frame_bytes)
+
+                                await backend.on_expression_change(
+                                    state=state,
+                                    is_cancelled=lambda: (
+                                        closed_event.is_set()
+                                        or state.expression_seq != seq
+                                        or state.voice_state == "speaking"
+                                        or not clip_queue.empty()
+                                    ),
+                                    on_preview_frame=_send_preview,
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.warning("[AvatarWS] expression preview error: %s", exc)
+
+                        expr_preview_task = asyncio.create_task(_run_expression_preview(my_expr_seq))
                     elif msg_type == "interrupt":
+                        state.expression_seq += 1
+                        if expr_preview_task is not None and not expr_preview_task.done():
+                            expr_preview_task.cancel()
                         clip_generation += 1
                         cancelled_clips = 0
                         while not clip_queue.empty():
@@ -1353,6 +1680,9 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                     parsed_clip = parse_clip_audio_packet(pcm_bytes)
                     if parsed_clip is not None:
                         clip_id, audio_fmt, audio_bytes = parsed_clip
+                        state.expression_seq += 1
+                        if expr_preview_task is not None and not expr_preview_task.done():
+                            expr_preview_task.cancel()
                         if clip_task is None:
                             clip_task = asyncio.create_task(clip_worker_loop())
                         if clip_queue.full():
@@ -1388,7 +1718,7 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                 await safe_send_text(json.dumps({"type": "error", "message": str(exc)}))
         finally:
             closed_event.set()
-            for task in (clip_task, ingest_task, sender_task):
+            for task in (expr_preview_task, clip_task, ingest_task, sender_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(BaseException):
