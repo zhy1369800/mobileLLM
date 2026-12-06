@@ -884,11 +884,11 @@ public final class RemoteStreamAvatarEngine: AvatarEngine {
     public init(
         baseURLProvider: @escaping @MainActor () -> String,
         apiKeyProvider: @escaping @MainActor () -> String = { "" },
-        client: RemoteStreamAvatarClient = RemoteStreamAvatarClient()
+        client: RemoteStreamAvatarClient? = nil
     ) {
         self.baseURLProvider = baseURLProvider
         self.apiKeyProvider = apiKeyProvider
-        self.client = client
+        self.client = client ?? RemoteStreamAvatarClient()
     }
 
     public var isReady: Bool {
