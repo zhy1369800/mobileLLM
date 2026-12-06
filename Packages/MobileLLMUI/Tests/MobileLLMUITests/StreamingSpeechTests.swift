@@ -1460,4 +1460,99 @@ final class StreamingSpeechTests: XCTestCase {
         XCTAssertTrue(normalApple.playedSegments.isEmpty)
         XCTAssertEqual(normalApple.spokenSegments, ["嘿！", "你好。"])
     }
+
+    func testPrefetchedAppleChunkDrainsSafelyIfClipSyncDropsMidPlayback() async {
+        final class DynamicVoiceSink: VoiceAudioOutputSink, @unchecked Sendable {
+            private let lock = NSLock()
+            private var active: Bool
+            init(active: Bool) {
+                self.active = active
+            }
+            var prefersClipSyncedEncodedPlayback: Bool {
+                lock.lock()
+                let value = active
+                lock.unlock()
+                return value
+            }
+            func setActive(_ value: Bool) {
+                lock.lock()
+                active = value
+                lock.unlock()
+            }
+            func enqueuePCMBuffer(_ buffer: AVAudioPCMBuffer) {}
+            func drainEnqueuedPlayback() async throws {}
+            func playEncodedAudio(_ data: Data) async throws {}
+            func stopPlayback() {}
+        }
+
+        @MainActor
+        final class DropMidPlaybackAppleEngine: PrefetchableTTSEngine {
+            let id = "mock-apple-drop"
+            let displayName = "Mock Apple Drop"
+            private(set) var isSpeaking = false
+            var preservesExternalAudioSession = false
+            var externalOutputSink: (any VoiceAudioOutputSink)?
+            var onExternalInterruption: (@MainActor @Sendable () -> Void)?
+            var preferredBatchCharacterLimit: Int { 180 }
+            var supportsPrefetchPlayback: Bool {
+                externalOutputSink?.prefersClipSyncedEncodedPlayback == true
+            }
+
+            var onFirstPlayStarted: (@MainActor () -> Void)?
+            private(set) var spokenSegments: [String] = []
+            private(set) var playedSegments: [String] = []
+
+            func availableVoices() -> [TTSVoiceInfo] { [] }
+
+            func speak(text: String, voiceID: String?, rate: Double) async throws {
+                spokenSegments.append(text)
+            }
+
+            func synthesize(text: String, voiceID: String?, rate: Double) async throws -> Data {
+                Data(text.utf8)
+            }
+
+            func play(synthesizedData data: Data) async throws {
+                playedSegments.append(String(decoding: data, as: UTF8.self))
+                if playedSegments.count == 1 {
+                    // Let eagerly scheduled batch #2 prefetch settle into prefetchedChunk, then simulate drop.
+                    await Task.yield()
+                    onFirstPlayStarted?()
+                }
+            }
+
+            func stop() {}
+        }
+
+        let settings = makeSettings(autoSpeak: true)
+        settings.ttsEngineKind = .appleSystem
+        let dynamicSink = DynamicVoiceSink(active: true)
+        let appleEngine = DropMidPlaybackAppleEngine()
+        appleEngine.onFirstPlayStarted = {
+            dynamicSink.setActive(false)
+        }
+
+        let coordinator = StreamingSpeechCoordinator(
+            engine: appleEngine,
+            settings: settings
+        )
+        coordinator.isVoiceCallActive = true
+        coordinator.externalOutputSink = dynamicSink
+
+        let s1 = "第一段在远端数字人连接正常时开始播放，专门凑足七十多个字来保证加上下一句之后超过语音通话单批一百字的合并上限，从而触发下一段提前预合成进入缓冲。"
+        let s2 = "第二段在第一段播到一半突然断线之后，依然必须被安全消费并完整播报出来而不发生空队列越界崩溃。"
+
+        let msgID = UUID()
+        coordinator.resetForNewTurn(messageID: msgID)
+        coordinator.feed(delta: s1, messageID: msgID)
+        coordinator.feed(delta: s2, messageID: msgID)
+        coordinator.finish(messageID: msgID)
+
+        for _ in 0..<40 where coordinator.isSpeaking {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(appleEngine.spokenSegments.isEmpty)
+        XCTAssertEqual(appleEngine.playedSegments, [s1, s2])
+    }
 }

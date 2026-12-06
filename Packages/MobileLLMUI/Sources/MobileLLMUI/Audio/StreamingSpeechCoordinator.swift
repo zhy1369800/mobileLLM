@@ -491,7 +491,7 @@ public final class StreamingSpeechCoordinator {
                             ))
                         }
                     } else if let prefetchEngine = targetEngine as? any PrefetchableTTSEngine,
-                              prefetchEngine.supportsPrefetchPlayback
+                              prefetchEngine.supportsPrefetchPlayback || self.prefetchedChunk != nil
                     {
                         batchIndex += 1
                         let waitStart = CFAbsoluteTimeGetCurrent()
