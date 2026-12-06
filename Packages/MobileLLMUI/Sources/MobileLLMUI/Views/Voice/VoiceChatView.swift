@@ -43,6 +43,11 @@ public struct VoiceChatView: View {
         chat.isOnlineActive || (chat.activeModel?.model.architecture.thinkingCapable ?? true)
     }
 
+    private var isImmersiveRemoteStage: Bool {
+        container.settings.avatarPresentationMode == .avatar
+            && container.settings.avatarEngineKind == .remoteStream
+    }
+
     public var body: some View {
         let isAvatarMode = container.settings.avatarPresentationMode == .avatar
         let showingExpandedSubtitle = !isAvatarMode
@@ -82,7 +87,7 @@ public struct VoiceChatView: View {
         }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(isAvatarMode ? .hidden : .automatic, for: .navigationBar)
+        .toolbarBackground(isImmersiveRemoteStage ? .hidden : .automatic, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         #endif
         .toolbar {
@@ -1015,8 +1020,11 @@ public struct VoiceChatView: View {
 
     private var avatarCompanionLayout: some View {
         GeometryReader { geo in
-            let topInset = geo.safeAreaInsets.top
-            let stageVisibleHeight = max(260, min(geo.size.height * 0.52, 460))
+            let isImmersive = isImmersiveRemoteStage
+            let topInset = isImmersive ? geo.safeAreaInsets.top : 0
+            let stageVisibleHeight = isImmersive
+                ? max(260, min(geo.size.height * 0.52, 460))
+                : max(230, min(geo.size.height * 0.45, 420))
             VStack(spacing: 0) {
                 VoiceAvatarStageView(
                     container: container,
