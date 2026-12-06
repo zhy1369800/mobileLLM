@@ -86,6 +86,17 @@ urls = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", cf_text)
 print("\n🌐 本次手机填写的地址:", urls[-1] if urls else "暂未获取到，请稍后查看 /content/cf.log")
 ```
 
+### L4 与 T4 显卡通用说明
+
+本指南中的代码、依赖与权重在 **NVIDIA L4** 和 **NVIDIA T4** 上 **100% 通用**，无需改动任何脚本。由于 T4 的 FP16 算力约为 L4 的一半（且不支持 TF32，服务端会自动兼容降级），按实际分配到的显卡微调启动参数即可：
+
+| 显卡型号 | 推荐参数组合 | 目标帧率 |
+| :--- | :--- | :--- |
+| **L4 (24GB)** | `--sampling-timesteps 6 --overlap-v2 65 --render-stride 2 --jpeg-max-size 400 --jpeg-quality 62` | **12.5 fps** |
+| **T4 (16GB)** | `--sampling-timesteps 4 --overlap-v2 65 --render-stride 3 --jpeg-max-size 360 --jpeg-quality 60` | **8.3 fps**（防止算力不足卡顿） |
+
+> 如果平时经常在 Colab 抽到 T4，可直接把单元格 2 写成 T4 那组参数，L4 也能无缝通用。
+
 ### 常用参数说明
 
 | 参数 | 当前推荐值 | 说明 |
