@@ -226,15 +226,121 @@ public struct RemoteAvatarClientMessage: Codable, Equatable, Sendable {
     }
 }
 
+public struct RemoteAvatarClipFrameHeader: Codable, Equatable, Sendable {
+    public let clipID: String
+    public let idx: Int
+    public let fps: Double
+
+    enum CodingKeys: String, CodingKey {
+        case clipID = "clip_id"
+        case idx
+        case fps
+    }
+}
+
 public struct RemoteAvatarServerMessage: Codable, Equatable, Sendable {
     public let type: String
     public let backend: String?
     public let message: String?
     public let mode: String?
     public let status: String?
+    public let clipID: String?
+    public let totalFrames: Int?
+    public let fps: Double?
+    public let cancelled: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case backend
+        case message
+        case mode
+        case status
+        case clipID = "clip_id"
+        case totalFrames = "total_frames"
+        case fps
+        case cancelled
+    }
 }
 
 public enum RemoteAvatarProtocol: Sendable {
+    public static let clipAudioMagic = Data("MLCA".utf8)
+    public static let clipFrameMagic = Data("MLCF".utf8)
+
+    private struct ClipAudioPacketHeader: Codable {
+        let clipID: String
+        let format: String
+
+        enum CodingKeys: String, CodingKey {
+            case clipID = "clip_id"
+            case format
+        }
+    }
+
+    /// Deterministic lightweight identifier so prefetched and played TTS data share one clip ID.
+    public static func clipIdentifier(for audioData: Data) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let prime: UInt64 = 1_099_511_628_211
+        for byte in audioData {
+            hash ^= UInt64(byte)
+            hash &*= prime
+        }
+        return "clip_\(audioData.count)_\(String(hash, radix: 16))"
+    }
+
+    /// Sniffs encoded TTS audio format from container magic headers.
+    public static func audioFormatExtension(for data: Data) -> String {
+        let header = [UInt8](data.prefix(12))
+        if header.count >= 12,
+           header.starts(with: [0x52, 0x49, 0x46, 0x46]), // "RIFF"
+           header[8..<12].elementsEqual([0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        {
+            return "wav"
+        }
+        if header.starts(with: [0x66, 0x4C, 0x61, 0x43]) { // "fLaC"
+            return "flac"
+        }
+        if header.starts(with: [0x4F, 0x67, 0x67, 0x53]) { // "OggS"
+            return "ogg"
+        }
+        if header.count >= 8, header[4..<8].elementsEqual([0x66, 0x74, 0x79, 0x70]) { // "ftyp"
+            return "m4a"
+        }
+        return "mp3"
+    }
+
+    /// Packs a whole sentence TTS audio payload with `MLCA` magic + 2-byte header len + JSON + audio bytes.
+    public static func encodeClipAudioPacket(clipID: String, format: String, audioData: Data) -> Data {
+        let header = ClipAudioPacketHeader(clipID: clipID, format: format)
+        let headerData = (try? JSONEncoder().encode(header)) ?? Data("{}".utf8)
+        let clampedLen = UInt16(min(headerData.count, Int(UInt16.max)))
+        var packet = Data(capacity: 6 + Int(clampedLen) + audioData.count)
+        packet.append(clipAudioMagic)
+        var bigLen = clampedLen.bigEndian
+        withUnsafeBytes(of: &bigLen) { packet.append(contentsOf: $0) }
+        packet.append(headerData.prefix(Int(clampedLen)))
+        packet.append(audioData)
+        return packet
+    }
+
+    /// Parses an `MLCF` clip frame packet; returns nil for legacy raw JPEG frames.
+    public static func decodeClipFramePacket(_ data: Data) -> (header: RemoteAvatarClipFrameHeader, jpegData: Data)? {
+        guard data.count >= 6, data.prefix(4) == clipFrameMagic else {
+            return nil
+        }
+        let lenHi = UInt16(data[data.startIndex + 4])
+        let lenLo = UInt16(data[data.startIndex + 5])
+        let headerLen = Int((lenHi << 8) | lenLo)
+        let headerStart = data.startIndex + 6
+        let payloadStart = headerStart + headerLen
+        guard headerLen > 0, payloadStart <= data.endIndex else {
+            return nil
+        }
+        let headerSlice = data[headerStart..<payloadStart]
+        guard let header = try? JSONDecoder().decode(RemoteAvatarClipFrameHeader.self, from: headerSlice) else {
+            return nil
+        }
+        return (header, Data(data[payloadStart..<data.endIndex]))
+    }
     public static func authorizationHeader(apiKey: String) -> String? {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -346,7 +452,238 @@ public enum RemoteAvatarProtocol: Sendable {
     }
 }
 
-// MARK: - Thread-safe WebSocket Transport Box
+// MARK: - Thread-safe Clip Frame Store & Transport
+
+/// Buffers server-rendered `(clip_id, idx, CGImage)` frames keyed by clip and resolves
+/// audio-clock timestamps onto exact frames for 0 ms lip-sync playback.
+public final class RemoteClipFrameStore: @unchecked Sendable {
+    private struct ClipBucket {
+        var frames: [Int: CGImage] = [:]
+        var fps: Double = 12.5
+        var isComplete: Bool = false
+        var isCancelled: Bool = false
+        var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    }
+
+    private let lock = NSLock()
+    private var buckets: [String: ClipBucket] = [:]
+    private var clipOrder: [String] = []
+    private let maxRetainedClips = 4
+
+    public init() {}
+
+    /// Registers a clip ID on first submission; returns false if already queued/buffered.
+    @discardableResult
+    public func registerIfNeeded(clipID: String) -> Bool {
+        var evictedWaiters: [CheckedContinuation<Bool, Never>] = []
+        lock.lock()
+        if buckets[clipID] != nil {
+            lock.unlock()
+            return false
+        }
+        buckets[clipID] = ClipBucket()
+        clipOrder.append(clipID)
+        while clipOrder.count > maxRetainedClips {
+            let staleID = clipOrder.removeFirst()
+            if let removed = buckets.removeValue(forKey: staleID) {
+                evictedWaiters.append(contentsOf: removed.waiters.values)
+            }
+        }
+        lock.unlock()
+
+        for waiter in evictedWaiters {
+            waiter.resume(returning: false)
+        }
+        return true
+    }
+
+    public func storeFrame(clipID: String, index: Int, fps: Double, image: CGImage) {
+        lock.lock()
+        if buckets[clipID] == nil {
+            buckets[clipID] = ClipBucket()
+            clipOrder.append(clipID)
+        }
+        if fps > 0 {
+            buckets[clipID]?.fps = fps
+        }
+        buckets[clipID]?.frames[index] = image
+        lock.unlock()
+    }
+
+    public func markComplete(clipID: String, totalFrames: Int?, fps: Double?, cancelled: Bool) {
+        var waitersToResume: [CheckedContinuation<Bool, Never>] = []
+        var ready = false
+        lock.lock()
+        if buckets[clipID] == nil {
+            buckets[clipID] = ClipBucket()
+            clipOrder.append(clipID)
+        }
+        if let fps, fps > 0 {
+            buckets[clipID]?.fps = fps
+        }
+        buckets[clipID]?.isComplete = true
+        buckets[clipID]?.isCancelled = cancelled
+        if let bucket = buckets[clipID] {
+            let hasFrames = !bucket.frames.isEmpty && (totalFrames ?? bucket.frames.count) > 0
+            ready = !cancelled && hasFrames
+            waitersToResume = Array(bucket.waiters.values)
+            buckets[clipID]?.waiters.removeAll(keepingCapacity: false)
+        }
+        lock.unlock()
+
+        for waiter in waitersToResume {
+            waiter.resume(returning: ready)
+        }
+    }
+
+    public func waitUntilReady(clipID: String, timeoutSeconds: Double = 8.0) async -> Bool {
+        lock.lock()
+        if let bucket = buckets[clipID] {
+            if bucket.isCancelled {
+                lock.unlock()
+                return false
+            }
+            if bucket.isComplete {
+                let ready = !bucket.frames.isEmpty
+                lock.unlock()
+                return ready
+            }
+        }
+        lock.unlock()
+
+        let waiterID = UUID()
+        let clampedTimeout = max(0.2, timeoutSeconds)
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                lock.lock()
+                if let bucket = buckets[clipID] {
+                    if bucket.isCancelled {
+                        lock.unlock()
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    if bucket.isComplete {
+                        let ready = !bucket.frames.isEmpty
+                        lock.unlock()
+                        continuation.resume(returning: ready)
+                        return
+                    }
+                    buckets[clipID]?.waiters[waiterID] = continuation
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                    return
+                }
+
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + clampedTimeout) { [weak self] in
+                    self?.resolveWaiter(clipID: clipID, waiterID: waiterID, result: false)
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.resolveWaiter(clipID: clipID, waiterID: waiterID, result: false)
+        }
+    }
+
+    private func resolveWaiter(clipID: String, waiterID: UUID, result: Bool) {
+        lock.lock()
+        let waiter = buckets[clipID]?.waiters.removeValue(forKey: waiterID)
+        lock.unlock()
+        waiter?.resume(returning: result)
+    }
+
+    public func frameSelection(for clipID: String, elapsedSeconds: Double) -> (index: Int, image: CGImage)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let bucket = buckets[clipID], !bucket.frames.isEmpty else {
+            return nil
+        }
+        let effectiveFPS = bucket.fps > 0 ? bucket.fps : 12.5
+        let clampedElapsed = max(0.0, elapsedSeconds)
+        let targetIndex = max(0, Int(floor(clampedElapsed * effectiveFPS)))
+        if let exact = bucket.frames[targetIndex] {
+            return (targetIndex, exact)
+        }
+        if let fallbackIdx = bucket.frames.keys.filter({ $0 <= targetIndex }).max(),
+           let img = bucket.frames[fallbackIdx]
+        {
+            return (fallbackIdx, img)
+        }
+        if let firstIdx = bucket.frames.keys.min(),
+           let img = bucket.frames[firstIdx]
+        {
+            return (firstIdx, img)
+        }
+        return nil
+    }
+
+    public func frame(for clipID: String, elapsedSeconds: Double) -> CGImage? {
+        frameSelection(for: clipID, elapsedSeconds: elapsedSeconds)?.image
+    }
+
+    public func remove(clipID: String) {
+        var waitersToResume: [CheckedContinuation<Bool, Never>] = []
+        lock.lock()
+        if let removed = buckets.removeValue(forKey: clipID) {
+            waitersToResume = Array(removed.waiters.values)
+        }
+        clipOrder.removeAll { $0 == clipID }
+        lock.unlock()
+
+        for waiter in waitersToResume {
+            waiter.resume(returning: false)
+        }
+    }
+
+    public func clearAll() {
+        var waitersToResume: [CheckedContinuation<Bool, Never>] = []
+        lock.lock()
+        for bucket in buckets.values {
+            waitersToResume.append(contentsOf: bucket.waiters.values)
+        }
+        buckets.removeAll(keepingCapacity: false)
+        clipOrder.removeAll(keepingCapacity: false)
+        lock.unlock()
+
+        for waiter in waitersToResume {
+            waiter.resume(returning: false)
+        }
+    }
+}
+
+private final class PresentedClipStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var clipID: String?
+    private var frameIndex: Int?
+
+    func updateIfChanged(clipID: String, frameIndex: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if self.clipID == clipID && self.frameIndex == frameIndex {
+            return false
+        }
+        self.clipID = clipID
+        self.frameIndex = frameIndex
+        return true
+    }
+
+    func clearIfMatches(clipID: String) {
+        lock.lock()
+        if self.clipID == clipID {
+            self.clipID = nil
+            self.frameIndex = nil
+        }
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        clipID = nil
+        frameIndex = nil
+        lock.unlock()
+    }
+}
 
 private final class RemoteSocketTransportBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -427,6 +764,18 @@ private final class RemoteSocketTransportBox: @unchecked Sendable {
             self.lock.unlock()
         }
     }
+
+    func sendClipPacket(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        lock.lock()
+        guard let active = task, isReady else {
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
+        active.send(.data(data)) { _ in }
+        return true
+    }
 }
 
 // MARK: - Client & AvatarEngine
@@ -462,6 +811,8 @@ public final class RemoteStreamAvatarClient {
     public private(set) var fallbackPortrait: CGImage?
 
     @ObservationIgnored private let transport = RemoteSocketTransportBox()
+    @ObservationIgnored private let clipStore = RemoteClipFrameStore()
+    @ObservationIgnored private let presentedClipStateBox = PresentedClipStateBox()
     @ObservationIgnored private let urlSession: URLSession
     @ObservationIgnored private var activeTask: URLSessionWebSocketTask?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
@@ -505,9 +856,57 @@ public final class RemoteStreamAvatarClient {
 
     /// Notifies the remote server to clear queued audio & snap mouth closed immediately on barge-in.
     public nonisolated func notifyPlaybackStopped() {
+        clipStore.clearAll()
+        presentedClipStateBox.reset()
         if let json = Self.encodeJSONString(.interrupt()) {
             transport.sendText(json)
         }
+    }
+
+    /// Uploads a prefetched TTS audio clip to the remote renderer ahead of playback.
+    public nonisolated func prewarmClip(clipID: String, audioData: Data, format: String) {
+        guard transport.isConnectedAndReady, !audioData.isEmpty else { return }
+        guard clipStore.registerIfNeeded(clipID: clipID) else { return }
+        let packet = RemoteAvatarProtocol.encodeClipAudioPacket(
+            clipID: clipID,
+            format: format,
+            audioData: audioData
+        )
+        if !transport.sendClipPacket(packet) {
+            clipStore.remove(clipID: clipID)
+        }
+    }
+
+    /// Ensures the clip audio has been uploaded and waits for its rendered frame batch to finish.
+    public nonisolated func prepareClip(
+        clipID: String,
+        audioData: Data,
+        format: String,
+        timeoutSeconds: Double = 8.0
+    ) async -> Bool {
+        guard transport.isConnectedAndReady, !audioData.isEmpty else { return false }
+        prewarmClip(clipID: clipID, audioData: audioData, format: format)
+        return await clipStore.waitUntilReady(clipID: clipID, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Updates the stage image to the exact frame matching elapsed speaker playback time.
+    public nonisolated func presentClipFrame(clipID: String, elapsedSeconds: Double) {
+        guard let selection = clipStore.frameSelection(for: clipID, elapsedSeconds: elapsedSeconds) else {
+            return
+        }
+        guard presentedClipStateBox.updateIfChanged(clipID: clipID, frameIndex: selection.index) else {
+            return
+        }
+        let image = selection.image
+        Task { @MainActor [weak self] in
+            self?.currentFrame = image
+        }
+    }
+
+    /// Releases cached frames once clip playback completes or is interrupted.
+    public nonisolated func finishClip(clipID: String) {
+        clipStore.remove(clipID: clipID)
+        presentedClipStateBox.clearIfMatches(clipID: clipID)
     }
 
     public func syncContext(
@@ -642,6 +1041,8 @@ public final class RemoteStreamAvatarClient {
         lastSentVoiceState = nil
         lastSentExpressionIssuedAt = nil
         transport.detachAll()
+        clipStore.clearAll()
+        presentedClipStateBox.reset()
         if clearFrame {
             currentFrame = nil
         }
@@ -711,7 +1112,17 @@ public final class RemoteStreamAvatarClient {
                 reconnectAttempt = 0
                 switch message {
                 case .data(let frameBytes):
-                    if let decoded = await Self.decodeCGImage(from: frameBytes) {
+                    if let clipPacket = RemoteAvatarProtocol.decodeClipFramePacket(frameBytes) {
+                        if let decoded = await Self.decodeCGImage(from: clipPacket.jpegData) {
+                            guard connectionGeneration == generation else { return }
+                            clipStore.storeFrame(
+                                clipID: clipPacket.header.clipID,
+                                index: clipPacket.header.idx,
+                                fps: clipPacket.header.fps,
+                                image: decoded
+                            )
+                        }
+                    } else if let decoded = await Self.decodeCGImage(from: frameBytes) {
                         guard connectionGeneration == generation else { return }
                         currentFrame = decoded
                     }
@@ -755,6 +1166,15 @@ public final class RemoteStreamAvatarClient {
         case "ready":
             transport.markReady(for: task)
             connectionState = .connected(backend: msg.backend)
+        case "clip_end":
+            if let clipID = msg.clipID {
+                clipStore.markComplete(
+                    clipID: clipID,
+                    totalFrames: msg.totalFrames,
+                    fps: msg.fps,
+                    cancelled: msg.cancelled ?? false
+                )
+            }
         case "error":
             connectionState = .error(msg.message ?? "远端数字人服务返回错误。")
         default:
@@ -912,6 +1332,36 @@ public final class RemoteStreamAvatarEngine: AvatarEngine {
     /// Thread-safe playback interruption forwarding entry for `VoiceChatSession`.
     public nonisolated func notifyPlaybackStopped() {
         client.notifyPlaybackStopped()
+    }
+
+    /// Thread-safe prefetched TTS audio pre-rendering forwarding entry.
+    public nonisolated func prewarmClip(clipID: String, audioData: Data, format: String) {
+        client.prewarmClip(clipID: clipID, audioData: audioData, format: format)
+    }
+
+    /// Thread-safe clip frame preparation forwarding entry.
+    public nonisolated func prepareClip(
+        clipID: String,
+        audioData: Data,
+        format: String,
+        timeoutSeconds: Double = 8.0
+    ) async -> Bool {
+        await client.prepareClip(
+            clipID: clipID,
+            audioData: audioData,
+            format: format,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    /// Thread-safe audio-clock frame presentation entry.
+    public nonisolated func presentClipFrame(clipID: String, elapsedSeconds: Double) {
+        client.presentClipFrame(clipID: clipID, elapsedSeconds: elapsedSeconds)
+    }
+
+    /// Thread-safe clip cleanup entry.
+    public nonisolated func finishClip(clipID: String) {
+        client.finishClip(clipID: clipID)
     }
 
     public func makeStageView(context: AvatarStageRenderContext) -> AnyView {

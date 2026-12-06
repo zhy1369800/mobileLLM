@@ -260,7 +260,10 @@ public final class AppContainer {
         }
         let voiceSession = VoiceChatSession(chat: self.chat, speech: speechCoordinator, settings: settings)
         self.voiceChat = voiceSession
-        if remoteStreamAvatarEngine == nil {
+        let resolvedRemoteEngine: RemoteStreamAvatarEngine?
+        if let customRemote = remoteStreamAvatarEngine as? RemoteStreamAvatarEngine {
+            resolvedRemoteEngine = customRemote
+        } else if remoteStreamAvatarEngine == nil {
             let defaultRemoteEngine = RemoteStreamAvatarEngine(
                 baseURLProvider: { settings.remoteAvatarBaseURL },
                 apiKeyProvider: {
@@ -268,17 +271,49 @@ public final class AppContainer {
                 }
             )
             avatarCtrl.registerEngine(defaultRemoteEngine)
+            resolvedRemoteEngine = defaultRemoteEngine
+        } else {
+            resolvedRemoteEngine = nil
+        }
+
+        if let remoteEngine = resolvedRemoteEngine {
             voiceSession.setRemoteAudioTap(
-                isActive: { defaultRemoteEngine.isStreamingConnected },
-                onPCM16k: { data in defaultRemoteEngine.enqueuePCM16k(data) },
-                onStopped: { defaultRemoteEngine.notifyPlaybackStopped() }
+                isActive: { remoteEngine.isStreamingConnected },
+                onPCM16k: { data in remoteEngine.enqueuePCM16k(data) },
+                onStopped: { remoteEngine.notifyPlaybackStopped() }
             )
-        } else if let customRemote = remoteStreamAvatarEngine as? RemoteStreamAvatarEngine {
-            voiceSession.setRemoteAudioTap(
-                isActive: { customRemote.isStreamingConnected },
-                onPCM16k: { data in customRemote.enqueuePCM16k(data) },
-                onStopped: { customRemote.notifyPlaybackStopped() }
+            voiceSession.setRemoteClipSync(
+                RemoteAvatarClipSyncHooks(
+                    isActive: { remoteEngine.isStreamingConnected },
+                    prepareClip: { clipID, audioData, format, timeout in
+                        await remoteEngine.prepareClip(
+                            clipID: clipID,
+                            audioData: audioData,
+                            format: format,
+                            timeoutSeconds: timeout
+                        )
+                    },
+                    presentFrame: { clipID, elapsed in
+                        remoteEngine.presentClipFrame(clipID: clipID, elapsedSeconds: elapsed)
+                    },
+                    finishClip: { clipID in
+                        remoteEngine.finishClip(clipID: clipID)
+                    }
+                )
             )
+            speechCoordinator.onPrefetchedAudioReady = { [weak settings, weak remoteEngine] data in
+                guard let settings,
+                      let remoteEngine,
+                      settings.avatarPresentationMode == .avatar,
+                      settings.avatarEngineKind == .remoteStream,
+                      remoteEngine.isStreamingConnected
+                else {
+                    return
+                }
+                let clipID = RemoteAvatarProtocol.clipIdentifier(for: data)
+                let format = RemoteAvatarProtocol.audioFormatExtension(for: data)
+                remoteEngine.prewarmClip(clipID: clipID, audioData: data, format: format)
+            }
         }
         self.chat.onBeforeDictation = { [weak voiceSession] in
             if voiceSession?.isActive == true {

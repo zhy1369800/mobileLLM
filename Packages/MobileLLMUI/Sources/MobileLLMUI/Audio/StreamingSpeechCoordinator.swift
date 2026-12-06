@@ -36,6 +36,8 @@ public final class StreamingSpeechCoordinator {
     }
     /// Invoked when the playback queue finishes draining normally (not cancelled).
     @ObservationIgnored public var onPlaybackFinished: (@MainActor @Sendable () -> Void)?
+    /// Invoked on MainActor when a prefetched sentence finishes synthesizing during a voice call.
+    @ObservationIgnored public var onPrefetchedAudioReady: (@MainActor @Sendable (Data) -> Void)?
     /// Currently spoken sentence (useful for live captions / subtitles).
     public private(set) var currentSpokenSentence: String = ""
     /// Last playback error surfaced when fallback is disabled (e.g. Settings "Test voice" preview).
@@ -734,8 +736,18 @@ public final class StreamingSpeechCoordinator {
             splitOnScriptChange: splitScripts
         )
         let rate = settings.ttsSpeechRate
-        let task = Task<Data, Error> { @MainActor in
-            try await prefetchEngine.synthesize(text: nextText, voiceID: voiceID, rate: rate)
+        let generation = sessionGeneration
+        let task = Task<Data, Error> { @MainActor [weak self] in
+            let data = try await prefetchEngine.synthesize(text: nextText, voiceID: voiceID, rate: rate)
+            if let self,
+               self.isVoiceCallActive,
+               self.sessionGeneration == generation,
+               !Task.isCancelled,
+               !data.isEmpty
+            {
+                self.onPrefetchedAudioReady?(data)
+            }
+            return data
         }
         prefetchedChunk = PrefetchedChunk(text: nextText, voiceID: voiceID, rate: rate, task: task)
     }

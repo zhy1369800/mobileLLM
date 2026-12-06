@@ -6,8 +6,10 @@ import io
 import json
 import os
 import queue
+import struct
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -17,12 +19,17 @@ from PIL import Image
 from starlette.websockets import WebSocketDisconnect
 
 from server import (
+    CLIP_AUDIO_MAGIC,
+    CLIP_FRAME_MAGIC,
     DittoStreamBackend,
     MockAvatarBackend,
     SessionState,
     _StrideQueueProxy,
     create_app,
+    decode_audio_to_float32_16k,
     effective_render_interval,
+    encode_clip_frame_packet,
+    parse_clip_audio_packet,
     verify_bearer_token,
 )
 
@@ -159,11 +166,11 @@ class DittoAvatarServerTests(unittest.TestCase):
         backend.cfg_pkl = Path("cfg.pkl")
         backend.data_root = Path("data")
         backend.default_source = None
-        backend.sampling_timesteps = 4
-        backend.overlap_v2 = 65
+        backend.sampling_timesteps = 8
+        backend.overlap_v2 = 70
         backend.render_stride = 2
-        backend.jpeg_max_size = 512
-        backend.jpeg_quality = 72
+        backend.jpeg_max_size = 448
+        backend.jpeg_quality = 68
         backend._sdk_cls = _FakeStreamSDK
 
         state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
@@ -174,9 +181,9 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertIsNotNone(sdk)
             assert sdk is not None
             self.assertTrue(sdk.setup_kwargs.get("online_mode"))
-            self.assertEqual(sdk.setup_kwargs.get("overlap_v2"), 65)
-            self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 4)
-            self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2))] * 6)
+            self.assertEqual(sdk.setup_kwargs.get("overlap_v2"), 70)
+            self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 8)
+            self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2))] * 4)
 
             # 1. Without new rendered frames: 1st call yields initial fallback, 2nd yields empty bytes.
             first_fallback = await backend.render_next_frame(state, None)
@@ -188,7 +195,7 @@ class DittoAvatarServerTests(unittest.TestCase):
             t = np.arange(6480, dtype=np.float32) / 16000.0
             pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype(np.int16).tobytes()
             await backend.ingest_pcm(state, pcm)
-            self.assertEqual(len(sdk.run_chunks), 7)
+            self.assertEqual(len(sdk.run_chunks), 5)
             self.assertEqual(sdk.run_chunks[-1], (6480, (3, 5, 2)))
 
             # 3. _StrideQueueProxy keeps every Nth frame and preserves None sentinel.
@@ -247,6 +254,160 @@ class DittoAvatarServerTests(unittest.TestCase):
 
             await backend.close_session(state)
             self.assertTrue(sdk.closed)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):
+                asyncio.run(_exercise())
+
+    @staticmethod
+    def _make_wav_bytes(duration_sec: float = 0.4, sample_rate: int = 16000) -> bytes:
+        count = max(1, int(round(duration_sec * sample_rate)))
+        t = np.arange(count, dtype=np.float32) / float(sample_rate)
+        pcm = (np.sin(2.0 * np.pi * 330.0 * t) * 16000.0).astype("<i2").tobytes()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm)
+        return buf.getvalue()
+
+    def test_websocket_clip_audio_roundtrip_and_interrupt(self) -> None:
+        wav_bytes = self._make_wav_bytes(duration_sec=0.4, sample_rate=16000)
+        decoded = decode_audio_to_float32_16k(wav_bytes, "wav")
+        self.assertEqual(decoded.size, 6400)
+
+        header = json.dumps({"clip_id": "clip_roundtrip_1", "format": "wav"}).encode("utf-8")
+        mlca_pkt = CLIP_AUDIO_MAGIC + struct.pack(">H", len(header)) + header + wav_bytes
+        parsed = parse_clip_audio_packet(mlca_pkt)
+        self.assertEqual(parsed, ("clip_roundtrip_1", "wav", wav_bytes))
+        self.assertIsNone(parse_clip_audio_packet(b"\xff\xd8\xff"))
+
+        with self.client.websocket_connect(
+            "/ws/avatar", headers={"Authorization": f"Bearer {self.token}"}
+        ) as ws:
+            ws.send_text(
+                json.dumps({"type": "hello", "model_id": "ditto-mock", "fps": 25, "sample_rate": 16000})
+            )
+            ready_msg = json.loads(ws.receive_text())
+            self.assertEqual(ready_msg["type"], "ready")
+
+            ws.send_bytes(mlca_pkt)
+
+            received_indices: list[int] = []
+            clip_end_msg = None
+            for _ in range(40):
+                msg = ws.receive()
+                if "bytes" in msg and msg["bytes"] is not None:
+                    raw_bytes = msg["bytes"]
+                    if raw_bytes.startswith(CLIP_FRAME_MAGIC):
+                        (hdr_len,) = struct.unpack(">H", raw_bytes[4:6])
+                        hdr = json.loads(raw_bytes[6 : 6 + hdr_len].decode("utf-8"))
+                        jpeg_bytes = raw_bytes[6 + hdr_len :]
+                        self.assertEqual(hdr["clip_id"], "clip_roundtrip_1")
+                        self.assertEqual(jpeg_bytes[:2], b"\xff\xd8")
+                        received_indices.append(hdr["idx"])
+                elif "text" in msg and msg["text"] is not None:
+                    payload = json.loads(msg["text"])
+                    if payload.get("type") == "clip_end" and payload.get("clip_id") == "clip_roundtrip_1":
+                        clip_end_msg = payload
+                        break
+
+            self.assertIsNotNone(clip_end_msg)
+            assert clip_end_msg is not None
+            self.assertFalse(clip_end_msg["cancelled"])
+            self.assertEqual(clip_end_msg["total_frames"], 10)
+            self.assertEqual(received_indices, list(range(10)))
+
+            # Trigger interrupt and verify websocket stays healthy.
+            ws.send_text(json.dumps({"type": "interrupt"}))
+            enc = encode_clip_frame_packet("clip_test", 2, 12.5, b"\xff\xd8\xff\xd9")
+            self.assertTrue(enc.startswith(CLIP_FRAME_MAGIC))
+
+    def test_ditto_render_clip_exact_frames_and_phase_reset(self) -> None:
+        class _DummyWriter:
+            def close(self) -> None:
+                pass
+
+        class _ClipFakeStreamSDK:
+            last_instance = None
+
+            def __init__(self, cfg_pkl: str, data_root: str) -> None:
+                self.cfg_pkl = cfg_pkl
+                self.data_root = data_root
+                self.writer = _DummyWriter()
+                self.audio2motion_queue: queue.Queue = queue.Queue()
+                self.motion_stitch_queue: queue.Queue = queue.Queue()
+                self.warp_f3d_queue: queue.Queue = queue.Queue()
+                self.decode_f3d_queue: queue.Queue = queue.Queue()
+                self.worker_exception = None
+                self.chunk_counter = 0
+                _ClipFakeStreamSDK.last_instance = self
+
+            def setup(self, source_path: str, output_path: str, **kwargs) -> None:
+                pass
+
+            def run_chunk(self, audio_chunk: np.ndarray, chunksize: tuple[int, int, int] = (3, 5, 2)) -> None:
+                self.chunk_counter += 1
+                # Each 2-chunk batch (valid_clip_len=10) yields 10 motion frames through warp_f3d_queue.
+                if self.chunk_counter % 2 == 0:
+                    for i in range(10):
+                        self.warp_f3d_queue.put(f"kp_{self.chunk_counter}_{i}")
+                    while not self.warp_f3d_queue.empty():
+                        _ = self.warp_f3d_queue.get_nowait()
+                        self.writer(np.full((64, 64, 3), 128, dtype=np.uint8), fmt="rgb")
+
+            def close(self) -> None:
+                pass
+
+        backend = DittoStreamBackend.__new__(DittoStreamBackend)
+        backend.ditto_repo = Path(".")
+        backend.cfg_pkl = Path("cfg.pkl")
+        backend.data_root = Path("data")
+        backend.default_source = None
+        backend.sampling_timesteps = 8
+        backend.overlap_v2 = 70
+        backend.render_stride = 2
+        backend.jpeg_max_size = 448
+        backend.jpeg_quality = 68
+        backend._sdk_cls = _ClipFakeStreamSDK
+
+        state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
+        wav_bytes = self._make_wav_bytes(duration_sec=0.28, sample_rate=16000)  # 7 raw frames -> padded 10
+
+        async def _exercise() -> None:
+            await backend.prepare_session(state)
+            sdk = _ClipFakeStreamSDK.last_instance
+            assert sdk is not None
+            sink = getattr(state, "_ditto_sink")
+
+            # Shift stride phase by 1 before calling render_clip to confirm reset_phase() aligns frame 0.
+            sdk.warp_f3d_queue.put("odd_phase_probe")
+            sdk.warp_f3d_queue.get_nowait()
+
+            emitted: list[tuple[int, float, bytes]] = []
+
+            async def _on_frame(idx: int, fps: float, jpeg_bytes: bytes) -> None:
+                emitted.append((idx, fps, jpeg_bytes))
+
+            total, out_fps = await backend.render_clip(
+                state=state,
+                clip_id="clip_028",
+                audio_bytes=wav_bytes,
+                audio_format="wav",
+                is_cancelled=lambda: False,
+                on_frame=_on_frame,
+            )
+            # 7 raw frames at stride=2 -> ceil(7/2) = 4 emitted frames; 5th padded frame is drained.
+            self.assertEqual(total, 4)
+            self.assertAlmostEqual(out_fps, 12.5)
+            self.assertEqual([item[0] for item in emitted], [0, 1, 2, 3])
+            self.assertTrue(all(item[2][:2] == b"\xff\xd8" for item in emitted))
+            self.assertIsNone(sink.pop_exact_next())
+
+            # render_next_frame returns empty bytes while in clip mode (no sink contention).
+            idle_bytes = await backend.render_next_frame(state, None)
+            self.assertEqual(idle_bytes, b"")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):

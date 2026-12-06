@@ -15,6 +15,27 @@ public enum VoiceChatState: Equatable, Sendable {
     case unavailable
 }
 
+/// Optional per-sentence lip-sync bridge for `.remoteStream` digital human mode.
+/// Uploads encoded TTS clips for server rendering and locks frame display to real speaker time.
+public struct RemoteAvatarClipSyncHooks: Sendable {
+    public let isActive: @Sendable () -> Bool
+    public let prepareClip: @Sendable (_ clipID: String, _ audioData: Data, _ format: String, _ timeoutSeconds: Double) async -> Bool
+    public let presentFrame: @Sendable (_ clipID: String, _ elapsedSeconds: Double) -> Void
+    public let finishClip: @Sendable (_ clipID: String) -> Void
+
+    public init(
+        isActive: @escaping @Sendable () -> Bool,
+        prepareClip: @escaping @Sendable (_ clipID: String, _ audioData: Data, _ format: String, _ timeoutSeconds: Double) async -> Bool,
+        presentFrame: @escaping @Sendable (_ clipID: String, _ elapsedSeconds: Double) -> Void,
+        finishClip: @escaping @Sendable (_ clipID: String) -> Void
+    ) {
+        self.isActive = isActive
+        self.prepareClip = prepareClip
+        self.presentFrame = presentFrame
+        self.finishClip = finishClip
+    }
+}
+
 /// Coordinates full-duplex voice conversation:
 /// 1. Configures `.playAndRecord` + `.voiceChat` with hardware voice processing (AEC) on iOS.
 /// 2. Runs on-device `SFSpeechRecognizer` with silence-timeout endpointing and generation-guarded renewal.
@@ -143,6 +164,11 @@ public final class VoiceChatSession {
         onStopped: (@Sendable () -> Void)?
     ) {
         playbackController.setRemoteAudioTap(isActive: isActive, onPCM16k: onPCM16k, onStopped: onStopped)
+    }
+
+    /// Registers an optional per-sentence 0 ms lip-sync hook used by remote digital human streams.
+    public nonisolated func setRemoteClipSync(_ hooks: RemoteAvatarClipSyncHooks?) {
+        playbackController.setRemoteClipSync(hooks)
     }
 
     /// Starts a full-duplex voice chat session (requests speech & mic permissions if needed).
@@ -1541,6 +1567,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     private var onRemoteAudioActive: (@Sendable () -> Bool)?
     private var onRemotePCM16k: (@Sendable (Data) -> Void)?
     private var onRemoteStopped: (@Sendable () -> Void)?
+    private var clipSyncHooks: RemoteAvatarClipSyncHooks?
 
     init(levelBox: AudioLevelBox, visemeBox: AvatarVisemeBox) {
         self.levelBox = levelBox
@@ -1557,6 +1584,19 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         onRemotePCM16k = onPCM16k
         onRemoteStopped = onStopped
         lock.unlock()
+    }
+
+    func setRemoteClipSync(_ hooks: RemoteAvatarClipSyncHooks?) {
+        lock.lock()
+        clipSyncHooks = hooks
+        lock.unlock()
+    }
+
+    private func currentRemoteClipSyncHooks() -> RemoteAvatarClipSyncHooks? {
+        lock.lock()
+        let hooks = clipSyncHooks
+        lock.unlock()
+        return hooks
     }
 
     func setFineLipSyncEnabled(_ enabled: Bool) {
@@ -1710,7 +1750,11 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         schedulePCMBuffer(buffer, expectedGeneration: nil)
     }
 
-    private func schedulePCMBuffer(_ buffer: AVAudioPCMBuffer, expectedGeneration: UInt64?) {
+    private func schedulePCMBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        expectedGeneration: UInt64?,
+        suppressRemoteStreamTap: Bool = false
+    ) {
         guard buffer.frameLength > 0 else { return }
 
         lock.lock()
@@ -1770,7 +1814,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * chunkSeconds, minFrames))
         let chunks = Self.sliceFloat32Buffer(bufferToSchedule, maxFrames: maxChunkFrames)
         let gen = playbackGeneration
-        let shouldEncodeRemote = onRemotePCM16k != nil && (onRemoteAudioActive?() ?? true)
+        let shouldEncodeRemote = !suppressRemoteStreamTap
+            && onRemotePCM16k != nil
+            && (onRemoteAudioActive?() ?? true)
         let remoteTap = shouldEncodeRemote ? onRemotePCM16k : nil
         lock.unlock()
 
@@ -1831,10 +1877,25 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     func playEncodedAudio(_ data: Data) async throws {
         try Task.checkCancellation()
         let expectedGen = currentGeneration()
+        let ext = Self.encodedAudioFileExtension(for: data)
+
+        var activeClipSync: (clipID: String, hooks: RemoteAvatarClipSyncHooks)?
+        if let hooks = currentRemoteClipSyncHooks(), hooks.isActive() {
+            let clipID = RemoteAvatarProtocol.clipIdentifier(for: data)
+            let ready = await hooks.prepareClip(clipID, data, ext, 8.0)
+            try Task.checkCancellation()
+            guard currentGeneration() == expectedGen else { throw CancellationError() }
+            if ready {
+                hooks.presentFrame(clipID, 0.0)
+                activeClipSync = (clipID, hooks)
+            }
+        }
+
+        let baseRenderSample = currentPlayerRenderSampleTime()
+        let suppressStreamTap = activeClipSync != nil
 
         try await Task.detached(priority: .userInitiated) { [weak self] in
             guard let self, self.currentGeneration() == expectedGen else { throw CancellationError() }
-            let ext = Self.encodedAudioFileExtension(for: data)
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("voice-tts-\(UUID().uuidString).\(ext)")
             try data.write(to: tempURL, options: .atomic)
@@ -1849,11 +1910,61 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else { break }
                 try audioFile.read(into: buffer, frameCount: chunkFrames)
                 guard buffer.frameLength > 0 else { break }
-                self.schedulePCMBuffer(buffer, expectedGeneration: expectedGen)
+                self.schedulePCMBuffer(
+                    buffer,
+                    expectedGeneration: expectedGen,
+                    suppressRemoteStreamTap: suppressStreamTap
+                )
             }
         }.value
 
+        var syncTask: Task<Void, Never>?
+        if let clipSync = activeClipSync {
+            let wallStart = CFAbsoluteTimeGetCurrent()
+            syncTask = Task.detached(priority: .userInitiated) { [weak self] in
+                var anchorSample = baseRenderSample
+                while !Task.isCancelled {
+                    guard let self, self.currentGeneration() == expectedGen else { break }
+                    let elapsed: Double
+                    if let current = self.currentPlayerRenderSampleTime() {
+                        if let anchor = anchorSample, current.sampleTime >= anchor.sampleTime {
+                            elapsed = Double(current.sampleTime - anchor.sampleTime) / current.sampleRate
+                        } else {
+                            anchorSample = current
+                            elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - wallStart)
+                        }
+                    } else {
+                        elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - wallStart)
+                    }
+                    clipSync.hooks.presentFrame(clipSync.clipID, elapsed)
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
+        }
+        defer {
+            syncTask?.cancel()
+            if let clipSync = activeClipSync {
+                clipSync.hooks.finishClip(clipSync.clipID)
+            }
+        }
+
         try await drainEnqueuedPlayback()
+    }
+
+    private func currentPlayerRenderSampleTime() -> (sampleTime: AVAudioFramePosition, sampleRate: Double)? {
+        lock.lock()
+        let activePlayer = player
+        lock.unlock()
+        guard let activePlayer,
+              activePlayer.isPlaying,
+              let nodeTime = activePlayer.lastRenderTime,
+              nodeTime.isSampleTimeValid,
+              let playerTime = activePlayer.playerTime(forNodeTime: nodeTime),
+              playerTime.sampleRate > 0
+        else {
+            return nil
+        }
+        return (playerTime.sampleTime, playerTime.sampleRate)
     }
 
     private func currentGeneration() -> UInt64 {
@@ -1984,22 +2095,6 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     }
 
     static func encodedAudioFileExtension(for data: Data) -> String {
-        let header = [UInt8](data.prefix(12))
-        if header.count >= 12,
-           header.starts(with: [0x52, 0x49, 0x46, 0x46]), // "RIFF"
-           header[8..<12].elementsEqual([0x57, 0x41, 0x56, 0x45]) // "WAVE"
-        {
-            return "wav"
-        }
-        if header.starts(with: [0x66, 0x4C, 0x61, 0x43]) { // "fLaC"
-            return "flac"
-        }
-        if header.starts(with: [0x4F, 0x67, 0x67, 0x53]) { // "OggS"
-            return "ogg"
-        }
-        if header.count >= 8, header[4..<8].elementsEqual([0x66, 0x74, 0x79, 0x70]) { // "ftyp"
-            return "m4a"
-        }
-        return "mp3"
+        RemoteAvatarProtocol.audioFormatExtension(for: data)
     }
 }

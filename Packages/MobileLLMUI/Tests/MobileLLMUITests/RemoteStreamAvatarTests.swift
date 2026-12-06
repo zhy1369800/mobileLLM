@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import AVFoundation
+import CoreGraphics
 import XCTest
 @testable import LLMCore
 @testable import MobileLLMUI
@@ -158,5 +159,92 @@ final class RemoteStreamAvatarTests: XCTestCase {
         container.saveRemoteAvatarAPIKey("   ")
         XCTAssertEqual(container.remoteAvatarAPIKey(), "")
         XCTAssertEqual(container.remoteAvatarCredentialRevision, initialRevision + 2)
+    }
+
+    func testClipProtocolPacketsAndAudioFormatSniffing() throws {
+        let wavHeader = Data([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45])
+        XCTAssertEqual(RemoteAvatarProtocol.audioFormatExtension(for: wavHeader), "wav")
+        XCTAssertEqual(RemoteAvatarProtocol.audioFormatExtension(for: Data([0x66, 0x4C, 0x61, 0x43])), "flac")
+        XCTAssertEqual(RemoteAvatarProtocol.audioFormatExtension(for: Data([0x4F, 0x67, 0x67, 0x53])), "ogg")
+        XCTAssertEqual(RemoteAvatarProtocol.audioFormatExtension(for: Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])), "m4a")
+        XCTAssertEqual(RemoteAvatarProtocol.audioFormatExtension(for: Data([0x49, 0x44, 0x33])), "mp3")
+
+        let sampleAudio = Data([1, 2, 3, 4, 5, 6])
+        let id1 = RemoteAvatarProtocol.clipIdentifier(for: sampleAudio)
+        let id2 = RemoteAvatarProtocol.clipIdentifier(for: sampleAudio)
+        XCTAssertEqual(id1, id2)
+        XCTAssertTrue(id1.hasPrefix("clip_6_"))
+
+        let audioPkt = RemoteAvatarProtocol.encodeClipAudioPacket(
+            clipID: id1,
+            format: "mp3",
+            audioData: sampleAudio
+        )
+        XCTAssertEqual(audioPkt.prefix(4), Data("MLCA".utf8))
+        let headerLen = Int((UInt16(audioPkt[4]) << 8) | UInt16(audioPkt[5]))
+        XCTAssertEqual(audioPkt.subdata(in: (6 + headerLen)..<audioPkt.count), sampleAudio)
+
+        // Legacy raw JPEG returns nil from decodeClipFramePacket
+        XCTAssertNil(RemoteAvatarProtocol.decodeClipFramePacket(Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])))
+
+        // MLCF frame packet round-trip
+        let frameHeader = #"{"clip_id":"clip_a","idx":7,"fps":12.5}"#.data(using: .utf8)!
+        let fakeJPEG = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        var mlcfPacket = Data("MLCF".utf8)
+        let len = UInt16(frameHeader.count)
+        mlcfPacket.append(UInt8(len >> 8))
+        mlcfPacket.append(UInt8(len & 0xFF))
+        mlcfPacket.append(frameHeader)
+        mlcfPacket.append(fakeJPEG)
+
+        let decoded = try XCTUnwrap(RemoteAvatarProtocol.decodeClipFramePacket(mlcfPacket))
+        XCTAssertEqual(decoded.header.clipID, "clip_a")
+        XCTAssertEqual(decoded.header.idx, 7)
+        XCTAssertEqual(decoded.header.fps, 12.5, accuracy: 0.001)
+        XCTAssertEqual(decoded.jpegData, fakeJPEG)
+    }
+
+    func testClipFrameStoreSynchronizesCompletionAndLookup() async throws {
+        func makeSolidCGImage(red: UInt8) throws -> CGImage {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            var pixel: [UInt8] = [red, 100, 120, 255]
+            let ctx = try XCTUnwrap(
+                CGContext(
+                    data: &pixel,
+                    width: 1,
+                    height: 1,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )
+            )
+            return try XCTUnwrap(ctx.makeImage())
+        }
+
+        let store = RemoteClipFrameStore()
+        XCTAssertTrue(store.registerIfNeeded(clipID: "clip_1"))
+        XCTAssertFalse(store.registerIfNeeded(clipID: "clip_1"))
+
+        let img0 = try makeSolidCGImage(red: 10)
+        let img2 = try makeSolidCGImage(red: 200)
+        store.storeFrame(clipID: "clip_1", index: 0, fps: 10.0, image: img0)
+        store.storeFrame(clipID: "clip_1", index: 2, fps: 10.0, image: img2)
+
+        let waitTask = Task {
+            await store.waitUntilReady(clipID: "clip_1", timeoutSeconds: 2.0)
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+        store.markComplete(clipID: "clip_1", totalFrames: 2, fps: 10.0, cancelled: false)
+        let isReady = await waitTask.value
+        XCTAssertTrue(isReady)
+
+        // At 0.05s (idx 0) -> img0; at 0.15s (idx 1 missing) -> fallback img0; at 0.25s (idx 2) -> img2
+        XCTAssertEqual(store.frameSelection(for: "clip_1", elapsedSeconds: 0.05)?.index, 0)
+        XCTAssertEqual(store.frameSelection(for: "clip_1", elapsedSeconds: 0.15)?.index, 0)
+        XCTAssertEqual(store.frameSelection(for: "clip_1", elapsedSeconds: 0.25)?.index, 2)
+
+        store.clearAll()
+        XCTAssertNil(store.frame(for: "clip_1", elapsedSeconds: 0.0))
     }
 }

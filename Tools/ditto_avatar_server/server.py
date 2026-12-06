@@ -19,11 +19,14 @@ import json
 import logging
 import os
 import queue
+import struct
+import subprocess
 import sys
 import time
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
@@ -32,6 +35,88 @@ from PIL import Image, ImageDraw
 from starlette.websockets import WebSocketState
 
 logger = logging.getLogger("uvicorn.error")
+
+CLIP_AUDIO_MAGIC = b"MLCA"
+CLIP_FRAME_MAGIC = b"MLCF"
+
+
+def parse_clip_audio_packet(raw: bytes) -> Optional[tuple[str, str, bytes]]:
+    """Parses an `MLCA` clip audio packet; returns None for raw streaming PCM chunks."""
+    if len(raw) < 6 or not raw.startswith(CLIP_AUDIO_MAGIC):
+        return None
+    (header_len,) = struct.unpack(">H", raw[4:6])
+    if 6 + header_len > len(raw):
+        raise ValueError("Invalid MLCA packet header length")
+    header = json.loads(raw[6 : 6 + header_len].decode("utf-8"))
+    clip_id = str(header.get("clip_id") or "").strip()
+    if not clip_id:
+        raise ValueError("Missing clip_id in MLCA header")
+    audio_format = str(header.get("format") or "mp3").strip().lower()
+    return clip_id, audio_format, raw[6 + header_len :]
+
+
+def encode_clip_frame_packet(clip_id: str, idx: int, fps: float, jpeg_bytes: bytes) -> bytes:
+    """Packs a rendered JPEG frame with clip metadata (`MLCF` + 2-byte len + JSON + JPEG)."""
+    header_bytes = json.dumps(
+        {"clip_id": clip_id, "idx": int(idx), "fps": round(float(fps), 3)},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return CLIP_FRAME_MAGIC + struct.pack(">H", len(header_bytes)) + header_bytes + jpeg_bytes
+
+
+def decode_audio_to_float32_16k(audio_bytes: bytes, audio_format: str) -> np.ndarray:
+    """Decodes encoded TTS audio (`mp3`/`wav`/`m4a`/`pcm`) into mono 16kHz float32 samples."""
+    if not audio_bytes:
+        return np.zeros((0,), dtype=np.float32)
+
+    fmt = (audio_format or "").strip().lower()
+    if fmt == "pcm":
+        return np.frombuffer(audio_bytes, dtype="<i2").astype(np.float32) / 32768.0
+
+    if fmt == "wav":
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                if wf.getsampwidth() == 2:
+                    channels = max(1, wf.getnchannels())
+                    src_rate = max(1, wf.getframerate())
+                    raw_pcm = wf.readframes(wf.getnframes())
+                    samples = np.frombuffer(raw_pcm, dtype="<i2").astype(np.float32) / 32768.0
+                    if channels > 1:
+                        samples = samples[: (samples.size // channels) * channels].reshape(-1, channels).mean(axis=1)
+                    if src_rate != 16000 and samples.size > 0:
+                        out_len = max(1, int(round(samples.size * 16000.0 / float(src_rate))))
+                        x_old = np.linspace(0.0, 1.0, samples.size, endpoint=False)
+                        x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+                        samples = np.interp(x_new, x_old, samples).astype(np.float32)
+                    return samples
+        except Exception:
+            pass
+
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "pipe:1",
+        ],
+        input=audio_bytes,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        err_msg = proc.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"ffmpeg decode failed ({fmt}): {err_msg}")
+    return np.frombuffer(proc.stdout, dtype="<f4").copy()
 
 
 def verify_bearer_token(expected_token: str, authorization: Optional[str]) -> bool:
@@ -82,6 +167,17 @@ class AvatarRenderBackend:
     async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
         raise NotImplementedError
 
+    async def render_clip(
+        self,
+        state: SessionState,
+        clip_id: str,
+        audio_bytes: bytes,
+        audio_format: str,
+        is_cancelled: Callable[[], bool],
+        on_frame: Callable[[int, float, bytes], Awaitable[None]],
+    ) -> tuple[int, float]:
+        raise NotImplementedError
+
     async def close_session(self, state: SessionState) -> None:
         return None
 
@@ -115,17 +211,7 @@ class MockAvatarBackend(AvatarRenderBackend):
     async def on_interrupt(self, state: SessionState) -> None:
         state.audio_level = 0.0
 
-    async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
-        now = time.monotonic()
-        if pcm_chunk:
-            samples = np.frombuffer(pcm_chunk, dtype=np.int16).astype(np.float32) / 32768.0
-            if samples.size > 0:
-                rms = float(np.sqrt(np.mean(samples * samples)))
-                state.audio_level = min(1.0, max(state.audio_level * 0.35, rms * 4.5))
-                state.last_audio_at = now
-        elif now - state.last_audio_at > 0.12:
-            state.audio_level *= 0.65
-
+    def _render_portrait_frame(self, state: SessionState, now: float) -> bytes:
         base = state.portrait_image or self.default_portrait or self._build_placeholder()
         frame = base.copy()
         state.frame_index += 1
@@ -162,6 +248,49 @@ class MockAvatarBackend(AvatarRenderBackend):
         buf = io.BytesIO()
         frame.save(buf, format="JPEG", quality=84)
         return buf.getvalue()
+
+    async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
+        now = time.monotonic()
+        if pcm_chunk:
+            samples = np.frombuffer(pcm_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+            if samples.size > 0:
+                rms = float(np.sqrt(np.mean(samples * samples)))
+                state.audio_level = min(1.0, max(state.audio_level * 0.35, rms * 4.5))
+                state.last_audio_at = now
+        elif now - state.last_audio_at > 0.12:
+            state.audio_level *= 0.65
+
+        return self._render_portrait_frame(state, now)
+
+    async def render_clip(
+        self,
+        state: SessionState,
+        clip_id: str,
+        audio_bytes: bytes,
+        audio_format: str,
+        is_cancelled: Callable[[], bool],
+        on_frame: Callable[[int, float, bytes], Awaitable[None]],
+    ) -> tuple[int, float]:
+        samples = await asyncio.to_thread(decode_audio_to_float32_16k, audio_bytes, audio_format)
+        fps = float(max(10, min(state.fps, 25)))
+        total_frames = max(1, int(round(float(samples.size) / 16000.0 * fps)))
+        step = max(1, samples.size // total_frames) if samples.size > 0 else 0
+        sent = 0
+        for idx in range(total_frames):
+            if is_cancelled():
+                break
+            now = time.monotonic()
+            if step > 0:
+                start = min(idx * step, max(0, samples.size - 1))
+                end = min(samples.size, start + step)
+                segment = samples[start:end]
+                rms = float(np.sqrt(np.mean(segment * segment))) if segment.size > 0 else 0.0
+                state.audio_level = min(1.0, max(state.audio_level * 0.35, rms * 4.5))
+                state.last_audio_at = now
+            jpeg_bytes = self._render_portrait_frame(state, now)
+            await on_frame(idx, fps, jpeg_bytes)
+            sent += 1
+        return sent, fps
 
 
 class _MemoryFrameSink:
@@ -206,6 +335,9 @@ class _MemoryFrameSink:
                 self.dropped_count += 1
             except queue.Empty:
                 break
+        return self.pop_exact_next()
+
+    def pop_exact_next(self) -> Optional[bytes]:
         try:
             return self.frames.get_nowait()
         except queue.Empty:
@@ -226,6 +358,9 @@ class _FP16CallableProxy:
     def __init__(self, target: Any, cast_out_fp32: bool = False) -> None:
         self._target = target
         self._cast_out_fp32 = cast_out_fp32
+
+    def reset_phase(self) -> None:
+        self._seen = 0
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._target, name)
@@ -260,6 +395,9 @@ class _StrideQueueProxy:
             return
         self._inner.put(item, *args, **kwargs)
 
+    def reset_phase(self) -> None:
+        self._seen = 0
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
@@ -272,7 +410,7 @@ class DittoStreamBackend(AvatarRenderBackend):
     CHUNKSIZE = (3, 5, 2)
     WINDOW_SAMPLES = sum(CHUNKSIZE) * 640 + 80  # 6480 samples (~405ms @ 16kHz)
     STEP_SAMPLES = CHUNKSIZE[1] * 640          # 3200 samples (200ms stride)
-    ONLINE_OVERLAP_V2 = 65                     # valid_clip_len = 80 - 65 = 15 frames (0.6s)
+    ONLINE_OVERLAP_V2 = 70                     # valid_clip_len = 80 - 70 = 10 frames (0.4s)
     MAX_PENDING_WARP_FRAMES = 6                # Cap queued warp frames to prevent buildup
     MAX_DOWNSTREAM_FRAMES = 3                  # Cap decode/putback/writer queues during playback
     STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
@@ -351,11 +489,11 @@ class DittoStreamBackend(AvatarRenderBackend):
         cfg_pkl: Path,
         data_root: Path,
         default_source: Optional[Path] = None,
-        sampling_timesteps: int = 4,
-        overlap_v2: int = 65,
+        sampling_timesteps: int = 8,
+        overlap_v2: int = 70,
         render_stride: int = 2,
-        jpeg_max_size: int = 512,
-        jpeg_quality: int = 72,
+        jpeg_max_size: int = 448,
+        jpeg_quality: int = 68,
     ) -> None:
         self.ditto_repo = ditto_repo
         self.cfg_pkl = cfg_pkl
@@ -420,6 +558,7 @@ class DittoStreamBackend(AvatarRenderBackend):
                 sdk.warp_f3d_queue = _StrideQueueProxy(sdk.warp_f3d_queue, stride=self.render_stride)
 
             sink = _MemoryFrameSink(
+                max_frames=256,
                 max_dimension=self.jpeg_max_size,
                 jpeg_quality=self.jpeg_quality,
             )
@@ -458,6 +597,8 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_fed_windows", 0)
         setattr(state, "_ditto_sent_frames", 0)
         setattr(state, "_ditto_skipped_warp_frames", 0)
+        setattr(state, "_ditto_clip_lock", asyncio.Lock())
+        setattr(state, "_ditto_clip_mode", False)
         logger.info(
             "[Ditto] StreamSDK ready (overlap_v2=%d steps=%d stride=%d fp16=%s jpeg=%dpx@q%d)",
             self.overlap_v2,
@@ -510,6 +651,7 @@ class DittoStreamBackend(AvatarRenderBackend):
     async def ingest_pcm(self, state: SessionState, pcm_bytes: bytes) -> None:
         if not pcm_bytes:
             return
+        setattr(state, "_ditto_clip_mode", False)
         sdk = getattr(state, "_ditto_sdk", None)
         if sdk is None:
             raise RuntimeError("Ditto StreamSDK 尚未初始化。")
@@ -562,6 +704,13 @@ class DittoStreamBackend(AvatarRenderBackend):
         if pcm_chunk:
             await self.ingest_pcm(state, pcm_chunk)
 
+        if getattr(state, "_ditto_clip_mode", False):
+            self._raise_if_worker_failed(sdk)
+            if not getattr(state, "_ditto_sent_initial_fallback", False):
+                setattr(state, "_ditto_sent_initial_fallback", True)
+                return getattr(state, "_ditto_last_jpeg", b"")
+            return b""
+
         skipped = self._trim_sdk_queues(sdk, keep_warp=self.MAX_PENDING_WARP_FRAMES, flush_all=False)
         if skipped:
             prev_skipped = int(getattr(state, "_ditto_skipped_warp_frames", 0))
@@ -593,6 +742,121 @@ class DittoStreamBackend(AvatarRenderBackend):
             setattr(state, "_ditto_sent_initial_fallback", True)
             return getattr(state, "_ditto_last_jpeg", b"")
         return b""
+
+    async def render_clip(
+        self,
+        state: SessionState,
+        clip_id: str,
+        audio_bytes: bytes,
+        audio_format: str,
+        is_cancelled: Callable[[], bool],
+        on_frame: Callable[[int, float, bytes], Awaitable[None]],
+    ) -> tuple[int, float]:
+        out_fps = 25.0 / float(self.render_stride)
+        if is_cancelled():
+            return 0, out_fps
+
+        clip_lock = getattr(state, "_ditto_clip_lock", None)
+        if clip_lock is None:
+            clip_lock = asyncio.Lock()
+            setattr(state, "_ditto_clip_lock", clip_lock)
+
+        async with clip_lock:
+            setattr(state, "_ditto_clip_mode", True)
+            setattr(state, "_ditto_sent_initial_fallback", True)
+            sdk = getattr(state, "_ditto_sdk", None)
+            sink: Optional[_MemoryFrameSink] = getattr(state, "_ditto_sink", None)
+            if sdk is None or sink is None:
+                raise RuntimeError("Ditto StreamSDK 尚未初始化。")
+            self._raise_if_worker_failed(sdk)
+
+            samples = await asyncio.to_thread(decode_audio_to_float32_16k, audio_bytes, audio_format)
+            if is_cancelled():
+                return 0, out_fps
+
+            raw_frames = max(1, int(round(float(samples.size) / 640.0)))
+            valid_clip_len = max(5, 80 - self.overlap_v2)
+            padded_frames = ((raw_frames + valid_clip_len - 1) // valid_clip_len) * valid_clip_len
+            num_chunks = max(1, padded_frames // 5)
+            chunks_per_batch = max(1, valid_clip_len // 5)
+
+            left_pad = np.zeros((self.CHUNKSIZE[0] * 640,), dtype=np.float32)
+            body_len = max(int(samples.size), padded_frames * 640)
+            body = np.zeros((body_len,), dtype=np.float32)
+            if samples.size > 0:
+                body[: samples.size] = samples
+            right_pad = np.zeros((self.CHUNKSIZE[2] * 640 + 80,), dtype=np.float32)
+            padded_audio = np.concatenate([left_pad, body, right_pad])
+
+            sink.clear()
+            warp_q = getattr(sdk, "warp_f3d_queue", None)
+            if hasattr(warp_q, "reset_phase"):
+                warp_q.reset_phase()
+
+            expected_emit_frames = (raw_frames + self.render_stride - 1) // self.render_stride
+            expected_total_sink_frames = (padded_frames + self.render_stride - 1) // self.render_stride
+
+            def _feed_batches() -> None:
+                for batch_start in range(0, num_chunks, chunks_per_batch):
+                    if is_cancelled() or getattr(sdk, "worker_exception", None) is not None:
+                        break
+                    batch_end = min(num_chunks, batch_start + chunks_per_batch)
+                    for idx in range(batch_start, batch_end):
+                        start = idx * self.STEP_SAMPLES
+                        window = padded_audio[start : start + self.WINDOW_SAMPLES]
+                        sdk.run_chunk(window, chunksize=self.CHUNKSIZE)
+
+            t0 = time.monotonic()
+            deadline = t0 + max(15.0, float(raw_frames) * 0.45)
+            feed_task = asyncio.create_task(asyncio.to_thread(_feed_batches))
+            received = 0
+            sent_frames = 0
+            total_bytes = 0
+            try:
+                while received < expected_total_sink_frames and time.monotonic() < deadline:
+                    self._raise_if_worker_failed(sdk)
+                    if is_cancelled():
+                        await feed_task
+                        self._trim_sdk_queues(sdk, flush_all=True)
+                        sink.clear()
+                        break
+                    jpeg_bytes = sink.pop_exact_next()
+                    if jpeg_bytes is None:
+                        await asyncio.sleep(0.005)
+                        continue
+                    if received < expected_emit_frames:
+                        await on_frame(sent_frames, out_fps, jpeg_bytes)
+                        sent_frames += 1
+                        total_bytes += len(jpeg_bytes)
+                    received += 1
+                await feed_task
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await feed_task
+                raise
+
+            if not is_cancelled() and received < expected_total_sink_frames:
+                logger.warning(
+                    "[Ditto] clip=%s timed out waiting frames (%d/%d)",
+                    clip_id,
+                    received,
+                    expected_total_sink_frames,
+                )
+                self._trim_sdk_queues(sdk, flush_all=True)
+                sink.clear()
+
+            elapsed = time.monotonic() - t0
+            avg_kb = (total_bytes / 1024.0 / sent_frames) if sent_frames > 0 else 0.0
+            logger.info(
+                "[Ditto] clip=%s done frames=%d/%d fps=%.1f elapsed=%.2fs avg_kb=%.1f",
+                clip_id,
+                sent_frames,
+                expected_emit_frames,
+                out_fps,
+                elapsed,
+                avg_kb,
+            )
+            return sent_frames, out_fps
 
 
 def effective_render_interval(state: SessionState, now: float) -> float:
@@ -642,6 +906,10 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
         prepared = False
         sender_task: Optional[asyncio.Task[None]] = None
         ingest_task: Optional[asyncio.Task[None]] = None
+        clip_task: Optional[asyncio.Task[None]] = None
+        clip_queue: asyncio.Queue[tuple[int, str, str, bytes]] = asyncio.Queue(maxsize=16)
+        clip_generation = 0
+        active_clip_count = 0
         send_lock = asyncio.Lock()
         closed_event = asyncio.Event()
         audio_chunks_received = 0
@@ -695,6 +963,9 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
             last_emit_at = 0.0
             try:
                 while not closed_event.is_set():
+                    if active_clip_count > 0:
+                        await asyncio.sleep(0.05)
+                        continue
                     base_interval = 1.0 / max(10, min(state.fps, 30))
                     if backend.streams_audio_independently:
                         if not prepared:
@@ -757,6 +1028,81 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
             except (WebSocketDisconnect, RuntimeError, ConnectionResetError, AssertionError):
                 closed_event.set()
 
+        async def clip_worker_loop() -> None:
+            nonlocal prepared, active_clip_count
+            try:
+                while not closed_event.is_set():
+                    gen, clip_id, audio_fmt, audio_bytes = await clip_queue.get()
+                    if closed_event.is_set():
+                        break
+                    if gen != clip_generation:
+                        with contextlib.suppress(Exception):
+                            await safe_send_text(
+                                json.dumps(
+                                    {
+                                        "type": "clip_end",
+                                        "clip_id": clip_id,
+                                        "total_frames": 0,
+                                        "fps": float(state.fps),
+                                        "cancelled": True,
+                                    }
+                                )
+                            )
+                        continue
+
+                    active_clip_count += 1
+                    try:
+                        if not prepared:
+                            await backend.prepare_session(state)
+                            prepared = True
+
+                        async def _emit_frame(idx: int, out_fps: float, jpeg_bytes: bytes) -> None:
+                            if closed_event.is_set() or gen != clip_generation:
+                                return
+                            pkt = encode_clip_frame_packet(clip_id, idx, out_fps, jpeg_bytes)
+                            await safe_send_bytes(pkt)
+
+                        total_frames, out_fps = await backend.render_clip(
+                            state=state,
+                            clip_id=clip_id,
+                            audio_bytes=audio_bytes,
+                            audio_format=audio_fmt,
+                            is_cancelled=lambda: closed_event.is_set() or gen != clip_generation,
+                            on_frame=_emit_frame,
+                        )
+                        await safe_send_text(
+                            json.dumps(
+                                {
+                                    "type": "clip_end",
+                                    "clip_id": clip_id,
+                                    "total_frames": total_frames,
+                                    "fps": round(out_fps, 3),
+                                    "cancelled": bool(closed_event.is_set() or gen != clip_generation),
+                                }
+                            )
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("[AvatarWS] clip=%s render error: %s", clip_id, exc)
+                        with contextlib.suppress(Exception):
+                            await safe_send_text(
+                                json.dumps(
+                                    {
+                                        "type": "clip_end",
+                                        "clip_id": clip_id,
+                                        "total_frames": 0,
+                                        "fps": float(state.fps),
+                                        "cancelled": True,
+                                    }
+                                )
+                            )
+                            await safe_send_text(json.dumps({"type": "error", "message": str(exc)}))
+                    finally:
+                        active_clip_count = max(0, active_clip_count - 1)
+            except asyncio.CancelledError:
+                raise
+
         try:
             while True:
                 message = await websocket.receive()
@@ -791,6 +1137,8 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                         await safe_send_text(json.dumps({"type": "ready", "backend": backend.name}))
                         if backend.streams_audio_independently and ingest_task is None:
                             ingest_task = asyncio.create_task(audio_ingest_loop())
+                        if clip_task is None:
+                            clip_task = asyncio.create_task(clip_worker_loop())
                         if sender_task is None:
                             sender_task = asyncio.create_task(render_loop())
                     elif msg_type == "state":
@@ -810,6 +1158,26 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                             duration,
                         )
                     elif msg_type == "interrupt":
+                        clip_generation += 1
+                        cancelled_clips = 0
+                        while not clip_queue.empty():
+                            try:
+                                _, stale_clip_id, _, _ = clip_queue.get_nowait()
+                                cancelled_clips += 1
+                                with contextlib.suppress(Exception):
+                                    await safe_send_text(
+                                        json.dumps(
+                                            {
+                                                "type": "clip_end",
+                                                "clip_id": stale_clip_id,
+                                                "total_frames": 0,
+                                                "fps": float(state.fps),
+                                                "cancelled": True,
+                                            }
+                                        )
+                                    )
+                            except asyncio.QueueEmpty:
+                                break
                         dropped = 0
                         while not state.pcm_queue.empty():
                             try:
@@ -818,11 +1186,31 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                             except asyncio.QueueEmpty:
                                 break
                         await backend.on_interrupt(state)
-                        logger.info("[AvatarWS] interrupt (dropped_pcm_chunks=%d)", dropped)
+                        logger.info(
+                            "[AvatarWS] interrupt (dropped_pcm_chunks=%d cancelled_clips=%d)",
+                            dropped,
+                            cancelled_clips,
+                        )
 
                 elif "bytes" in message and message["bytes"] is not None:
                     pcm_bytes = message["bytes"]
                     if not pcm_bytes:
+                        continue
+                    parsed_clip = parse_clip_audio_packet(pcm_bytes)
+                    if parsed_clip is not None:
+                        clip_id, audio_fmt, audio_bytes = parsed_clip
+                        if clip_task is None:
+                            clip_task = asyncio.create_task(clip_worker_loop())
+                        if clip_queue.full():
+                            with contextlib.suppress(asyncio.QueueEmpty):
+                                clip_queue.get_nowait()
+                        await clip_queue.put((clip_generation, clip_id, audio_fmt, audio_bytes))
+                        logger.info(
+                            "[AvatarWS] queued clip=%s format=%s kb=%.1f",
+                            clip_id,
+                            audio_fmt,
+                            len(audio_bytes) / 1024.0,
+                        )
                         continue
                     audio_chunks_received += 1
                     audio_bytes_received += len(pcm_bytes)
@@ -846,7 +1234,7 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                 await safe_send_text(json.dumps({"type": "error", "message": str(exc)}))
         finally:
             closed_event.set()
-            for task in (ingest_task, sender_task):
+            for task in (clip_task, ingest_task, sender_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(BaseException):
@@ -872,11 +1260,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ditto-repo", type=Path, default=Path("./ditto-talkinghead"))
     parser.add_argument("--cfg-pkl", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl"))
     parser.add_argument("--data-root", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_trt_Ampere_Plus"))
-    parser.add_argument("--sampling-timesteps", type=int, default=4, help="Diffusion steps for Ditto (lower is faster)")
-    parser.add_argument("--overlap-v2", type=int, default=65, help="Online overlap frames 50-75 (lower boosts LMDM FPS)")
+    parser.add_argument("--sampling-timesteps", type=int, default=8, help="Diffusion steps for Ditto (lower is faster)")
+    parser.add_argument("--overlap-v2", type=int, default=70, help="Online overlap frames 50-75")
     parser.add_argument("--render-stride", type=int, default=2, help="Render every Nth frame on GPU (2 = 12.5fps real-time)")
-    parser.add_argument("--jpeg-max-size", type=int, default=512, help="Max edge px for streamed JPEG frames (Ditto mode)")
-    parser.add_argument("--jpeg-quality", type=int, default=72, help="JPEG quality 45-95 for streamed frames (Ditto mode)")
+    parser.add_argument("--jpeg-max-size", type=int, default=448, help="Max edge px for streamed JPEG frames (Ditto mode)")
+    parser.add_argument("--jpeg-quality", type=int, default=68, help="JPEG quality 45-95 for streamed frames (Ditto mode)")
     return parser.parse_args()
 
 
