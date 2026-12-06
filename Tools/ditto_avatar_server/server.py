@@ -509,7 +509,25 @@ class DittoStreamBackend(AvatarRenderBackend):
         self._load_sdk_class()
 
     @staticmethod
-    def _normalize_ort_providers(providers: Any) -> Any:
+    def _is_low_vram_gpu() -> bool:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                total_bytes = int(torch.cuda.get_device_properties(0).total_memory)
+                return total_bytes < 18 * 1024 * 1024 * 1024
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _normalize_ort_providers(
+        providers: Any,
+        model_path: Any = None,
+        low_vram_gpu: bool = False,
+    ) -> Any:
+        if low_vram_gpu and model_path is not None and "hubert" in str(model_path).lower():
+            return ["CPUExecutionProvider"]
         if not providers:
             return providers
         safe_cuda_opts = {
@@ -543,13 +561,30 @@ class DittoStreamBackend(AvatarRenderBackend):
             orig_init = ort.InferenceSession.__init__
             if getattr(orig_init, "_mobilellm_patched", False):
                 return
+            low_vram = cls._is_low_vram_gpu()
 
             def _safe_ort_init(self_sess: Any, *args: Any, **kwargs: Any) -> Any:
-                if "providers" in kwargs and kwargs["providers"] is not None:
-                    kwargs["providers"] = cls._normalize_ort_providers(kwargs["providers"])
+                model_path = args[0] if args else kwargs.get("path_or_bytes")
+                if low_vram and model_path is not None and "hubert" in str(model_path).lower():
+                    logger.info(
+                        "[Ditto] routing %s to CPUExecutionProvider on <18GB GPU",
+                        Path(str(model_path)).name,
+                    )
+                    if len(args) >= 3:
+                        args_list = list(args)
+                        args_list[2] = ["CPUExecutionProvider"]
+                        args = tuple(args_list)
+                    else:
+                        kwargs["providers"] = ["CPUExecutionProvider"]
+                elif "providers" in kwargs and kwargs["providers"] is not None:
+                    kwargs["providers"] = cls._normalize_ort_providers(
+                        kwargs["providers"], model_path=model_path, low_vram_gpu=low_vram
+                    )
                 elif len(args) >= 3 and args[2] is not None:
                     args_list = list(args)
-                    args_list[2] = cls._normalize_ort_providers(args_list[2])
+                    args_list[2] = cls._normalize_ort_providers(
+                        args_list[2], model_path=model_path, low_vram_gpu=low_vram
+                    )
                     args = tuple(args_list)
                 return orig_init(self_sess, *args, **kwargs)
 

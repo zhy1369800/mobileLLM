@@ -454,6 +454,22 @@ class DittoAvatarServerTests(unittest.TestCase):
         self.assertEqual(normalized[1][1]["cudnn_conv_algo_search"], "HEURISTIC")
         self.assertEqual(normalized[2], "CPUExecutionProvider")
 
+        # On <18GB GPUs (e.g. 15GB T4), HuBERT ONNX is routed to CPU to avoid 16GB Conv_584 OOM.
+        hubert_t4 = DittoStreamBackend._normalize_ort_providers(
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            model_path="/content/ditto_pytorch/aux_models/hubert_streaming_fix_kv.onnx",
+            low_vram_gpu=True,
+        )
+        self.assertEqual(hubert_t4, ["CPUExecutionProvider"])
+
+        # On >=18GB GPUs (e.g. 24GB L4), HuBERT stays on CUDA with safe workspace options.
+        hubert_l4 = DittoStreamBackend._normalize_ort_providers(
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            model_path="/content/ditto_pytorch/aux_models/hubert_streaming_fix_kv.onnx",
+            low_vram_gpu=False,
+        )
+        self.assertEqual(hubert_l4[0][0], "CUDAExecutionProvider")
+
 
 if __name__ == "__main__":
     unittest.main()
