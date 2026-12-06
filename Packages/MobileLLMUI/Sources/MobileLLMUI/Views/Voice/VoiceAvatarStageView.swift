@@ -113,6 +113,7 @@ struct VoiceAvatarStageView: View {
         let context = AvatarStageRenderContext(
             profile: controller.activeProfile,
             modelURL: controller.activeModelURL,
+            portraitURL: controller.activePortraitURL,
             voiceState: session.state,
             isPaused: isStagePaused,
             preferredFPS: adaptivePreferredFPS(
@@ -121,6 +122,7 @@ struct VoiceAvatarStageView: View {
             ),
             remoteBaseURL: settings.remoteAvatarBaseURL,
             remoteModelID: settings.remoteAvatarModelID,
+            remoteAPIKeyProvider: { container.remoteAvatarAPIKey() },
             localLipSyncModelPath: settings.localLipSyncModelPath,
             visemeProvider: { session.currentVisemeFrame() },
             levelProvider: {

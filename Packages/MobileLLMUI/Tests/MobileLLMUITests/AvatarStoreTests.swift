@@ -145,4 +145,31 @@ final class AvatarStoreTests: XCTestCase {
             XCTAssertEqual(error as? AvatarStoreError, .fileTooLarge(limitMB: 50))
         }
     }
+
+    func testPortraitImageImportReloadAndRemoval() throws {
+        let dir = tempRoot.appending(component: "avatars")
+        let goodPortrait = tempRoot.appending(component: "ai-girl.png")
+        let badPortrait = tempRoot.appending(component: "not-image.gif")
+        try Data("png-stub".utf8).write(to: goodPortrait)
+        try Data("gif-stub".utf8).write(to: badPortrait)
+
+        let store = AvatarStore(directory: dir)
+        XCTAssertThrowsError(try store.addProfile(name: "BadImg", portraitSourceURL: badPortrait)) { error in
+            XCTAssertEqual(error as? AvatarStoreError, .unsupportedImageFormat("gif"))
+        }
+
+        let created = try store.addProfile(name: "小墨", portraitSourceURL: goodPortrait)
+        XCTAssertTrue(created.hasPortraitImage)
+        let savedURL = try XCTUnwrap(store.portraitURL(for: created))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedURL.path))
+
+        let reloaded = AvatarStore(directory: dir)
+        let loadedProfile = try XCTUnwrap(reloaded.profile(id: created.id))
+        XCTAssertNotNil(reloaded.portraitURL(for: loadedProfile))
+
+        try reloaded.removePortraitImage(profileID: created.id)
+        let afterRemoval = try XCTUnwrap(reloaded.profile(id: created.id))
+        XCTAssertFalse(afterRemoval.hasPortraitImage)
+        XCTAssertNil(reloaded.portraitURL(for: afterRemoval))
+    }
 }

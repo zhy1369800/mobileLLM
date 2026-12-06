@@ -16,8 +16,16 @@ struct AvatarManageSheet: View {
     @State private var stagedModelDisplayName: String?
     @State private var stagedVideoURL: URL?
     @State private var stagedVideoDisplayName: String?
+    @State private var stagedPortraitURL: URL?
+    @State private var stagedPortraitDisplayName: String?
     @State private var selectedVoiceID: String = ""
     @State private var selectedSkillID: UUID?
+
+    @State private var remoteTokenDraft: String = ""
+    @State private var hasLoadedRemoteToken = false
+    @State private var isTestingHealth = false
+    @State private var healthStatusText: String?
+    @State private var healthStatusIsOK = false
 
     @State private var activeImporterTarget: ImporterTarget?
     @State private var showFileImporter = false
@@ -30,8 +38,10 @@ struct AvatarManageSheet: View {
     private enum ImporterTarget {
         case newModel
         case newThinkingVideo
+        case newPortrait
         case existingModel(String)
         case existingThinkingVideo(String)
+        case existingPortrait(String)
     }
 
     private var settings: AppSettings { container.settings }
@@ -50,13 +60,20 @@ struct AvatarManageSheet: View {
         .movie,
     ]
 
+    private static let imageContentTypes: [UTType] = [
+        .jpeg,
+        .png,
+        UTType(filenameExtension: "webp") ?? .image,
+    ]
+
     private var is3DEngine: Bool { settings.avatarEngineKind == .builtin3D }
+    private var isRemoteEngine: Bool { settings.avatarEngineKind == .remoteStream }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 engineSection
-                if is3DEngine {
+                if is3DEngine || isRemoteEngine {
                     expressionPreviewSection
                 }
                 profilesSection
@@ -101,11 +118,18 @@ struct AvatarManageSheet: View {
         } message: {
             Text(statusError ?? "")
         }
+        .onAppear {
+            if !hasLoadedRemoteToken {
+                remoteTokenDraft = container.remoteAvatarAPIKey()
+                hasLoadedRemoteToken = true
+            }
+        }
         .onDisappear {
             importTask?.cancel()
             importTask = nil
             cleanupStagedModel()
             cleanupStagedVideo()
+            cleanupStagedPortrait()
         }
     }
 
@@ -133,7 +157,7 @@ struct AvatarManageSheet: View {
                     Circle()
                         .fill(currentEngine.isReady ? Theme.fitGreen : Theme.fitAmber)
                         .frame(width: 8, height: 8)
-                    Text(currentEngine.isReady ? "已就绪" : "扩展槽位（未接入外部引擎）")
+                    Text(currentEngine.isReady ? "已就绪" : (currentEngine.unavailableReason ?? "扩展槽位（未接入外部引擎）"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(currentEngine.isReady ? Theme.fitGreen : Theme.fitAmber)
                     Spacer()
@@ -163,14 +187,17 @@ struct AvatarManageSheet: View {
                 } else if settings.avatarEngineKind == .remoteStream {
                     Divider().background(Theme.hairline)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("远端数字人服务地址（预留）")
+                        Text("远端数字人服务地址（Ditto WebSocket / HTTP）")
                             .font(.caption)
                             .foregroundStyle(Theme.textTertiary)
                         TextField(
-                            "https://your-gpu-server/avatar",
+                            "http://192.168.1.10:8765",
                             text: Binding(
                                 get: { settings.remoteAvatarBaseURL },
-                                set: { settings.remoteAvatarBaseURL = $0 }
+                                set: {
+                                    settings.remoteAvatarBaseURL = $0
+                                    healthStatusText = nil
+                                }
                             )
                         )
                         .textFieldStyle(.roundedBorder)
@@ -180,6 +207,36 @@ struct AvatarManageSheet: View {
                         .keyboardType(.URL)
                         #endif
                         .autocorrectionDisabled()
+
+                        Text("鉴权 Token（Bearer Key，保存于系统 Keychain）")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                        HStack(spacing: Theme.Space.xs) {
+                            SecureField("可选，输入服务端设置的 AVATAR_API_TOKEN", text: $remoteTokenDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.subheadline)
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .autocorrectionDisabled()
+                                .onChange(of: remoteTokenDraft) { _, newValue in
+                                    container.saveRemoteAvatarAPIKey(newValue)
+                                    healthStatusText = nil
+                                }
+
+                            if !remoteTokenDraft.isEmpty {
+                                Button {
+                                    remoteTokenDraft = ""
+                                    container.saveRemoteAvatarAPIKey("")
+                                    healthStatusText = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(Theme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("清空鉴权 Token")
+                            }
+                        }
 
                         Text("角色 / 模型 ID")
                             .font(.caption)
@@ -197,11 +254,37 @@ struct AvatarManageSheet: View {
                         .textInputAutocapitalization(.never)
                         #endif
                         .autocorrectionDisabled()
+
+                        HStack(spacing: Theme.Space.sm) {
+                            Button {
+                                runRemoteHealthCheck()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if isTestingHealth {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "bolt.horizontal.circle")
+                                    }
+                                    Text(isTestingHealth ? "正在检测…" : "测试连接与鉴权")
+                                }
+                                .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isTestingHealth || settings.remoteAvatarBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            if let healthStatusText {
+                                Text(healthStatusText)
+                                    .font(.caption)
+                                    .foregroundStyle(healthStatusIsOK ? Theme.fitGreen : Theme.danger)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(.top, 2)
                     }
                 }
 
                 if !currentEngine.isReady {
-                    Text("当前模式为扩展预留槽位，需先接入对应推理后端才能驱动数字人舞台；如需立即体验请切回「原生 3D」。")
+                    Text(currentEngine.unavailableReason ?? "当前模式为扩展预留槽位，需先配置对应后端才能驱动数字人舞台。")
                         .font(.caption2)
                         .foregroundStyle(Theme.fitAmber)
                         .fixedSize(horizontal: false, vertical: true)
@@ -395,6 +478,36 @@ struct AvatarManageSheet: View {
                 }
 
                 if !is3DEngine {
+                    Button {
+                        activeImporterTarget = .existingPortrait(profile.id)
+                        importerTypes = Self.imageContentTypes
+                        showFileImporter = true
+                    } label: {
+                        Label(
+                            profile.hasPortraitImage ? "替换人像底图" : "导入人像底图",
+                            systemImage: "photo"
+                        )
+                        .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isImportingFile)
+
+                    if profile.hasPortraitImage {
+                        Button {
+                            do {
+                                try store.removePortraitImage(profileID: profile.id)
+                            } catch {
+                                statusError = error.localizedDescription
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除人像底图")
+                    }
+
                     Spacer()
                 }
             }
@@ -416,7 +529,7 @@ struct AvatarManageSheet: View {
                 parts.append("内置程序化 3D 头像")
             }
         } else {
-            parts.append("角色配置（当前模式不使用 3D 模型）")
+            parts.append(profile.hasPortraitImage ? "已导入 AI 人像底图" : "使用服务端默认形象")
         }
         if profile.hasThinkingVideo {
             parts.append("含思考情境视频")
@@ -523,6 +636,33 @@ struct AvatarManageSheet: View {
                         }
                     }
 
+                    if !is3DEngine {
+                        HStack(spacing: Theme.Space.sm) {
+                            Button {
+                                activeImporterTarget = .newPortrait
+                                importerTypes = Self.imageContentTypes
+                                showFileImporter = true
+                            } label: {
+                                Label(
+                                    stagedPortraitDisplayName ?? "选择 AI 人像底图（可选 .jpg/.png）",
+                                    systemImage: "photo"
+                                )
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isImportingFile)
+
+                            if stagedPortraitURL != nil {
+                                Button { cleanupStagedPortrait() } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(Theme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
                     HStack(spacing: Theme.Space.sm) {
                         Button {
                             activeImporterTarget = .newThinkingVideo
@@ -615,12 +755,14 @@ struct AvatarManageSheet: View {
                 modelDisplayName: is3DEngine ? stagedModelDisplayName : nil,
                 thinkingVideoSourceURL: stagedVideoURL,
                 preferredVoiceID: selectedVoiceID.isEmpty ? nil : selectedVoiceID,
-                preferredSkillID: selectedSkillID
+                preferredSkillID: selectedSkillID,
+                portraitSourceURL: stagedPortraitURL
             )
             controller.selectProfile(profile.id, chat: container.chat)
             draftName = ""
             cleanupStagedModel()
             cleanupStagedVideo()
+            cleanupStagedPortrait()
             selectedVoiceID = ""
             selectedSkillID = nil
             withAnimation(Motion.select) {
@@ -628,6 +770,26 @@ struct AvatarManageSheet: View {
             }
         } catch {
             statusError = error.localizedDescription
+        }
+    }
+
+    private func runRemoteHealthCheck() {
+        let baseURL = settings.remoteAvatarBaseURL
+        let token = remoteTokenDraft
+        container.saveRemoteAvatarAPIKey(token)
+        isTestingHealth = true
+        healthStatusText = nil
+        Task { @MainActor in
+            let result = await RemoteAvatarProtocol.checkHealth(baseURL: baseURL, apiKey: token)
+            isTestingHealth = false
+            switch result {
+            case .success(let summary):
+                healthStatusIsOK = true
+                healthStatusText = summary
+            case .failure(let error):
+                healthStatusIsOK = false
+                healthStatusText = error.localizedDescription
+            }
         }
     }
 
@@ -647,6 +809,14 @@ struct AvatarManageSheet: View {
         stagedVideoDisplayName = nil
     }
 
+    private func cleanupStagedPortrait() {
+        if let url = stagedPortraitURL {
+            try? FileManager.default.removeItem(at: url)
+            stagedPortraitURL = nil
+        }
+        stagedPortraitDisplayName = nil
+    }
+
     private func handleFileImport(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, let url = urls.first else {
             if case .failure(let error) = result {
@@ -662,6 +832,8 @@ struct AvatarManageSheet: View {
             kind = .model
         case .newThinkingVideo, .existingThinkingVideo:
             kind = .video
+        case .newPortrait, .existingPortrait:
+            kind = .image
         }
 
         let originalName = url.lastPathComponent
@@ -690,12 +862,19 @@ struct AvatarManageSheet: View {
                     cleanupStagedVideo()
                     stagedVideoURL = stagedURL
                     stagedVideoDisplayName = originalName
+                case .newPortrait:
+                    cleanupStagedPortrait()
+                    stagedPortraitURL = stagedURL
+                    stagedPortraitDisplayName = originalName
                 case .existingModel(let id):
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
                     try store.attachModel(profileID: id, sourceURL: stagedURL, displayName: originalName)
                 case .existingThinkingVideo(let id):
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
                     try store.attachThinkingVideo(profileID: id, sourceURL: stagedURL)
+                case .existingPortrait(let id):
+                    defer { try? FileManager.default.removeItem(at: stagedURL) }
+                    try store.attachPortraitImage(profileID: id, sourceURL: stagedURL)
                 }
             } catch is CancellationError {
                 return

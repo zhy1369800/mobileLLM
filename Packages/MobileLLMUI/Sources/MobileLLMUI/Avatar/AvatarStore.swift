@@ -28,6 +28,7 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
     public var preferredVoiceID: String?
     public var preferredSkillID: UUID?
     public let createdAt: Date
+    public var portraitFilename: String?
 
     public init(
         id: String = "avatar:" + UUID().uuidString,
@@ -38,7 +39,8 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
         thinkingVideoFilename: String? = nil,
         preferredVoiceID: String? = nil,
         preferredSkillID: UUID? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        portraitFilename: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -49,6 +51,7 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
         self.preferredVoiceID = preferredVoiceID
         self.preferredSkillID = preferredSkillID
         self.createdAt = createdAt
+        self.portraitFilename = portraitFilename
     }
 
     public var hasCustom3DModel: Bool {
@@ -60,12 +63,18 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
         guard let thinkingVideoFilename else { return false }
         return !thinkingVideoFilename.isEmpty
     }
+
+    public var hasPortraitImage: Bool {
+        guard let portraitFilename else { return false }
+        return !portraitFilename.isEmpty
+    }
 }
 
 public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
     case emptyName
     case unsupportedModelFormat(String)
     case unsupportedVideoFormat(String)
+    case unsupportedImageFormat(String)
     case fileTooLarge(limitMB: Int)
     case profileNotFound
     case cannotDeleteBuiltin
@@ -78,6 +87,8 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
             return "不支持的 3D 模型格式「.\(ext)」，请导入 .usdz、.scn 或 .usd 文件。"
         case .unsupportedVideoFormat(let ext):
             return "不支持的视频格式「.\(ext)」，请导入 .mp4、.mov 或 .m4v 文件。"
+        case .unsupportedImageFormat(let ext):
+            return "不支持的图片格式「.\(ext)」，请导入 .jpg、.jpeg、.png 或 .webp 文件。"
         case .fileTooLarge(let limitMB):
             return "所选文件超出体积限制（上限 \(limitMB) MB）。"
         case .profileNotFound:
@@ -88,15 +99,17 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Stores digital human avatar profiles, imported `.usdz`/`.scn` models, and optional thinking/working
-/// context loop clips inside `avatars/`.
+/// Stores digital human avatar profiles, imported `.usdz`/`.scn` models, portrait images,
+/// and optional thinking/working context loop clips inside `avatars/`.
 @MainActor
 @Observable
 public final class AvatarStore {
     public nonisolated static let supportedModelExtensions: Set<String> = ["usdz", "scn", "usd"]
     public nonisolated static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    public nonisolated static let supportedImageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]
     public nonisolated static let maxModelBytes: Int64 = 100 * 1024 * 1024
     public nonisolated static let maxVideoBytes: Int64 = 50 * 1024 * 1024
+    public nonisolated static let maxImageBytes: Int64 = 15 * 1024 * 1024
 
     public let directory: URL
     public private(set) var profiles: [AvatarProfile] = [AvatarProfile.builtinDefault]
@@ -136,6 +149,14 @@ public final class AvatarStore {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    public func portraitURL(for profile: AvatarProfile) -> URL? {
+        guard let filename = profile.portraitFilename, !filename.isEmpty else {
+            return nil
+        }
+        let url = directory.appending(component: filename)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     @discardableResult
     public func addProfile(
         name: String,
@@ -143,7 +164,8 @@ public final class AvatarStore {
         modelDisplayName: String? = nil,
         thinkingVideoSourceURL: URL? = nil,
         preferredVoiceID: String? = nil,
-        preferredSkillID: UUID? = nil
+        preferredSkillID: UUID? = nil,
+        portraitSourceURL: URL? = nil
     ) throws -> AvatarProfile {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { throw AvatarStoreError.emptyName }
@@ -153,8 +175,10 @@ public final class AvatarStore {
             ? nil
             : Self.resolvedDisplayName(explicit: modelDisplayName, sourceURL: modelSourceURL)
         var copiedVideoFilename: String?
+        var copiedPortraitFilename: String?
         do {
             copiedVideoFilename = try thinkingVideoSourceURL.map { try copyAsset($0, kind: .video) }
+            copiedPortraitFilename = try portraitSourceURL.map { try copyAsset($0, kind: .image) }
             let profile = AvatarProfile(
                 name: trimmedName,
                 isBuiltin: false,
@@ -162,7 +186,8 @@ public final class AvatarStore {
                 modelDisplayName: resolvedModelDisplayName,
                 thinkingVideoFilename: copiedVideoFilename,
                 preferredVoiceID: preferredVoiceID,
-                preferredSkillID: preferredSkillID
+                preferredSkillID: preferredSkillID,
+                portraitFilename: copiedPortraitFilename
             )
             // Keep built-in default pinned first; insert custom profiles right after it.
             let insertIndex = profiles.first?.isBuiltin == true ? 1 : 0
@@ -180,6 +205,9 @@ public final class AvatarStore {
             }
             if let copiedVideoFilename {
                 try? FileManager.default.removeItem(at: directory.appending(component: copiedVideoFilename))
+            }
+            if let copiedPortraitFilename {
+                try? FileManager.default.removeItem(at: directory.appending(component: copiedPortraitFilename))
             }
             throw error
         }
@@ -278,6 +306,37 @@ public final class AvatarStore {
         }
     }
 
+    public func attachPortraitImage(profileID: String, sourceURL: URL) throws {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else {
+            throw AvatarStoreError.profileNotFound
+        }
+        let newFilename = try copyAsset(sourceURL, kind: .image)
+        let oldFilename = profiles[idx].portraitFilename
+        profiles[idx].portraitFilename = newFilename
+        do {
+            try saveManifest()
+            if let oldFilename, oldFilename != newFilename {
+                try? FileManager.default.removeItem(at: directory.appending(component: oldFilename))
+            }
+        } catch {
+            profiles[idx].portraitFilename = oldFilename
+            try? FileManager.default.removeItem(at: directory.appending(component: newFilename))
+            throw error
+        }
+    }
+
+    public func removePortraitImage(profileID: String) throws {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else {
+            throw AvatarStoreError.profileNotFound
+        }
+        let oldFilename = profiles[idx].portraitFilename
+        profiles[idx].portraitFilename = nil
+        try saveManifest()
+        if let oldFilename {
+            try? FileManager.default.removeItem(at: directory.appending(component: oldFilename))
+        }
+    }
+
     public func delete(id: String) throws {
         guard let idx = profiles.firstIndex(where: { $0.id == id }) else {
             throw AvatarStoreError.profileNotFound
@@ -291,6 +350,9 @@ public final class AvatarStore {
         }
         if let videoFilename = removed.thinkingVideoFilename {
             try? FileManager.default.removeItem(at: directory.appending(component: videoFilename))
+        }
+        if let portraitFilename = removed.portraitFilename {
+            try? FileManager.default.removeItem(at: directory.appending(component: portraitFilename))
         }
         try saveManifest()
         onProfileDeleted?(id)
@@ -308,6 +370,7 @@ public final class AvatarStore {
     public enum ImportedAssetKind: Sendable {
         case model
         case video
+        case image
     }
 
     /// Validates extension/size and copies a security-scoped File Provider URL into a durable temp file
@@ -330,6 +393,11 @@ public final class AvatarStore {
                     throw AvatarStoreError.unsupportedVideoFormat(ext)
                 }
                 maxBytes = maxVideoBytes
+            case .image:
+                guard supportedImageExtensions.contains(ext) else {
+                    throw AvatarStoreError.unsupportedImageFormat(ext)
+                }
+                maxBytes = maxImageBytes
             }
 
             let scoped = sourceURL.startAccessingSecurityScopedResource()
@@ -370,6 +438,11 @@ public final class AvatarStore {
                 throw AvatarStoreError.unsupportedVideoFormat(ext)
             }
             maxBytes = Self.maxVideoBytes
+        case .image:
+            guard Self.supportedImageExtensions.contains(ext) else {
+                throw AvatarStoreError.unsupportedImageFormat(ext)
+            }
+            maxBytes = Self.maxImageBytes
         }
 
         let fm = FileManager.default
@@ -418,6 +491,10 @@ public final class AvatarStore {
             if let videoFilename = profile.thinkingVideoFilename,
                !fm.fileExists(atPath: directory.appending(component: videoFilename).path) {
                 profile.thinkingVideoFilename = nil
+            }
+            if let portraitFilename = profile.portraitFilename,
+               !fm.fileExists(atPath: directory.appending(component: portraitFilename).path) {
+                profile.portraitFilename = nil
             }
             normalized.append(profile)
         }

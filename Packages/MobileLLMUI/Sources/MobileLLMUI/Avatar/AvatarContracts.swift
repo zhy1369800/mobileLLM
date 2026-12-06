@@ -67,7 +67,7 @@ public enum AvatarEngineKind: String, CaseIterable, Codable, Sendable, Identifia
         case .localLipSync:
             return "扩展槽位：后续接入本地 CoreML / MLX 嘴型模型（如 LiteAvatar / FeatherTalk / MuseTalk）。"
         case .remoteStream:
-            return "扩展槽位：后续接入自建 Ditto / LivePortrait 或火山 / HeyGen 等实时数字人流。"
+            return "对接自建 Ditto / LivePortrait 实时数字人 WebSocket 流，支持 Bearer 鉴权与 AI 人像底图。"
         }
     }
 
@@ -256,11 +256,13 @@ public struct AvatarPoseFrame: Equatable, Sendable {
 public struct AvatarStageRenderContext {
     public let profile: AvatarProfile
     public let modelURL: URL?
+    public let portraitURL: URL?
     public let voiceState: VoiceChatState
     public let isPaused: Bool
     public let preferredFPS: Int
     public let remoteBaseURL: String
     public let remoteModelID: String
+    public let remoteAPIKeyProvider: @MainActor () -> String
     public let localLipSyncModelPath: String
     public let visemeProvider: @Sendable () -> AvatarVisemeFrame
     public let levelProvider: @Sendable () -> Float
@@ -271,11 +273,13 @@ public struct AvatarStageRenderContext {
     public init(
         profile: AvatarProfile,
         modelURL: URL?,
+        portraitURL: URL? = nil,
         voiceState: VoiceChatState,
         isPaused: Bool,
         preferredFPS: Int = 60,
         remoteBaseURL: String,
         remoteModelID: String,
+        remoteAPIKeyProvider: @escaping @MainActor () -> String = { "" },
         localLipSyncModelPath: String,
         visemeProvider: @escaping @Sendable () -> AvatarVisemeFrame,
         levelProvider: @escaping @Sendable () -> Float,
@@ -285,11 +289,13 @@ public struct AvatarStageRenderContext {
     ) {
         self.profile = profile
         self.modelURL = modelURL
+        self.portraitURL = portraitURL
         self.voiceState = voiceState
         self.isPaused = isPaused
         self.preferredFPS = preferredFPS
         self.remoteBaseURL = remoteBaseURL
         self.remoteModelID = remoteModelID
+        self.remoteAPIKeyProvider = remoteAPIKeyProvider
         self.localLipSyncModelPath = localLipSyncModelPath
         self.visemeProvider = visemeProvider
         self.levelProvider = levelProvider

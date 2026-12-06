@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: MIT
+"""Lightweight FastAPI + WebSocket streaming server for mobileLLM remote digital human.
+
+Supports:
+1. Bearer token authentication (`--token` or `AVATAR_API_TOKEN`) on `/health` and `/ws/avatar`.
+2. `--mode mock` for zero-GPU end-to-end integration testing on any laptop.
+3. `--mode ditto` bridging `antgroup/ditto-talkinghead` (`StreamSDK`) for real-time GPU rendering.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import contextlib
+import hmac
+import io
+import json
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import JSONResponse
+from PIL import Image, ImageDraw, ImageEnhance
+
+
+def verify_bearer_token(expected_token: str, authorization: Optional[str]) -> bool:
+    """Verifies an `Authorization: Bearer <token>` header in constant time."""
+    if not expected_token:
+        return True
+    if not authorization:
+        return False
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    return hmac.compare_digest(parts[1].strip(), expected_token)
+
+
+@dataclass
+class SessionState:
+    model_id: str = "ditto-default"
+    fps: int = 25
+    sample_rate: int = 16000
+    voice_state: str = "idle"
+    expression: Optional[str] = None
+    expression_intensity: float = 0.0
+    expression_until: float = 0.0
+    audio_level: float = 0.0
+    last_audio_at: float = 0.0
+    portrait_image: Optional[Image.Image] = None
+    interrupted_seq: int = 0
+    frame_index: int = 0
+    pcm_queue: asyncio.Queue[bytes] = field(default_factory=lambda: asyncio.Queue(maxsize=32))
+
+
+class AvatarRenderBackend:
+    name: str = "base"
+
+    async def prepare_session(self, state: SessionState) -> None:
+        return None
+
+    async def on_interrupt(self, state: SessionState) -> None:
+        return None
+
+    async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
+        raise NotImplementedError
+
+
+class MockAvatarBackend(AvatarRenderBackend):
+    """CPU-only mock renderer that echoes portrait + live audio energy + state/expression overlays."""
+
+    name = "ditto-mock"
+
+    def __init__(self, default_source: Optional[Path] = None) -> None:
+        self.default_portrait: Optional[Image.Image] = None
+        if default_source and default_source.is_file():
+            with Image.open(default_source) as img:
+                self.default_portrait = img.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+
+    @staticmethod
+    def _build_placeholder() -> Image.Image:
+        img = Image.new("RGB", (512, 512), (24, 27, 34))
+        draw = ImageDraw.Draw(img)
+        draw.ellipse((146, 90, 366, 330), fill=(52, 58, 72), outline=(120, 140, 175), width=3)
+        draw.ellipse((200, 175, 224, 199), fill=(220, 226, 238))
+        draw.ellipse((288, 175, 312, 199), fill=(220, 226, 238))
+        draw.arc((210, 235, 302, 285), start=15, end=165, fill=(215, 130, 145), width=4)
+        return img
+
+    async def prepare_session(self, state: SessionState) -> None:
+        if state.portrait_image is None:
+            state.portrait_image = (self.default_portrait or self._build_placeholder()).copy()
+
+    async def on_interrupt(self, state: SessionState) -> None:
+        state.audio_level = 0.0
+
+    async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
+        now = time.monotonic()
+        if pcm_chunk:
+            samples = np.frombuffer(pcm_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+            if samples.size > 0:
+                rms = float(np.sqrt(np.mean(samples * samples)))
+                state.audio_level = min(1.0, max(state.audio_level * 0.35, rms * 4.5))
+                state.last_audio_at = now
+        elif now - state.last_audio_at > 0.12:
+            state.audio_level *= 0.65
+
+        base = state.portrait_image or self.default_portrait or self._build_placeholder()
+        frame = base.copy()
+
+        # Subtle breathing / speaking brightness pulse so motion is visibly alive even in mock mode.
+        state.frame_index += 1
+        pulse = 1.0 + 0.03 * np.sin(state.frame_index * 0.2) + 0.04 * state.audio_level
+        frame = ImageEnhance.Brightness(frame).enhance(float(pulse))
+
+        draw = ImageDraw.Draw(frame, "RGBA")
+        w, h = frame.size
+
+        # Mouth energy bar at the lower-center
+        bar_w = int(w * 0.42)
+        bar_x0 = (w - bar_w) // 2
+        bar_y0 = h - 56
+        draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + 10), radius=5, fill=(15, 18, 24, 170))
+        fill_w = int(bar_w * min(max(state.audio_level, 0.04), 1.0))
+        fill_color = (94, 210, 164, 235) if state.voice_state == "speaking" else (130, 165, 225, 200)
+        draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + fill_w, bar_y0 + 10), radius=5, fill=fill_color)
+
+        # Status & active micro-expression badge
+        active_expr = None
+        if state.expression and now <= state.expression_until:
+            active_expr = f"{state.expression} ({state.expression_intensity:.2f})"
+        label = f"STATE: {state.voice_state.upper()}"
+        if active_expr:
+            label += f"  |  EXPR: {active_expr}"
+        draw.rounded_rectangle((16, 16, min(w - 16, 16 + len(label) * 7 + 20), 42), radius=8, fill=(15, 18, 24, 175))
+        draw.text((26, 23), label, fill=(240, 244, 250, 245))
+
+        buf = io.BytesIO()
+        frame.save(buf, format="JPEG", quality=84)
+        return buf.getvalue()
+
+
+class DittoStreamBackend(AvatarRenderBackend):
+    """Bridges `antgroup/ditto-talkinghead` StreamSDK for GPU real-time talking-head synthesis."""
+
+    name = "ditto-talkinghead"
+
+    def __init__(
+        self,
+        ditto_repo: Path,
+        cfg_pkl: Path,
+        data_root: Path,
+        default_source: Optional[Path] = None,
+    ) -> None:
+        self.ditto_repo = ditto_repo
+        self.cfg_pkl = cfg_pkl
+        self.data_root = data_root
+        self.default_source = default_source
+        self._sdk_cls: Any = None
+        self._load_sdk_class()
+
+    def _load_sdk_class(self) -> None:
+        if not self.ditto_repo.exists():
+            raise RuntimeError(f"未找到 Ditto 仓库目录：{self.ditto_repo}")
+        repo_str = str(self.ditto_repo.resolve())
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        try:
+            from stream_pipeline_online import StreamSDK  # type: ignore
+        except Exception as exc:  # pragma: no cover - requires Ditto GPU repo
+            raise RuntimeError(
+                f"无法从 {repo_str} 导入 StreamSDK，请确认已按 antgroup/ditto-talkinghead 安装依赖：{exc}"
+            ) from exc
+        self._sdk_cls = StreamSDK
+
+    async def prepare_session(self, state: SessionState) -> None:
+        # Ditto StreamSDK expects a filesystem image path during `setup`.
+        runtime_dir = Path(os.getenv("TMPDIR", "/tmp")) / "mobilellm_ditto_sessions"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        source_path: Optional[Path] = self.default_source
+        if state.portrait_image is not None:
+            session_img = runtime_dir / f"portrait_{id(state)}.jpg"
+            state.portrait_image.save(session_img, format="JPEG", quality=92)
+            source_path = session_img
+        if source_path is None or not source_path.is_file():
+            raise RuntimeError("Ditto 模式需要底图：请在 App 导入人像底图，或启动时传入 --source-image。")
+
+        sdk = self._sdk_cls(str(self.cfg_pkl), str(self.data_root))
+        output_stub = str(runtime_dir / f"stream_{id(state)}.mp4")
+        sdk.setup(str(source_path), output_stub, online_mode=True)
+        # Keep reference on SessionState dynamically
+        setattr(state, "_ditto_sdk", sdk)
+
+    async def on_interrupt(self, state: SessionState) -> None:
+        state.audio_level = 0.0
+
+    async def render_next_frame(self, state: SessionState, pcm_chunk: Optional[bytes]) -> bytes:
+        sdk = getattr(state, "_ditto_sdk", None)
+        if sdk is None:
+            raise RuntimeError("Ditto StreamSDK 尚未初始化。")
+
+        def _step() -> Optional[np.ndarray]:
+            if pcm_chunk:
+                audio_f32 = np.frombuffer(pcm_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+                if audio_f32.size > 0:
+                    sdk.run_chunk(audio_f32, chunksize=(3, 5, 2))
+            if hasattr(sdk, "writer_queue") and not sdk.writer_queue.empty():
+                frame_rgb = sdk.writer_queue.get_nowait()
+                return frame_rgb
+            return None
+
+        frame_rgb = await asyncio.to_thread(_step)
+        if frame_rgb is None:
+            if state.portrait_image is not None:
+                buf = io.BytesIO()
+                state.portrait_image.save(buf, format="JPEG", quality=85)
+                return buf.getvalue()
+            return b""
+
+        img = Image.fromarray(frame_rgb)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+
+def decode_portrait_base64(raw_b64: Optional[str]) -> Optional[Image.Image]:
+    if not raw_b64:
+        return None
+    raw_bytes = base64.b64decode(raw_b64)
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        rgb = img.convert("RGB")
+        rgb.thumbnail((768, 768), Image.Resampling.LANCZOS)
+        return rgb
+
+
+def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
+    app = FastAPI(title="mobileLLM Ditto Avatar Server", version="1.0.0")
+    expected_token = api_token.strip()
+
+    @app.get("/health")
+    async def health(authorization: Optional[str] = Header(default=None)) -> JSONResponse:
+        if not verify_bearer_token(expected_token, authorization):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing Bearer token")
+        return JSONResponse(
+            {
+                "status": "ok",
+                "mode": backend.name,
+                "auth_required": bool(expected_token),
+            }
+        )
+
+    @app.websocket("/ws/avatar")
+    async def ws_avatar(websocket: WebSocket) -> None:
+        await websocket.accept()
+        auth_header = websocket.headers.get("authorization")
+        if not verify_bearer_token(expected_token, auth_header):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
+        state = SessionState()
+        prepared = False
+        sender_task: Optional[asyncio.Task[None]] = None
+
+        async def render_loop() -> None:
+            nonlocal prepared
+            while True:
+                interval = 1.0 / max(10, min(state.fps, 30))
+                chunk: Optional[bytes] = None
+                try:
+                    chunk = await asyncio.wait_for(state.pcm_queue.get(), timeout=interval)
+                except asyncio.TimeoutError:
+                    chunk = None
+
+                if not prepared:
+                    await backend.prepare_session(state)
+                    prepared = True
+
+                jpeg_bytes = await backend.render_next_frame(state, chunk)
+                if jpeg_bytes:
+                    await websocket.send_bytes(jpeg_bytes)
+
+        try:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+
+                if "text" in message and message["text"] is not None:
+                    payload = json.loads(message["text"])
+                    msg_type = payload.get("type")
+                    if msg_type == "hello":
+                        state.model_id = str(payload.get("model_id") or "ditto-default")
+                        state.fps = int(payload.get("fps") or 25)
+                        state.sample_rate = int(payload.get("sample_rate") or 16000)
+                        portrait_b64 = payload.get("portrait_jpeg_base64")
+                        if portrait_b64:
+                            try:
+                                state.portrait_image = decode_portrait_base64(portrait_b64)
+                            except Exception:
+                                pass
+                        await backend.prepare_session(state)
+                        prepared = True
+                        await websocket.send_text(json.dumps({"type": "ready", "backend": backend.name}))
+                        if sender_task is None:
+                            sender_task = asyncio.create_task(render_loop())
+                    elif msg_type == "state":
+                        state.voice_state = str(payload.get("state") or "idle")
+                    elif msg_type == "expression":
+                        state.expression = payload.get("name")
+                        state.expression_intensity = float(payload.get("intensity") or 0.8)
+                        duration = float(payload.get("duration") or 3.0)
+                        state.expression_until = time.monotonic() + max(0.2, duration)
+                    elif msg_type == "interrupt":
+                        while not state.pcm_queue.empty():
+                            try:
+                                state.pcm_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                        await backend.on_interrupt(state)
+
+                elif "bytes" in message and message["bytes"] is not None:
+                    pcm_bytes = message["bytes"]
+                    if not pcm_bytes:
+                        continue
+                    if state.pcm_queue.full():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            state.pcm_queue.get_nowait()
+                    await state.pcm_queue.put(pcm_bytes)
+
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
+        finally:
+            if sender_task is not None:
+                sender_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await sender_task
+
+    return app
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="mobileLLM Ditto Remote Avatar Streaming Server")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--token", default=os.getenv("AVATAR_API_TOKEN", ""))
+    parser.add_argument("--mode", choices=["mock", "ditto"], default="mock")
+    parser.add_argument("--source-image", type=Path, default=None)
+    parser.add_argument("--ditto-repo", type=Path, default=Path("./ditto-talkinghead"))
+    parser.add_argument("--cfg-pkl", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl"))
+    parser.add_argument("--data-root", type=Path, default=Path("./ditto-talkinghead/checkpoints/ditto_trt_Ampere_Plus"))
+    return parser.parse_args()
+
+
+def main() -> None:
+    import uvicorn
+
+    args = parse_args()
+    if args.mode == "mock":
+        backend: AvatarRenderBackend = MockAvatarBackend(default_source=args.source_image)
+    else:
+        backend = DittoStreamBackend(
+            ditto_repo=args.ditto_repo,
+            cfg_pkl=args.cfg_pkl,
+            data_root=args.data_root,
+            default_source=args.source_image,
+        )
+
+    app = create_app(backend=backend, api_token=args.token)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

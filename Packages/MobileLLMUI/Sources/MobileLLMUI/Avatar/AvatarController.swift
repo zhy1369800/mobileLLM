@@ -84,6 +84,10 @@ public final class AvatarController {
         store.thinkingVideoURL(for: activeProfile)
     }
 
+    public var activePortraitURL: URL? {
+        store.portraitURL(for: activeProfile)
+    }
+
     public var activeExpressionLabel: String? {
         guard let currentExpression else { return nil }
         let elapsed = ProcessInfo.processInfo.systemUptime - currentExpression.issuedAt

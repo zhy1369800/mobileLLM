@@ -136,6 +136,15 @@ public final class VoiceChatSession {
         playbackController.currentPlaybackLevel
     }
 
+    /// Registers an optional remote avatar PCM16k audio tap & interruption hook.
+    public nonisolated func setRemoteAudioTap(
+        isActive: (@Sendable () -> Bool)? = nil,
+        onPCM16k: (@Sendable (Data) -> Void)?,
+        onStopped: (@Sendable () -> Void)?
+    ) {
+        playbackController.setRemoteAudioTap(isActive: isActive, onPCM16k: onPCM16k, onStopped: onStopped)
+    }
+
     /// Starts a full-duplex voice chat session (requests speech & mic permissions if needed).
     public func start() {
         guard !isActive else { return }
@@ -1526,10 +1535,25 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     private var scheduledChunkVisemes: [AvatarVisemeFrame] = []
     private var chunkHeadIndex: Int = 0
     private var fineLipSyncEnabled: Bool = false
+    private var onRemoteAudioActive: (@Sendable () -> Bool)?
+    private var onRemotePCM16k: (@Sendable (Data) -> Void)?
+    private var onRemoteStopped: (@Sendable () -> Void)?
 
     init(levelBox: AudioLevelBox, visemeBox: AvatarVisemeBox) {
         self.levelBox = levelBox
         self.visemeBox = visemeBox
+    }
+
+    func setRemoteAudioTap(
+        isActive: (@Sendable () -> Bool)?,
+        onPCM16k: (@Sendable (Data) -> Void)?,
+        onStopped: (@Sendable () -> Void)?
+    ) {
+        lock.lock()
+        onRemoteAudioActive = isActive
+        onRemotePCM16k = onPCM16k
+        onRemoteStopped = onStopped
+        lock.unlock()
     }
 
     func setFineLipSyncEnabled(_ enabled: Bool) {
@@ -1642,11 +1666,13 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         cachedSourceFormat = nil
         let cont = drainContinuation
         drainContinuation = nil
+        let remoteStopped = onRemoteStopped
         lock.unlock()
 
         oldPlayer?.stop()
         oldPlayer?.volume = 1.0
         levelBox.set(0)
+        remoteStopped?()
         cont?.resume(throwing: CancellationError())
     }
 
@@ -1714,11 +1740,14 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         let maxChunkFrames = AVAudioFrameCount(max(targetFormat.sampleRate * chunkSeconds, minFrames))
         let chunks = Self.sliceFloat32Buffer(bufferToSchedule, maxFrames: maxChunkFrames)
         let gen = playbackGeneration
+        let shouldEncodeRemote = onRemotePCM16k != nil && (onRemoteAudioActive?() ?? true)
+        let remoteTap = shouldEncodeRemote ? onRemotePCM16k : nil
         lock.unlock()
 
-        let analyzed = chunks.map { chunk -> (buffer: AVAudioPCMBuffer, level: Float, viseme: AvatarVisemeFrame) in
+        let analyzed = chunks.map { chunk -> (buffer: AVAudioPCMBuffer, level: Float, viseme: AvatarVisemeFrame, pcm16k: Data?) in
             let analysis = VoiceLipSyncAnalyzer.analyzeWithNormalizedRMS(buffer: chunk)
-            return (chunk, analysis.level, analysis.viseme)
+            let pcm16k = remoteTap != nil ? RemoteAvatarAudioEncoder.encodeFloat32BufferToMonoPCM16k(chunk) : nil
+            return (chunk, analysis.level, analysis.viseme, pcm16k)
         }
 
         lock.lock()
@@ -1743,6 +1772,14 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         }
         syncPlaybackLevelBoxLocked()
         lock.unlock()
+
+        if let remoteTap {
+            for item in analyzed {
+                if let pcm16k = item.pcm16k, !pcm16k.isEmpty {
+                    remoteTap(pcm16k)
+                }
+            }
+        }
     }
 
     func drainEnqueuedPlayback() async throws {
@@ -1809,6 +1846,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         let activePlayer = player
         let cont = drainContinuation
         drainContinuation = nil
+        let remoteStopped = onRemoteStopped
         lock.unlock()
 
         if let activePlayer {
@@ -1821,6 +1859,7 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             }
         }
         levelBox.set(0)
+        remoteStopped?()
         cont?.resume(throwing: CancellationError())
     }
 

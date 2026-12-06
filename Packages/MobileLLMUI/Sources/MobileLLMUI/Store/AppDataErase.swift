@@ -37,7 +37,11 @@ public extension AppContainer {
 
     private func beginDataErase(allData: Bool) async throws {
         guard !isErasingData else { throw AppDataEraseError(failures: ["Another erase is in progress."]) }
-        var intent = AppEraseIntent(allData: allData, serviceIDs: settings.onlineServices.map(\.id))
+        let baseServiceIDs = settings.onlineServices.map(\.id) + [
+            AppSettings.cloudTTSKeychainServiceID,
+            AppSettings.remoteAvatarKeychainServiceID,
+        ]
+        var intent = AppEraseIntent(allData: allData, serviceIDs: Array(Set(baseServiceIDs)).sorted())
         if hasPendingDataErase {
             let previous = try JSONDecoder().decode(AppEraseIntent.self, from: Data(contentsOf: dataEraseMarkerURL))
             intent.allData = allData || previous.allData

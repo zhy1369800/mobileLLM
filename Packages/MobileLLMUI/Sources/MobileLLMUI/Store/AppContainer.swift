@@ -258,6 +258,26 @@ public final class AppContainer {
         }
         let voiceSession = VoiceChatSession(chat: self.chat, speech: speechCoordinator, settings: settings)
         self.voiceChat = voiceSession
+        if remoteStreamAvatarEngine == nil {
+            let defaultRemoteEngine = RemoteStreamAvatarEngine(
+                baseURLProvider: { settings.remoteAvatarBaseURL },
+                apiKeyProvider: {
+                    (try? credentialsStore.loadAPIKey(serviceID: AppSettings.remoteAvatarKeychainServiceID)) ?? ""
+                }
+            )
+            avatarCtrl.registerEngine(defaultRemoteEngine)
+            voiceSession.setRemoteAudioTap(
+                isActive: { defaultRemoteEngine.isStreamingConnected },
+                onPCM16k: { data in defaultRemoteEngine.enqueuePCM16k(data) },
+                onStopped: { defaultRemoteEngine.notifyPlaybackStopped() }
+            )
+        } else if let customRemote = remoteStreamAvatarEngine as? RemoteStreamAvatarEngine {
+            voiceSession.setRemoteAudioTap(
+                isActive: { customRemote.isStreamingConnected },
+                onPCM16k: { data in customRemote.enqueuePCM16k(data) },
+                onStopped: { customRemote.notifyPlaybackStopped() }
+            )
+        }
         self.chat.onBeforeDictation = { [weak voiceSession] in
             if voiceSession?.isActive == true {
                 voiceSession?.stop()
@@ -487,6 +507,21 @@ public final class AppContainer {
             try? openAICredentials.deleteAPIKey(serviceID: AppSettings.cloudTTSKeychainServiceID)
         } else {
             try? openAICredentials.saveAPIKey(trimmed, serviceID: AppSettings.cloudTTSKeychainServiceID)
+        }
+    }
+
+    /// Reads the remote digital human API token from the Keychain.
+    public func remoteAvatarAPIKey() -> String {
+        (try? openAICredentials.loadAPIKey(serviceID: AppSettings.remoteAvatarKeychainServiceID)) ?? ""
+    }
+
+    /// Persists or clears the remote digital human API token in the Keychain.
+    public func saveRemoteAvatarAPIKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? openAICredentials.deleteAPIKey(serviceID: AppSettings.remoteAvatarKeychainServiceID)
+        } else {
+            try? openAICredentials.saveAPIKey(trimmed, serviceID: AppSettings.remoteAvatarKeychainServiceID)
         }
     }
 

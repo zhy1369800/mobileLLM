@@ -248,6 +248,7 @@ public final class AppSettings {
     public var localLipSyncModelPath: String { didSet { persist() } }
 
     public nonisolated static let cloudTTSKeychainServiceID = "mobilellm.cloud-tts"
+    public nonisolated static let remoteAvatarKeychainServiceID = "mobilellm.remote-avatar"
     /// Remote MCP servers whose tools join the agent's tool set when tools are on. Bearer tokens are kept
     /// in the Keychain, not this snapshot (A2.9) — the didSet reconciles them on every change.
     public var mcpServers: [MCPServer] {
