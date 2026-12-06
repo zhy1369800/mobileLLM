@@ -1547,6 +1547,35 @@ private final class AvatarVisemeBox: @unchecked Sendable {
     }
 }
 
+private final class ClipSyncTaskHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+
+    func storeIfNil(_ makeTask: () -> Task<Void, Never>) {
+        lock.lock()
+        let alreadyStarted = (task != nil)
+        lock.unlock()
+        guard !alreadyStarted else { return }
+        let created = makeTask()
+        lock.lock()
+        if task == nil {
+            task = created
+            lock.unlock()
+        } else {
+            lock.unlock()
+            created.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        let current = task
+        task = nil
+        lock.unlock()
+        current?.cancel()
+    }
+}
+
 /// Schedules TTS PCM buffers and decoded audio files onto the shared `AVAudioEngine`'s
 /// `AVAudioPlayerNode` so iOS VPIO hardware AEC receives the exact speaker reference signal.
 private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked Sendable {
@@ -1905,7 +1934,13 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             }
         }
 
-        let baseRenderSample = currentPlayerRenderSampleTime()
+        let syncHolder = activeClipSync != nil ? ClipSyncTaskHolder() : nil
+        defer {
+            syncHolder?.cancel()
+            if let clipSync = activeClipSync {
+                clipSync.hooks.finishClip(clipSync.clipID)
+            }
+        }
         let suppressStreamTap = isClipSyncMode
 
         try await Task.detached(priority: .userInitiated) { [weak self] in
@@ -1924,43 +1959,38 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else { break }
                 try audioFile.read(into: buffer, frameCount: chunkFrames)
                 guard buffer.frameLength > 0 else { break }
+                let preScheduleSample = self.currentPlayerRenderSampleTime()
                 self.schedulePCMBuffer(
                     buffer,
                     expectedGeneration: expectedGen,
                     suppressRemoteStreamTap: suppressStreamTap
                 )
-            }
-        }.value
-
-        var syncTask: Task<Void, Never>?
-        if let clipSync = activeClipSync {
-            let wallStart = CFAbsoluteTimeGetCurrent()
-            syncTask = Task.detached(priority: .userInitiated) { [weak self] in
-                var anchorSample = baseRenderSample
-                while !Task.isCancelled {
-                    guard let self, self.currentGeneration() == expectedGen else { break }
-                    let elapsed: Double
-                    if let current = self.currentPlayerRenderSampleTime() {
-                        if let anchor = anchorSample, current.sampleTime >= anchor.sampleTime {
-                            elapsed = Double(current.sampleTime - anchor.sampleTime) / current.sampleRate
-                        } else {
-                            anchorSample = current
-                            elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - wallStart)
+                if let clipSync = activeClipSync, let syncHolder {
+                    syncHolder.storeIfNil {
+                        let wallStart = CFAbsoluteTimeGetCurrent()
+                        return Task.detached(priority: .userInitiated) { [weak self] in
+                            var anchorSample = preScheduleSample
+                            while !Task.isCancelled {
+                                guard let self, self.currentGeneration() == expectedGen else { break }
+                                let elapsed: Double
+                                if let current = self.currentPlayerRenderSampleTime() {
+                                    if let anchor = anchorSample, current.sampleTime >= anchor.sampleTime {
+                                        elapsed = Double(current.sampleTime - anchor.sampleTime) / current.sampleRate
+                                    } else {
+                                        anchorSample = current
+                                        elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - wallStart)
+                                    }
+                                } else {
+                                    elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - wallStart)
+                                }
+                                clipSync.hooks.presentFrame(clipSync.clipID, elapsed)
+                                try? await Task.sleep(for: .milliseconds(16))
+                            }
                         }
-                    } else {
-                        elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - wallStart)
                     }
-                    clipSync.hooks.presentFrame(clipSync.clipID, elapsed)
-                    try? await Task.sleep(for: .milliseconds(16))
                 }
             }
-        }
-        defer {
-            syncTask?.cancel()
-            if let clipSync = activeClipSync {
-                clipSync.hooks.finishClip(clipSync.clipID)
-            }
-        }
+        }.value
 
         try await drainEnqueuedPlayback()
     }

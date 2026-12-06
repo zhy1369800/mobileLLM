@@ -625,14 +625,18 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
         waiter?.resume(returning: result)
     }
 
-    public func frameSelection(for clipID: String, elapsedSeconds: Double) -> (index: Int, image: CGImage)? {
+    public func frameSelection(
+        for clipID: String,
+        elapsedSeconds: Double,
+        leadSeconds: Double = 0.0
+    ) -> (index: Int, image: CGImage)? {
         lock.lock()
         defer { lock.unlock() }
         guard let bucket = buckets[clipID], !bucket.frames.isEmpty else {
             return nil
         }
         let effectiveFPS = bucket.fps > 0 ? bucket.fps : 12.5
-        let clampedElapsed = max(0.0, elapsedSeconds)
+        let clampedElapsed = max(0.0, elapsedSeconds + leadSeconds)
         let targetIndex = max(0, Int(floor(clampedElapsed * effectiveFPS)))
         if let exact = bucket.frames[targetIndex] {
             return (targetIndex, exact)
@@ -849,6 +853,7 @@ public final class RemoteStreamAvatarClient {
     @ObservationIgnored private var activeTask: URLSessionWebSocketTask?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var idleResetTask: Task<Void, Never>?
     @ObservationIgnored private var connectionGeneration: UInt64 = 0
     @ObservationIgnored private var reconnectAttempt: Int = 0
 
@@ -923,7 +928,11 @@ public final class RemoteStreamAvatarClient {
 
     /// Updates the stage image to the exact frame matching elapsed speaker playback time.
     public nonisolated func presentClipFrame(clipID: String, elapsedSeconds: Double) {
-        guard let selection = clipStore.frameSelection(for: clipID, elapsedSeconds: elapsedSeconds) else {
+        guard let selection = clipStore.frameSelection(
+            for: clipID,
+            elapsedSeconds: elapsedSeconds,
+            leadSeconds: 0.10
+        ) else {
             return
         }
         guard presentedClipStateBox.updateIfChanged(clipID: clipID, frameIndex: selection.index) else {
@@ -1046,12 +1055,33 @@ public final class RemoteStreamAvatarClient {
             return
         }
 
+        if ctx.voiceState == .speaking {
+            idleResetTask?.cancel()
+            idleResetTask = nil
+        }
+
         if lastSentVoiceState != ctx.voiceState {
+            let wasSpeaking = (lastSentVoiceState == .speaking)
             lastSentVoiceState = ctx.voiceState
             sendMessage(.state(ctx.voiceState))
+            if wasSpeaking && ctx.voiceState != .speaking {
+                scheduleIdlePortraitReset()
+            }
         }
 
         pollExpression(ctx.expression)
+    }
+
+    private func scheduleIdlePortraitReset() {
+        idleResetTask?.cancel()
+        idleResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self else { return }
+            guard self.lastSentVoiceState != .speaking, self.fallbackPortrait != nil else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                self.currentFrame = nil
+            }
+        }
     }
 
     public func pollExpression(_ expression: AvatarExpressionRequest?) {
@@ -1065,6 +1095,8 @@ public final class RemoteStreamAvatarClient {
     public func disconnect(clearFrame: Bool, state: ConnectionState = .idle) {
         connectionGeneration &+= 1
         pendingSyncContext = nil
+        idleResetTask?.cancel()
+        idleResetTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()

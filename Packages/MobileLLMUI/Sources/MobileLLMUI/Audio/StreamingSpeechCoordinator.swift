@@ -198,13 +198,16 @@ public final class StreamingSpeechCoordinator {
         guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
             return SentenceSegmenter(
                 longClauseThreshold: defaultLongClauseThreshold,
-                firstClauseThreshold: nil
+                firstClauseThreshold: nil,
+                minShortBreakLength: 0
             )
         }
         let limits = steppedBatchLimits(for: kind)
+        let shortBreakMin = (kind == .cloudOpenAI && isVoiceCallActive) ? 10 : 0
         return SentenceSegmenter(
             longClauseThreshold: max(12, limits[1] - 2),
-            firstClauseThreshold: limits[0]
+            firstClauseThreshold: limits[0],
+            minShortBreakLength: shortBreakMin
         )
     }
 
@@ -212,11 +215,13 @@ public final class StreamingSpeechCoordinator {
         guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
             segmenter.longClauseThreshold = defaultLongClauseThreshold
             segmenter.firstClauseThreshold = nil
+            segmenter.minShortBreakLength = 0
             return
         }
         let limits = steppedBatchLimits(for: kind)
         segmenter.longClauseThreshold = max(12, limits[1] - 2)
         segmenter.firstClauseThreshold = limits[0]
+        segmenter.minShortBreakLength = (kind == .cloudOpenAI && isVoiceCallActive) ? 10 : 0
     }
 
     public func availableVoices() -> [TTSVoiceInfo] {

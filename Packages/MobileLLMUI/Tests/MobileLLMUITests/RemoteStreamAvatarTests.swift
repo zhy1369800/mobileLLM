@@ -289,5 +289,7 @@ final class RemoteStreamAvatarTests: XCTestCase {
             )
         }
         XCTAssertEqual(store.frameSelection(for: "clip_long", elapsedSeconds: 1.35)?.index, 13)
+        // 0.10s lead compensation advances lookup by 1 frame at 10 fps (1.35 + 0.10 = 1.45s -> idx 14).
+        XCTAssertEqual(store.frameSelection(for: "clip_long", elapsedSeconds: 1.35, leadSeconds: 0.10)?.index, 14)
     }
 }

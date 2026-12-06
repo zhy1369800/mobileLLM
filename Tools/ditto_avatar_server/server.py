@@ -414,6 +414,7 @@ class DittoStreamBackend(AvatarRenderBackend):
     MAX_PENDING_WARP_FRAMES = 6                # Cap queued warp frames to prevent buildup
     MAX_DOWNSTREAM_FRAMES = 3                  # Cap decode/putback/writer queues during playback
     STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
+    CLIP_CLOSE_MOUTH_PAD_SAMPLES = 3200        # Append 0.20s silence so mouth closes smoothly at clip end
 
     @staticmethod
     def _enable_cuda_fast_math_and_fp16(sdk: Any) -> bool:
@@ -815,6 +816,11 @@ class DittoStreamBackend(AvatarRenderBackend):
             samples = await asyncio.to_thread(decode_audio_to_float32_16k, audio_bytes, audio_format)
             if is_cancelled():
                 return 0, out_fps
+
+            if samples.size > 0:
+                samples = np.concatenate(
+                    [samples, np.zeros((self.CLIP_CLOSE_MOUTH_PAD_SAMPLES,), dtype=np.float32)]
+                )
 
             raw_frames = max(1, int(round(float(samples.size) / 640.0)))
             valid_clip_len = max(5, 80 - self.overlap_v2)

@@ -320,6 +320,18 @@ final class StreamingSpeechTests: XCTestCase {
         XCTAssertEqual(out, ["Title", "Look at chart and this doc and bold.", "Done!"])
     }
 
+    func testSegmenterMergesShortExclamationAndColonBreaksWhenEnabled() {
+        var segmenter = SentenceSegmenter(
+            longClauseThreshold: 20,
+            firstClauseThreshold: 12,
+            minShortBreakLength: 10
+        )
+        // Short intro exclamation `嘿！` stays attached to the following greeting.
+        XCTAssertEqual(segmenter.append("嘿！你好呀，"), [])
+        XCTAssertEqual(segmenter.append("注意：\n第一点在这里。"), ["嘿！你好呀，注意： 第一点在这里。"])
+        XCTAssertEqual(segmenter.finish(), [])
+    }
+
     // MARK: - StreamingSpeechCoordinator
 
     func testCoordinatorIgnoresTokensWhenAutoSpeakDisabled() async {

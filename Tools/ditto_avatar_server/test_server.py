@@ -398,10 +398,10 @@ class DittoAvatarServerTests(unittest.TestCase):
                 is_cancelled=lambda: False,
                 on_frame=_on_frame,
             )
-            # 7 raw frames at stride=2 -> ceil(7/2) = 4 emitted frames; 5th padded frame is drained.
-            self.assertEqual(total, 4)
+            # 7 raw frames + 5 close-mouth pad frames = 12 frames (padded to 20 -> 10 sink frames) -> ceil(12/2) = 6 emitted.
+            self.assertEqual(total, 6)
             self.assertAlmostEqual(out_fps, 12.5)
-            self.assertEqual([item[0] for item in emitted], [0, 1, 2, 3])
+            self.assertEqual([item[0] for item in emitted], [0, 1, 2, 3, 4, 5])
             self.assertTrue(all(item[2][:2] == b"\xff\xd8" for item in emitted))
             self.assertIsNone(sink.pop_exact_next())
 
@@ -429,8 +429,8 @@ class DittoAvatarServerTests(unittest.TestCase):
             )
             self.assertFalse(getattr(state, "_ditto_needs_quiet_drain", True))
             self.assertTrue(sdk.audio2motion_queue.empty())
-            self.assertEqual(total_2, 4)
-            self.assertEqual([item[0] for item in emitted_after_cancel], [0, 1, 2, 3])
+            self.assertEqual(total_2, 6)
+            self.assertEqual([item[0] for item in emitted_after_cancel], [0, 1, 2, 3, 4, 5])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}):

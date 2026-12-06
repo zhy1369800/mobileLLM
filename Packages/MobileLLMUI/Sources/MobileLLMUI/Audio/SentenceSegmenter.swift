@@ -20,10 +20,18 @@ public struct SentenceSegmenter: Sendable {
     public var longClauseThreshold: Int
     /// Optional shorter threshold applied only to the first emitted segment of a turn/utterance.
     public var firstClauseThreshold: Int?
+    /// Minimum character count before short exclamations (`！`/`!`) break a sentence during streaming,
+    /// and suppresses colon/colon-newline pauses so intro labels stay attached to their content.
+    public var minShortBreakLength: Int
 
-    public init(longClauseThreshold: Int = 72, firstClauseThreshold: Int? = nil) {
+    public init(
+        longClauseThreshold: Int = 72,
+        firstClauseThreshold: Int? = nil,
+        minShortBreakLength: Int = 0
+    ) {
         self.longClauseThreshold = longClauseThreshold
         self.firstClauseThreshold = firstClauseThreshold
+        self.minShortBreakLength = minShortBreakLength
     }
 
     /// Appends a streamed answer delta and returns zero or more complete, speakable sentences.
@@ -89,7 +97,17 @@ public struct SentenceSegmenter: Sendable {
             let clauseThreshold = (!hasEmittedSegment ? firstClauseThreshold : nil) ?? longClauseThreshold
             let isBoundary: Bool
             if Self.strongTerminators.contains(ch) {
-                isBoundary = true
+                if minShortBreakLength > 0 && !isFinal {
+                    if (ch == "！" || ch == "!") && distance < minShortBreakLength {
+                        isBoundary = false
+                    } else if ch == "\n", Self.endsWithColon(speakable[segmentStart..<cursor]) {
+                        isBoundary = false
+                    } else {
+                        isBoundary = true
+                    }
+                } else {
+                    isBoundary = true
+                }
             } else if ch == "." {
                 isBoundary = isPeriodSentenceBoundary(
                     in: speakable,
@@ -98,7 +116,11 @@ public struct SentenceSegmenter: Sendable {
                     isFinal: isFinal && withheldTail.isEmpty
                 )
             } else if Self.clauseTerminators.contains(ch), distance >= clauseThreshold {
-                isBoundary = true
+                if minShortBreakLength > 0 && !isFinal && (ch == "：" || ch == ":") {
+                    isBoundary = false
+                } else {
+                    isBoundary = true
+                }
             } else {
                 isBoundary = false
             }
@@ -278,6 +300,11 @@ public struct SentenceSegmenter: Sendable {
 
     private static let strongTerminators: Set<Character> = ["。", "！", "？", "!", "?", "…", "\n"]
     private static let clauseTerminators: Set<Character> = ["，", ",", "；", ";", "：", ":"]
+
+    private static func endsWithColon(_ slice: Substring) -> Bool {
+        let trimmed = slice.trimmingCharacters(in: .whitespaces)
+        return trimmed.last == "：" || trimmed.last == ":"
+    }
 
     private static func isCJK(_ ch: Character) -> Bool {
         ch.unicodeScalars.contains { scalar in
