@@ -890,7 +890,7 @@ public final class VoiceChatSession {
 
     private func syncFineLipSyncMode() {
         let enabled = settings.avatarPresentationMode == .avatar
-            && settings.avatarEngineKind == .builtin3D
+            && (settings.avatarEngineKind == .builtin3D || settings.avatarEngineKind == .remoteStream)
         playbackController.setFineLipSyncEnabled(enabled)
     }
 
@@ -1533,7 +1533,10 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
     private var currentVolume: Float = 1.0
     private var scheduledChunkLevels: [Float] = []
     private var scheduledChunkVisemes: [AvatarVisemeFrame] = []
+    private var scheduledChunkPCM16k: [Data?] = []
     private var chunkHeadIndex: Int = 0
+    private var nextRemoteSendIndex: Int = 0
+    private let remoteLeadChunks: Int = 2
     private var fineLipSyncEnabled: Bool = false
     private var onRemoteAudioActive: (@Sendable () -> Bool)?
     private var onRemotePCM16k: (@Sendable (Data) -> Void)?
@@ -1590,6 +1593,29 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         visemeBox.set(viseme)
     }
 
+    private func popReadyRemotePCMChunksLocked() -> (tap: (@Sendable (Data) -> Void)?, payloads: [Data]) {
+        guard pendingBuffers > 0,
+              let tap = onRemotePCM16k,
+              (onRemoteAudioActive?() ?? true)
+        else {
+            return (nil, [])
+        }
+        let start = max(nextRemoteSendIndex, chunkHeadIndex)
+        let end = min(scheduledChunkPCM16k.count, chunkHeadIndex + remoteLeadChunks)
+        guard start < end else { return (nil, []) }
+
+        var payloads: [Data] = []
+        payloads.reserveCapacity(end - start)
+        for idx in start..<end {
+            if let data = scheduledChunkPCM16k[idx], !data.isEmpty {
+                payloads.append(data)
+            }
+            scheduledChunkPCM16k[idx] = nil
+        }
+        nextRemoteSendIndex = end
+        return (tap, payloads)
+    }
+
     func setDucked(_ ducked: Bool) {
         let targetVolume: Float = ducked ? 0.08 : 1.0
         lock.lock()
@@ -1634,7 +1660,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         self.pendingBuffers = 0
         self.scheduledChunkLevels.removeAll(keepingCapacity: false)
         self.scheduledChunkVisemes.removeAll(keepingCapacity: false)
+        self.scheduledChunkPCM16k.removeAll(keepingCapacity: false)
         self.chunkHeadIndex = 0
+        self.nextRemoteSendIndex = 0
         self.currentVolume = 1.0
         self.playbackGeneration &+= 1
         syncPlaybackLevelBoxLocked()
@@ -1656,7 +1684,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         pendingBuffers = 0
         scheduledChunkLevels.removeAll(keepingCapacity: false)
         scheduledChunkVisemes.removeAll(keepingCapacity: false)
+        scheduledChunkPCM16k.removeAll(keepingCapacity: false)
         chunkHeadIndex = 0
+        nextRemoteSendIndex = 0
         currentVolume = 1.0
         syncPlaybackLevelBoxLocked()
         let oldPlayer = player
@@ -1765,19 +1795,19 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         for item in analyzed {
             scheduledChunkLevels.append(item.level)
             scheduledChunkVisemes.append(item.viseme)
+            scheduledChunkPCM16k.append(item.pcm16k)
             pendingBuffers += 1
             activePlayer.scheduleBuffer(item.buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 self?.handleBufferCompleted(generation: gen)
             }
         }
         syncPlaybackLevelBoxLocked()
+        let initialRemote = popReadyRemotePCMChunksLocked()
         lock.unlock()
 
-        if let remoteTap {
-            for item in analyzed {
-                if let pcm16k = item.pcm16k, !pcm16k.isEmpty {
-                    remoteTap(pcm16k)
-                }
+        if let tap = initialRemote.tap {
+            for payload in initialRemote.payloads {
+                tap(payload)
             }
         }
     }
@@ -1839,7 +1869,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         pendingBuffers = 0
         scheduledChunkLevels.removeAll(keepingCapacity: false)
         scheduledChunkVisemes.removeAll(keepingCapacity: false)
+        scheduledChunkPCM16k.removeAll(keepingCapacity: false)
         chunkHeadIndex = 0
+        nextRemoteSendIndex = 0
         currentVolume = 1.0
         syncPlaybackLevelBoxLocked()
         converter?.reset()
@@ -1876,7 +1908,9 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
         if pendingBuffers == 0 || chunkHeadIndex >= scheduledChunkLevels.count {
             scheduledChunkLevels.removeAll(keepingCapacity: false)
             scheduledChunkVisemes.removeAll(keepingCapacity: false)
+            scheduledChunkPCM16k.removeAll(keepingCapacity: false)
             chunkHeadIndex = 0
+            nextRemoteSendIndex = 0
         } else if chunkHeadIndex >= 32 {
             scheduledChunkLevels.removeFirst(chunkHeadIndex)
             if scheduledChunkVisemes.count >= chunkHeadIndex {
@@ -1884,15 +1918,28 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             } else {
                 scheduledChunkVisemes.removeAll(keepingCapacity: false)
             }
+            if scheduledChunkPCM16k.count >= chunkHeadIndex {
+                scheduledChunkPCM16k.removeFirst(chunkHeadIndex)
+            } else {
+                scheduledChunkPCM16k.removeAll(keepingCapacity: false)
+            }
+            nextRemoteSendIndex = max(0, nextRemoteSendIndex - chunkHeadIndex)
             chunkHeadIndex = 0
         }
         syncPlaybackLevelBoxLocked()
+        let nextRemote = popReadyRemotePCMChunksLocked()
         let shouldResume = pendingBuffers == 0
         let cont = shouldResume ? drainContinuation : nil
         if shouldResume {
             drainContinuation = nil
         }
         lock.unlock()
+
+        if let tap = nextRemote.tap {
+            for payload in nextRemote.payloads {
+                tap(payload)
+            }
+        }
 
         if shouldResume {
             levelBox.set(0)

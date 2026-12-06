@@ -542,7 +542,7 @@ public final class RemoteStreamAvatarClient {
                 if RemoteAvatarProtocol.websocketURL(from: baseURL) == nil {
                     disconnect(clearFrame: true, state: .idle)
                 } else if isPaused {
-                    disconnect(clearFrame: false, state: .idle)
+                    disconnect(clearFrame: true, state: .idle)
                 }
                 pendingSyncContext = ctx
                 let loadGen = portraitLoadGeneration
@@ -573,7 +573,7 @@ public final class RemoteStreamAvatarClient {
             if RemoteAvatarProtocol.websocketURL(from: baseURL) == nil {
                 disconnect(clearFrame: true, state: .idle)
             } else if isPaused {
-                disconnect(clearFrame: false, state: .idle)
+                disconnect(clearFrame: true, state: .idle)
             }
             return
         }
@@ -589,7 +589,7 @@ public final class RemoteStreamAvatarClient {
         }
 
         if ctx.isPaused {
-            disconnect(clearFrame: false, state: .idle)
+            disconnect(clearFrame: true, state: .idle)
             return
         }
 
@@ -1038,7 +1038,7 @@ private struct RemoteAvatarStageView: View {
             }
         }
         .onDisappear {
-            client.disconnect(clearFrame: false, state: .idle)
+            client.disconnect(clearFrame: true, state: .idle)
         }
     }
 
