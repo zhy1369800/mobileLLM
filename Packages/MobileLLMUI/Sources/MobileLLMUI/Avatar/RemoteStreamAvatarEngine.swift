@@ -1519,6 +1519,7 @@ private struct RemoteAvatarStageView: View {
                             alignment: .top,
                             preferredAspectRatio: fallbackAspectRatio
                         )
+                        .opacity((context.isIdleVideoPlaybackAllowed || client.fallbackPortrait == nil) ? 1 : 0)
                         .allowsHitTesting(false)
                     }
                     if let live = client.currentFrame {
