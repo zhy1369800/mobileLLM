@@ -105,7 +105,7 @@ public struct VoiceChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(isImmersiveRemoteStage ? .hidden : .automatic, for: .navigationBar)
         .toolbar(isAvatarMode && !isAvatarControlsVisible ? .hidden : .visible, for: .navigationBar)
-        .animation(.easeInOut(duration: 0.25), value: isAvatarControlsVisible)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: isAvatarControlsVisible)
         .toolbar(.hidden, for: .tabBar)
         #endif
         .toolbar {
@@ -131,6 +131,7 @@ public struct VoiceChatView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    renewAvatarControlsIfNeeded()
                     if session.isActive {
                         session.stop()
                     }
@@ -292,7 +293,10 @@ public struct VoiceChatView: View {
             if thinkingCapable {
                 Toggle(isOn: Binding(
                     get: { chat.composerThinkingEnabled },
-                    set: { chat.composerThinkingEnabled = $0 }
+                    set: {
+                        chat.composerThinkingEnabled = $0
+                        renewAvatarControlsIfNeeded()
+                    }
                 )) {
                     Label("Thinking", systemImage: "brain")
                 }
@@ -350,6 +354,7 @@ public struct VoiceChatView: View {
                                 subtitleUserScrolledUp = false
                             }
                         }
+                        renewAvatarControlsIfNeeded()
                     }
                 )) {
                     Label("Auto-Follow", systemImage: "arrow.down.to.line")
@@ -360,6 +365,7 @@ public struct VoiceChatView: View {
                 ForEach(Composer.dictationLanguages, id: \.label) { lang in
                     Button {
                         chat.dictationLocale = lang.id
+                        renewAvatarControlsIfNeeded()
                     } label: {
                         if chat.dictationLocale == lang.id {
                             Label(lang.label, systemImage: "checkmark")
@@ -1107,6 +1113,12 @@ public struct VoiceChatView: View {
                     floatingStyle: isImmersive
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .simultaneousGesture(
+                    TapGesture(count: 2).onEnded {
+                        renewAvatarControlsIfNeeded()
+                    }
+                )
 
                 if let agentRuns = container.agentRuns, let activeID = chat.activeID {
                     AgentDockedBar(store: agentRuns, conversationID: activeID)
@@ -1175,23 +1187,28 @@ public struct VoiceChatView: View {
                   container.settings.avatarPresentationMode == .avatar,
                   !hasPresentedSheet
             else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
                 showAvatarControls = false
             }
         }
     }
 
-    private func revealAvatarControls(autoHideAfter seconds: Double = 4.0) {
-        withAnimation(.easeInOut(duration: 0.24)) {
+    private func revealAvatarControls(autoHideAfter seconds: Double = 5.0) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
             showAvatarControls = true
         }
         scheduleAvatarControlsAutoHide(after: seconds)
     }
 
+    private func renewAvatarControlsIfNeeded() {
+        guard container.settings.avatarPresentationMode == .avatar else { return }
+        revealAvatarControls()
+    }
+
     private func hideAvatarControls() {
         avatarControlsHideTask?.cancel()
         avatarControlsHideTask = nil
-        withAnimation(.easeInOut(duration: 0.24)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
             showAvatarControls = false
         }
     }

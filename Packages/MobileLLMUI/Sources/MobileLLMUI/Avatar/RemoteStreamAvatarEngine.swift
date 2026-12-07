@@ -857,6 +857,35 @@ public final class RemoteStreamAvatarClient {
     @ObservationIgnored private var idleResetTask: Task<Void, Never>?
     @ObservationIgnored private var connectionGeneration: UInt64 = 0
     @ObservationIgnored private var reconnectAttempt: Int = 0
+    @ObservationIgnored private var reconnectExhausted: Bool = false
+
+    enum SyncConnectionAction: Equatable {
+        case connectNewEndpoint
+        case waitForScheduledReconnect
+        case stayDisconnected
+        case continueActiveConnection
+    }
+
+    nonisolated static func resolveSyncAction(
+        endpointChanged: Bool,
+        hasActiveTask: Bool,
+        hasScheduledReconnect: Bool,
+        reconnectExhausted: Bool
+    ) -> SyncConnectionAction {
+        if endpointChanged {
+            return .connectNewEndpoint
+        }
+        if hasActiveTask {
+            return .continueActiveConnection
+        }
+        if hasScheduledReconnect {
+            return .waitForScheduledReconnect
+        }
+        if reconnectExhausted {
+            return .stayDisconnected
+        }
+        return .connectNewEndpoint
+    }
 
     @ObservationIgnored private var configuredEndpointKey: String?
     @ObservationIgnored private var lastSentVoiceState: VoiceChatState?
@@ -1043,12 +1072,20 @@ public final class RemoteStreamAvatarClient {
         let portraitMarker = ctx.portraitURL?.path ?? ""
         let endpointKey = "\(wsURL.absoluteString)|\(resolvedModel)|\(ctx.apiKey)|\(portraitMarker)"
 
-        if configuredEndpointKey != endpointKey || activeTask == nil {
-            if configuredEndpointKey != endpointKey {
+        let endpointChanged = configuredEndpointKey != endpointKey
+        switch Self.resolveSyncAction(
+            endpointChanged: endpointChanged,
+            hasActiveTask: activeTask != nil,
+            hasScheduledReconnect: reconnectTask != nil,
+            reconnectExhausted: reconnectExhausted
+        ) {
+        case .connectNewEndpoint:
+            if endpointChanged {
                 clearLiveFrameImmediately()
             }
             configuredEndpointKey = endpointKey
             reconnectAttempt = 0
+            reconnectExhausted = false
             connect(
                 wsURL: wsURL,
                 modelID: resolvedModel,
@@ -1057,6 +1094,13 @@ public final class RemoteStreamAvatarClient {
                 voiceState: ctx.voiceState
             )
             return
+        case .waitForScheduledReconnect:
+            lastSentVoiceState = ctx.voiceState
+            return
+        case .stayDisconnected:
+            return
+        case .continueActiveConnection:
+            break
         }
 
         if ctx.voiceState == .speaking {
@@ -1124,6 +1168,8 @@ public final class RemoteStreamAvatarClient {
         idleResetTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconnectAttempt = 0
+        reconnectExhausted = false
         receiveTask?.cancel()
         receiveTask = nil
         activeTask = nil
@@ -1150,6 +1196,7 @@ public final class RemoteStreamAvatarClient {
         let generation = connectionGeneration
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconnectExhausted = false
         receiveTask?.cancel()
         receiveTask = nil
 
@@ -1200,6 +1247,7 @@ public final class RemoteStreamAvatarClient {
                 let message = try await task.receive()
                 guard connectionGeneration == generation else { return }
                 reconnectAttempt = 0
+                reconnectExhausted = false
                 switch message {
                 case .data(let frameBytes):
                     if let clipPacket = RemoteAvatarProtocol.decodeClipFramePacket(frameBytes) {
@@ -1232,6 +1280,7 @@ public final class RemoteStreamAvatarClient {
                 if closeCode == URLSessionWebSocketTask.CloseCode(rawValue: 4401)
                     || closeCode == URLSessionWebSocketTask.CloseCode(rawValue: 4403)
                 {
+                    reconnectExhausted = true
                     connectionState = .error("远端数字人鉴权失败，请检查 Bearer Token。")
                     return
                 }
@@ -1287,7 +1336,11 @@ public final class RemoteStreamAvatarClient {
         apiKey: String,
         fps: Int
     ) {
-        guard reconnectAttempt < 3 else { return }
+        guard reconnectAttempt < 3 else {
+            reconnectTask = nil
+            reconnectExhausted = true
+            return
+        }
         reconnectAttempt += 1
         let delaySeconds = UInt64(1 << (reconnectAttempt - 1))
 
@@ -1295,6 +1348,7 @@ public final class RemoteStreamAvatarClient {
         reconnectTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delaySeconds))
             guard !Task.isCancelled, let self, self.connectionGeneration == generation else { return }
+            self.reconnectTask = nil
             self.connect(
                 wsURL: wsURL,
                 modelID: modelID,
@@ -1480,6 +1534,11 @@ private struct RemoteAvatarStageView: View {
     let context: AvatarStageRenderContext
     let fallbackAPIKeyProvider: @MainActor () -> String
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visibleErrorBanner: String?
+    @State private var lastShownErrorReason: String?
+    @State private var errorBannerHideTask: Task<Void, Never>?
+
     private var hasVisualPortrait: Bool {
         client.fallbackPortrait != nil || context.idleVideoURL != nil || client.currentFrame != nil
     }
@@ -1572,7 +1631,7 @@ private struct RemoteAvatarStageView: View {
                 .padding(.top, context.topSafeAreaInset)
             }
 
-            if case .error(let reason) = client.connectionState, hasVisualPortrait {
+            if let reason = visibleErrorBanner, hasVisualPortrait {
                 VStack {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -1589,6 +1648,8 @@ private struct RemoteAvatarStageView: View {
                     .padding(.top, context.topSafeAreaInset + Theme.Space.sm)
                     Spacer()
                 }
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1598,10 +1659,23 @@ private struct RemoteAvatarStageView: View {
         }
         .onAppear {
             syncClient()
+            syncErrorBanner(for: client.connectionState)
         }
-        .onChange(of: context.remoteBaseURL) { _, _ in syncClient() }
-        .onChange(of: context.remoteModelID) { _, _ in syncClient() }
-        .onChange(of: context.remoteCredentialRevision) { _, _ in syncClient() }
+        .onChange(of: client.connectionState) { _, newState in
+            syncErrorBanner(for: newState)
+        }
+        .onChange(of: context.remoteBaseURL) { _, _ in
+            lastShownErrorReason = nil
+            syncClient()
+        }
+        .onChange(of: context.remoteModelID) { _, _ in
+            lastShownErrorReason = nil
+            syncClient()
+        }
+        .onChange(of: context.remoteCredentialRevision) { _, _ in
+            lastShownErrorReason = nil
+            syncClient()
+        }
         .onChange(of: context.portraitURL) { _, _ in syncClient() }
         .onChange(of: context.idleVideoURL) { _, _ in syncClient() }
         .onChange(of: context.voiceState) { _, _ in syncClient() }
@@ -1615,7 +1689,39 @@ private struct RemoteAvatarStageView: View {
             }
         }
         .onDisappear {
+            errorBannerHideTask?.cancel()
+            errorBannerHideTask = nil
+            visibleErrorBanner = nil
+            lastShownErrorReason = nil
             client.disconnect(clearFrame: true, state: .idle)
+        }
+    }
+
+    private func syncErrorBanner(for state: RemoteStreamAvatarClient.ConnectionState) {
+        switch state {
+        case .idle, .connected:
+            errorBannerHideTask?.cancel()
+            errorBannerHideTask = nil
+            lastShownErrorReason = nil
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                visibleErrorBanner = nil
+            }
+        case .connecting:
+            break
+        case .error(let reason):
+            guard lastShownErrorReason != reason else { return }
+            lastShownErrorReason = reason
+            errorBannerHideTask?.cancel()
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                visibleErrorBanner = reason
+            }
+            errorBannerHideTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(4.5))
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                    visibleErrorBanner = nil
+                }
+            }
         }
     }
 

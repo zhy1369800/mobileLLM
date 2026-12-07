@@ -292,4 +292,46 @@ final class RemoteStreamAvatarTests: XCTestCase {
         // 0.10s lead compensation advances lookup by 1 frame at 10 fps (1.35 + 0.10 = 1.45s -> idx 14).
         XCTAssertEqual(store.frameSelection(for: "clip_long", elapsedSeconds: 1.35, leadSeconds: 0.10)?.index, 14)
     }
+
+    func testSyncConnectionActionPreventsReconnectStormAfterExhaustion() {
+        XCTAssertEqual(
+            RemoteStreamAvatarClient.resolveSyncAction(
+                endpointChanged: true,
+                hasActiveTask: true,
+                hasScheduledReconnect: true,
+                reconnectExhausted: true
+            ),
+            .connectNewEndpoint
+        )
+
+        XCTAssertEqual(
+            RemoteStreamAvatarClient.resolveSyncAction(
+                endpointChanged: false,
+                hasActiveTask: true,
+                hasScheduledReconnect: false,
+                reconnectExhausted: false
+            ),
+            .continueActiveConnection
+        )
+
+        XCTAssertEqual(
+            RemoteStreamAvatarClient.resolveSyncAction(
+                endpointChanged: false,
+                hasActiveTask: false,
+                hasScheduledReconnect: true,
+                reconnectExhausted: false
+            ),
+            .waitForScheduledReconnect
+        )
+
+        XCTAssertEqual(
+            RemoteStreamAvatarClient.resolveSyncAction(
+                endpointChanged: false,
+                hasActiveTask: false,
+                hasScheduledReconnect: false,
+                reconnectExhausted: true
+            ),
+            .stayDisconnected
+        )
+    }
 }
