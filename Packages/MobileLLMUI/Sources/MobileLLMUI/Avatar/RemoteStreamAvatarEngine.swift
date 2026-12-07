@@ -866,6 +866,7 @@ public final class RemoteStreamAvatarClient {
     @ObservationIgnored private var portraitLoadTask: Task<Void, Never>?
     @ObservationIgnored private var portraitLoadGeneration: UInt64 = 0
     @ObservationIgnored private var pendingSyncContext: PendingSyncContext?
+    @ObservationIgnored private var hasIdleVideoLayer: Bool = false
 
     private struct PendingSyncContext {
         let baseURL: String
@@ -960,8 +961,10 @@ public final class RemoteStreamAvatarClient {
         voiceState: VoiceChatState,
         preferredFPS: Int,
         isPaused: Bool,
-        expression: AvatarExpressionRequest?
+        expression: AvatarExpressionRequest?,
+        hasIdleVideo: Bool = false
     ) {
+        hasIdleVideoLayer = hasIdleVideo
         let ctx = PendingSyncContext(
             baseURL: baseURL,
             modelID: modelID,
@@ -1098,7 +1101,8 @@ public final class RemoteStreamAvatarClient {
                 try? await Task.sleep(for: .milliseconds(delayMilliseconds))
             }
             guard !Task.isCancelled, let self else { return }
-            guard self.lastSentVoiceState != .speaking, self.fallbackPortrait != nil else { return }
+            guard self.lastSentVoiceState != .speaking,
+                  (self.fallbackPortrait != nil || self.hasIdleVideoLayer) else { return }
             withAnimation(.easeInOut(duration: 0.42)) {
                 self.liveFrameOpacity = 0.0
             }
@@ -1598,6 +1602,7 @@ private struct RemoteAvatarStageView: View {
         .onChange(of: context.remoteModelID) { _, _ in syncClient() }
         .onChange(of: context.remoteCredentialRevision) { _, _ in syncClient() }
         .onChange(of: context.portraitURL) { _, _ in syncClient() }
+        .onChange(of: context.idleVideoURL) { _, _ in syncClient() }
         .onChange(of: context.voiceState) { _, _ in syncClient() }
         .onChange(of: context.isPaused) { _, _ in syncClient() }
         .onChange(of: context.preferredFPS) { _, _ in syncClient() }
@@ -1622,7 +1627,8 @@ private struct RemoteAvatarStageView: View {
             voiceState: context.voiceState,
             preferredFPS: context.preferredFPS,
             isPaused: context.isPaused,
-            expression: context.expressionProvider()
+            expression: context.expressionProvider(),
+            hasIdleVideo: context.idleVideoURL != nil
         )
     }
 }

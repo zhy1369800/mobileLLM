@@ -152,7 +152,7 @@ struct VoiceAvatarStageView: View {
             modelURL: controller.activeModelURL,
             portraitURL: controller.activePortraitURL,
             idleVideoURL: controller.activeIdleVideoURL,
-            isIdleVideoPlaybackAllowed: isVisible && isSceneActive && activeThinkingClipURL == nil,
+            isIdleVideoPlaybackAllowed: isVisible && isSceneActive && activeThinkingClipURL == nil && !shouldConserveIdleVideoPower,
             voiceState: session.state,
             isPaused: isStagePaused,
             preferredFPS: adaptivePreferredFPS(
@@ -175,6 +175,13 @@ struct VoiceAvatarStageView: View {
             onTap: onTapStage
         )
         return controller.activeEngine.makeStageView(context: context)
+    }
+
+    private var shouldConserveIdleVideoPower: Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled
+            || info.thermalState == .serious
+            || info.thermalState == .critical
     }
 
     private func adaptivePreferredFPS(voiceState: VoiceChatState, hasActiveExpression: Bool) -> Int {

@@ -267,6 +267,7 @@ private final class LoopingPlayerHostView: NSView {
         self.preferredAspectRatio = preferredAspectRatio
         if changed {
             needsLayout = true
+            applyPlayerLayerFrame(bounds: bounds, isFlipped: isFlipped)
         }
     }
 
@@ -274,6 +275,12 @@ private final class LoopingPlayerHostView: NSView {
         guard videoAspectRatio != ratio else { return }
         videoAspectRatio = ratio
         needsLayout = true
+        applyPlayerLayerFrame(bounds: bounds, isFlipped: isFlipped)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyPlayerLayerFrame(bounds: bounds, isFlipped: isFlipped)
     }
 
     override func layout() {
