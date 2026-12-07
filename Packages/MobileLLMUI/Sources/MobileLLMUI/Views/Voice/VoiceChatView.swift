@@ -1113,6 +1113,12 @@ public struct VoiceChatView: View {
                     floatingStyle: isImmersive
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .simultaneousGesture(
+                    TapGesture(count: 2).onEnded {
+                        renewAvatarControlsIfNeeded()
+                    }
+                )
 
                 if let agentRuns = container.agentRuns, let activeID = chat.activeID {
                     AgentDockedBar(store: agentRuns, conversationID: activeID)
