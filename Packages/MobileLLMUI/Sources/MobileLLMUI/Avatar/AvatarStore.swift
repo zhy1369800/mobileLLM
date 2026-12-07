@@ -29,6 +29,7 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
     public var preferredSkillID: UUID?
     public let createdAt: Date
     public var portraitFilename: String?
+    public var idleVideoFilename: String?
 
     public init(
         id: String = "avatar:" + UUID().uuidString,
@@ -40,7 +41,8 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
         preferredVoiceID: String? = nil,
         preferredSkillID: UUID? = nil,
         createdAt: Date = Date(),
-        portraitFilename: String? = nil
+        portraitFilename: String? = nil,
+        idleVideoFilename: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -52,6 +54,7 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
         self.preferredSkillID = preferredSkillID
         self.createdAt = createdAt
         self.portraitFilename = portraitFilename
+        self.idleVideoFilename = idleVideoFilename
     }
 
     public var hasCustom3DModel: Bool {
@@ -67,6 +70,11 @@ public struct AvatarProfile: Identifiable, Codable, Hashable, Sendable {
     public var hasPortraitImage: Bool {
         guard let portraitFilename else { return false }
         return !portraitFilename.isEmpty
+    }
+
+    public var hasIdleVideo: Bool {
+        guard let idleVideoFilename else { return false }
+        return !idleVideoFilename.isEmpty
     }
 }
 
@@ -157,6 +165,14 @@ public final class AvatarStore {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    public func idleVideoURL(for profile: AvatarProfile) -> URL? {
+        guard let filename = profile.idleVideoFilename, !filename.isEmpty else {
+            return nil
+        }
+        let url = directory.appending(component: filename)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     @discardableResult
     public func addProfile(
         name: String,
@@ -165,7 +181,8 @@ public final class AvatarStore {
         thinkingVideoSourceURL: URL? = nil,
         preferredVoiceID: String? = nil,
         preferredSkillID: UUID? = nil,
-        portraitSourceURL: URL? = nil
+        portraitSourceURL: URL? = nil,
+        idleVideoSourceURL: URL? = nil
     ) throws -> AvatarProfile {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { throw AvatarStoreError.emptyName }
@@ -176,9 +193,11 @@ public final class AvatarStore {
             : Self.resolvedDisplayName(explicit: modelDisplayName, sourceURL: modelSourceURL)
         var copiedVideoFilename: String?
         var copiedPortraitFilename: String?
+        var copiedIdleVideoFilename: String?
         do {
             copiedVideoFilename = try thinkingVideoSourceURL.map { try copyAsset($0, kind: .video) }
             copiedPortraitFilename = try portraitSourceURL.map { try copyAsset($0, kind: .image) }
+            copiedIdleVideoFilename = try idleVideoSourceURL.map { try copyAsset($0, kind: .video) }
             let profile = AvatarProfile(
                 name: trimmedName,
                 isBuiltin: false,
@@ -187,7 +206,8 @@ public final class AvatarStore {
                 thinkingVideoFilename: copiedVideoFilename,
                 preferredVoiceID: preferredVoiceID,
                 preferredSkillID: preferredSkillID,
-                portraitFilename: copiedPortraitFilename
+                portraitFilename: copiedPortraitFilename,
+                idleVideoFilename: copiedIdleVideoFilename
             )
             // Keep built-in default pinned first; insert custom profiles right after it.
             let insertIndex = profiles.first?.isBuiltin == true ? 1 : 0
@@ -208,6 +228,9 @@ public final class AvatarStore {
             }
             if let copiedPortraitFilename {
                 try? FileManager.default.removeItem(at: directory.appending(component: copiedPortraitFilename))
+            }
+            if let copiedIdleVideoFilename {
+                try? FileManager.default.removeItem(at: directory.appending(component: copiedIdleVideoFilename))
             }
             throw error
         }
@@ -276,61 +299,62 @@ public final class AvatarStore {
     }
 
     public func attachThinkingVideo(profileID: String, sourceURL: URL) throws {
-        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else {
-            throw AvatarStoreError.profileNotFound
-        }
-        let newFilename = try copyAsset(sourceURL, kind: .video)
-        let oldFilename = profiles[idx].thinkingVideoFilename
-        profiles[idx].thinkingVideoFilename = newFilename
-        do {
-            try saveManifest()
-            if let oldFilename, oldFilename != newFilename {
-                try? FileManager.default.removeItem(at: directory.appending(component: oldFilename))
-            }
-        } catch {
-            profiles[idx].thinkingVideoFilename = oldFilename
-            try? FileManager.default.removeItem(at: directory.appending(component: newFilename))
-            throw error
-        }
+        try attachAsset(profileID: profileID, sourceURL: sourceURL, kind: .video, keyPath: \.thinkingVideoFilename)
     }
 
     public func removeThinkingVideo(profileID: String) throws {
-        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else {
-            throw AvatarStoreError.profileNotFound
-        }
-        let oldFilename = profiles[idx].thinkingVideoFilename
-        profiles[idx].thinkingVideoFilename = nil
-        try saveManifest()
-        if let oldFilename {
-            try? FileManager.default.removeItem(at: directory.appending(component: oldFilename))
-        }
+        try removeAsset(profileID: profileID, keyPath: \.thinkingVideoFilename)
     }
 
     public func attachPortraitImage(profileID: String, sourceURL: URL) throws {
+        try attachAsset(profileID: profileID, sourceURL: sourceURL, kind: .image, keyPath: \.portraitFilename)
+    }
+
+    public func removePortraitImage(profileID: String) throws {
+        try removeAsset(profileID: profileID, keyPath: \.portraitFilename)
+    }
+
+    public func attachIdleVideo(profileID: String, sourceURL: URL) throws {
+        try attachAsset(profileID: profileID, sourceURL: sourceURL, kind: .video, keyPath: \.idleVideoFilename)
+    }
+
+    public func removeIdleVideo(profileID: String) throws {
+        try removeAsset(profileID: profileID, keyPath: \.idleVideoFilename)
+    }
+
+    private func attachAsset(
+        profileID: String,
+        sourceURL: URL,
+        kind: ImportedAssetKind,
+        keyPath: WritableKeyPath<AvatarProfile, String?>
+    ) throws {
         guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else {
             throw AvatarStoreError.profileNotFound
         }
-        let newFilename = try copyAsset(sourceURL, kind: .image)
-        let oldFilename = profiles[idx].portraitFilename
-        profiles[idx].portraitFilename = newFilename
+        let newFilename = try copyAsset(sourceURL, kind: kind)
+        let oldFilename = profiles[idx][keyPath: keyPath]
+        profiles[idx][keyPath: keyPath] = newFilename
         do {
             try saveManifest()
             if let oldFilename, oldFilename != newFilename {
                 try? FileManager.default.removeItem(at: directory.appending(component: oldFilename))
             }
         } catch {
-            profiles[idx].portraitFilename = oldFilename
+            profiles[idx][keyPath: keyPath] = oldFilename
             try? FileManager.default.removeItem(at: directory.appending(component: newFilename))
             throw error
         }
     }
 
-    public func removePortraitImage(profileID: String) throws {
+    private func removeAsset(
+        profileID: String,
+        keyPath: WritableKeyPath<AvatarProfile, String?>
+    ) throws {
         guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else {
             throw AvatarStoreError.profileNotFound
         }
-        let oldFilename = profiles[idx].portraitFilename
-        profiles[idx].portraitFilename = nil
+        let oldFilename = profiles[idx][keyPath: keyPath]
+        profiles[idx][keyPath: keyPath] = nil
         try saveManifest()
         if let oldFilename {
             try? FileManager.default.removeItem(at: directory.appending(component: oldFilename))
@@ -353,6 +377,9 @@ public final class AvatarStore {
         }
         if let portraitFilename = removed.portraitFilename {
             try? FileManager.default.removeItem(at: directory.appending(component: portraitFilename))
+        }
+        if let idleVideoFilename = removed.idleVideoFilename {
+            try? FileManager.default.removeItem(at: directory.appending(component: idleVideoFilename))
         }
         try saveManifest()
         onProfileDeleted?(id)
@@ -495,6 +522,10 @@ public final class AvatarStore {
             if let portraitFilename = profile.portraitFilename,
                !fm.fileExists(atPath: directory.appending(component: portraitFilename).path) {
                 profile.portraitFilename = nil
+            }
+            if let idleVideoFilename = profile.idleVideoFilename,
+               !fm.fileExists(atPath: directory.appending(component: idleVideoFilename).path) {
+                profile.idleVideoFilename = nil
             }
             normalized.append(profile)
         }

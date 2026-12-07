@@ -18,6 +18,8 @@ struct AvatarManageSheet: View {
     @State private var stagedVideoDisplayName: String?
     @State private var stagedPortraitURL: URL?
     @State private var stagedPortraitDisplayName: String?
+    @State private var stagedIdleVideoURL: URL?
+    @State private var stagedIdleVideoDisplayName: String?
     @State private var selectedVoiceID: String = ""
     @State private var selectedSkillID: UUID?
 
@@ -40,9 +42,11 @@ struct AvatarManageSheet: View {
         case newModel
         case newThinkingVideo
         case newPortrait
+        case newIdleVideo
         case existingModel(String)
         case existingThinkingVideo(String)
         case existingPortrait(String)
+        case existingIdleVideo(String)
     }
 
     private var settings: AppSettings { container.settings }
@@ -135,6 +139,7 @@ struct AvatarManageSheet: View {
             cleanupStagedModel()
             cleanupStagedVideo()
             cleanupStagedPortrait()
+            cleanupStagedIdleVideo()
         }
     }
 
@@ -430,8 +435,8 @@ struct AvatarManageSheet: View {
 
             Divider().background(Theme.hairline)
 
-            HStack(spacing: Theme.Space.sm) {
-                if is3DEngine {
+            if is3DEngine {
+                HStack(spacing: Theme.Space.sm) {
                     Button {
                         activeImporterTarget = .existingModel(profile.id)
                         importerTypes = Self.modelContentTypes
@@ -462,70 +467,79 @@ struct AvatarManageSheet: View {
                     }
 
                     Spacer()
+
+                    thinkingVideoControls(for: profile)
                 }
-
-                Button {
-                    activeImporterTarget = .existingThinkingVideo(profile.id)
-                    importerTypes = Self.videoContentTypes
-                    showFileImporter = true
-                } label: {
-                    Label(
-                        profile.hasThinkingVideo ? "替换思考视频" : "思考情境视频",
-                        systemImage: "film"
-                    )
-                    .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .disabled(isImportingFile)
-
-                if profile.hasThinkingVideo {
-                    Button {
-                        do {
-                            try store.removeThinkingVideo(profileID: profile.id)
-                        } catch {
-                            statusError = error.localizedDescription
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("移除思考视频")
-                }
-
-                if !is3DEngine {
-                    Button {
-                        activeImporterTarget = .existingPortrait(profile.id)
-                        importerTypes = Self.imageContentTypes
-                        showFileImporter = true
-                    } label: {
-                        Label(
-                            profile.hasPortraitImage ? "替换人像底图" : "导入人像底图",
-                            systemImage: "photo"
-                        )
-                        .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isImportingFile)
-
-                    if profile.hasPortraitImage {
+            } else {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    HStack(spacing: Theme.Space.sm) {
                         Button {
-                            do {
-                                try store.removePortraitImage(profileID: profile.id)
-                            } catch {
-                                statusError = error.localizedDescription
-                            }
+                            activeImporterTarget = .existingPortrait(profile.id)
+                            importerTypes = Self.imageContentTypes
+                            showFileImporter = true
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(Theme.textTertiary)
+                            Label(
+                                profile.hasPortraitImage ? "替换人像底图" : "导入人像底图",
+                                systemImage: "photo"
+                            )
+                            .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("移除人像底图")
+                        .buttonStyle(.bordered)
+                        .disabled(isImportingFile)
+
+                        if profile.hasPortraitImage {
+                            Button {
+                                do {
+                                    try store.removePortraitImage(profileID: profile.id)
+                                } catch {
+                                    statusError = error.localizedDescription
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除人像底图")
+                        }
+
+                        Button {
+                            activeImporterTarget = .existingIdleVideo(profile.id)
+                            importerTypes = Self.videoContentTypes
+                            showFileImporter = true
+                        } label: {
+                            Label(
+                                profile.hasIdleVideo ? "替换待机视频" : "待机呼吸视频",
+                                systemImage: "play.circle"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isImportingFile)
+
+                        if profile.hasIdleVideo {
+                            Button {
+                                do {
+                                    try store.removeIdleVideo(profileID: profile.id)
+                                } catch {
+                                    statusError = error.localizedDescription
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除待机呼吸视频")
+                        }
+
+                        Spacer(minLength: 0)
                     }
 
-                    Spacer()
+                    HStack(spacing: Theme.Space.sm) {
+                        thinkingVideoControls(for: profile)
+                        Spacer(minLength: 0)
+                    }
                 }
             }
         }
@@ -548,10 +562,46 @@ struct AvatarManageSheet: View {
         } else {
             parts.append(profile.hasPortraitImage ? "已导入 AI 人像底图" : "使用服务端默认形象")
         }
+        if !is3DEngine && profile.hasIdleVideo {
+            parts.append("含待机呼吸视频")
+        }
         if profile.hasThinkingVideo {
             parts.append("含思考情境视频")
         }
         return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func thinkingVideoControls(for profile: AvatarProfile) -> some View {
+        Button {
+            activeImporterTarget = .existingThinkingVideo(profile.id)
+            importerTypes = Self.videoContentTypes
+            showFileImporter = true
+        } label: {
+            Label(
+                profile.hasThinkingVideo ? "替换思考视频" : "思考情境视频",
+                systemImage: "film"
+            )
+            .font(.caption.weight(.medium))
+        }
+        .buttonStyle(.bordered)
+        .disabled(isImportingFile)
+
+        if profile.hasThinkingVideo {
+            Button {
+                do {
+                    try store.removeThinkingVideo(profileID: profile.id)
+                } catch {
+                    statusError = error.localizedDescription
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除思考视频")
+        }
     }
 
     @ViewBuilder
@@ -678,6 +728,31 @@ struct AvatarManageSheet: View {
                                 .buttonStyle(.plain)
                             }
                         }
+
+                        HStack(spacing: Theme.Space.sm) {
+                            Button {
+                                activeImporterTarget = .newIdleVideo
+                                importerTypes = Self.videoContentTypes
+                                showFileImporter = true
+                            } label: {
+                                Label(
+                                    stagedIdleVideoDisplayName ?? "选择待机呼吸视频（可选 5s 循环 .mp4）",
+                                    systemImage: "play.circle"
+                                )
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isImportingFile)
+
+                            if stagedIdleVideoURL != nil {
+                                Button { cleanupStagedIdleVideo() } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(Theme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
 
                     HStack(spacing: Theme.Space.sm) {
@@ -773,13 +848,15 @@ struct AvatarManageSheet: View {
                 thinkingVideoSourceURL: stagedVideoURL,
                 preferredVoiceID: selectedVoiceID.isEmpty ? nil : selectedVoiceID,
                 preferredSkillID: selectedSkillID,
-                portraitSourceURL: stagedPortraitURL
+                portraitSourceURL: stagedPortraitURL,
+                idleVideoSourceURL: is3DEngine ? nil : stagedIdleVideoURL
             )
             controller.selectProfile(profile.id, chat: container.chat)
             draftName = ""
             cleanupStagedModel()
             cleanupStagedVideo()
             cleanupStagedPortrait()
+            cleanupStagedIdleVideo()
             selectedVoiceID = ""
             selectedSkillID = nil
             withAnimation(Motion.select) {
@@ -839,6 +916,14 @@ struct AvatarManageSheet: View {
         stagedPortraitDisplayName = nil
     }
 
+    private func cleanupStagedIdleVideo() {
+        if let url = stagedIdleVideoURL {
+            try? FileManager.default.removeItem(at: url)
+            stagedIdleVideoURL = nil
+        }
+        stagedIdleVideoDisplayName = nil
+    }
+
     private func handleFileImport(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, let url = urls.first else {
             if case .failure(let error) = result {
@@ -852,7 +937,7 @@ struct AvatarManageSheet: View {
         switch target {
         case .newModel, .existingModel:
             kind = .model
-        case .newThinkingVideo, .existingThinkingVideo:
+        case .newThinkingVideo, .existingThinkingVideo, .newIdleVideo, .existingIdleVideo:
             kind = .video
         case .newPortrait, .existingPortrait:
             kind = .image
@@ -888,6 +973,10 @@ struct AvatarManageSheet: View {
                     cleanupStagedPortrait()
                     stagedPortraitURL = stagedURL
                     stagedPortraitDisplayName = originalName
+                case .newIdleVideo:
+                    cleanupStagedIdleVideo()
+                    stagedIdleVideoURL = stagedURL
+                    stagedIdleVideoDisplayName = originalName
                 case .existingModel(let id):
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
                     try store.attachModel(profileID: id, sourceURL: stagedURL, displayName: originalName)
@@ -897,6 +986,9 @@ struct AvatarManageSheet: View {
                 case .existingPortrait(let id):
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
                     try store.attachPortraitImage(profileID: id, sourceURL: stagedURL)
+                case .existingIdleVideo(let id):
+                    defer { try? FileManager.default.removeItem(at: stagedURL) }
+                    try store.attachIdleVideo(profileID: id, sourceURL: stagedURL)
                 }
             } catch is CancellationError {
                 return

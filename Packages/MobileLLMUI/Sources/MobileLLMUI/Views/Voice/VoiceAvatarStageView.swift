@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import AppUI
-import AVFoundation
 import SwiftUI
-
-#if os(iOS)
-import UIKit
-#elseif os(macOS)
-import AppKit
-#endif
 
 /// Upper-half digital human stage inspired by companion video-call layouts:
 /// hosts any pluggable `AvatarEngine` (`builtin3D`, future `localLipSync`, or `remoteStream`),
@@ -53,9 +46,10 @@ struct VoiceAvatarStageView: View {
 
             // Optional thinking/working loop clip (e.g. typing on laptop while running tools)
             if let videoURL = controller.activeThinkingVideoURL {
-                ThinkingContextVideoView(
+                LoopingMutedVideoView(
                     url: videoURL,
-                    isPlaying: activeThinkingClipURL != nil && isVisible && isSceneActive
+                    isPlaying: activeThinkingClipURL != nil && isVisible && isSceneActive,
+                    alignment: .center
                 )
                 .opacity(activeThinkingClipURL != nil ? 1 : 0)
                 .allowsHitTesting(false)
@@ -157,6 +151,8 @@ struct VoiceAvatarStageView: View {
             profile: controller.activeProfile,
             modelURL: controller.activeModelURL,
             portraitURL: controller.activePortraitURL,
+            idleVideoURL: controller.activeIdleVideoURL,
+            isIdleVideoPlaybackAllowed: isVisible && isSceneActive && activeThinkingClipURL == nil,
             voiceState: session.state,
             isPaused: isStagePaused,
             preferredFPS: adaptivePreferredFPS(
@@ -358,124 +354,3 @@ private struct VoiceAvatarStatusCapsuleView: View {
         }
     }
 }
-
-// MARK: - Looping Muted Context Video Player
-
-private struct ThinkingContextVideoView: View {
-    let url: URL
-    let isPlaying: Bool
-
-    var body: some View {
-        ThinkingPlayerRepresentable(url: url, isPlaying: isPlaying)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-@MainActor
-private final class ThinkingPlayerCoordinator {
-    private var queuePlayer: AVQueuePlayer?
-    private var looper: AVPlayerLooper?
-    private var loadedURL: URL?
-
-    func configure(layer: AVPlayerLayer, url: URL, isPlaying: Bool) {
-        if loadedURL != url || queuePlayer == nil {
-            looper?.disableLooping()
-            looper = nil
-            queuePlayer?.pause()
-            queuePlayer?.removeAllItems()
-
-            let item = AVPlayerItem(url: url)
-            let player = AVQueuePlayer()
-            player.isMuted = true
-            player.actionAtItemEnd = .none
-            let playerLooper = AVPlayerLooper(player: player, templateItem: item)
-            layer.player = player
-
-            self.queuePlayer = player
-            self.looper = playerLooper
-            self.loadedURL = url
-        }
-        if isPlaying {
-            queuePlayer?.play()
-        } else {
-            queuePlayer?.pause()
-        }
-    }
-
-    func tearDown(layer: AVPlayerLayer) {
-        looper?.disableLooping()
-        looper = nil
-        queuePlayer?.pause()
-        queuePlayer?.removeAllItems()
-        queuePlayer = nil
-        loadedURL = nil
-        layer.player = nil
-    }
-}
-
-#if os(iOS)
-private final class PlayerLayerHostView: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-}
-
-private struct ThinkingPlayerRepresentable: UIViewRepresentable {
-    let url: URL
-    let isPlaying: Bool
-
-    func makeCoordinator() -> ThinkingPlayerCoordinator { ThinkingPlayerCoordinator() }
-
-    func makeUIView(context: Context) -> PlayerLayerHostView {
-        let view = PlayerLayerHostView(frame: .zero)
-        view.backgroundColor = .clear
-        view.playerLayer.videoGravity = .resizeAspectFill
-        context.coordinator.configure(layer: view.playerLayer, url: url, isPlaying: isPlaying)
-        return view
-    }
-
-    func updateUIView(_ uiView: PlayerLayerHostView, context: Context) {
-        context.coordinator.configure(layer: uiView.playerLayer, url: url, isPlaying: isPlaying)
-    }
-
-    static func dismantleUIView(_ uiView: PlayerLayerHostView, coordinator: ThinkingPlayerCoordinator) {
-        coordinator.tearDown(layer: uiView.playerLayer)
-    }
-}
-#elseif os(macOS)
-private final class PlayerLayerHostView: NSView {
-    let playerLayer = AVPlayerLayer()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        playerLayer.videoGravity = .resizeAspectFill
-        layer = playerLayer
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-}
-
-private struct ThinkingPlayerRepresentable: NSViewRepresentable {
-    let url: URL
-    let isPlaying: Bool
-
-    func makeCoordinator() -> ThinkingPlayerCoordinator { ThinkingPlayerCoordinator() }
-
-    func makeNSView(context: Context) -> PlayerLayerHostView {
-        let view = PlayerLayerHostView(frame: .zero)
-        context.coordinator.configure(layer: view.playerLayer, url: url, isPlaying: isPlaying)
-        return view
-    }
-
-    func updateNSView(_ nsView: PlayerLayerHostView, context: Context) {
-        context.coordinator.configure(layer: nsView.playerLayer, url: url, isPlaying: isPlaying)
-    }
-
-    static func dismantleNSView(_ nsView: PlayerLayerHostView, coordinator: ThinkingPlayerCoordinator) {
-        coordinator.tearDown(layer: nsView.playerLayer)
-    }
-}
-#endif

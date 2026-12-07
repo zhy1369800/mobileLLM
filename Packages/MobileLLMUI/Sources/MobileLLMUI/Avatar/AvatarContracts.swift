@@ -257,6 +257,8 @@ public struct AvatarStageRenderContext {
     public let profile: AvatarProfile
     public let modelURL: URL?
     public let portraitURL: URL?
+    public let idleVideoURL: URL?
+    public let isIdleVideoPlaybackAllowed: Bool
     public let voiceState: VoiceChatState
     public let isPaused: Bool
     public let preferredFPS: Int
@@ -276,6 +278,8 @@ public struct AvatarStageRenderContext {
         profile: AvatarProfile,
         modelURL: URL?,
         portraitURL: URL? = nil,
+        idleVideoURL: URL? = nil,
+        isIdleVideoPlaybackAllowed: Bool = false,
         voiceState: VoiceChatState,
         isPaused: Bool,
         preferredFPS: Int = 60,
@@ -294,6 +298,8 @@ public struct AvatarStageRenderContext {
         self.profile = profile
         self.modelURL = modelURL
         self.portraitURL = portraitURL
+        self.idleVideoURL = idleVideoURL
+        self.isIdleVideoPlaybackAllowed = isIdleVideoPlaybackAllowed
         self.voiceState = voiceState
         self.isPaused = isPaused
         self.preferredFPS = preferredFPS

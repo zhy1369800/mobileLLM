@@ -1477,7 +1477,12 @@ private struct RemoteAvatarStageView: View {
     let fallbackAPIKeyProvider: @MainActor () -> String
 
     private var hasVisualPortrait: Bool {
-        client.fallbackPortrait != nil || client.currentFrame != nil
+        client.fallbackPortrait != nil || context.idleVideoURL != nil || client.currentFrame != nil
+    }
+
+    private var fallbackAspectRatio: CGFloat? {
+        guard let fallback = client.fallbackPortrait, fallback.height > 0 else { return nil }
+        return CGFloat(fallback.width) / CGFloat(fallback.height)
     }
 
     private var resolvedAPIKey: String {
@@ -1502,6 +1507,15 @@ private struct RemoteAvatarStageView: View {
                 ZStack {
                     if let fallback = client.fallbackPortrait {
                         stageImageLayer(fallback)
+                    }
+                    if let idleVideoURL = context.idleVideoURL {
+                        LoopingMutedVideoView(
+                            url: idleVideoURL,
+                            isPlaying: context.isIdleVideoPlaybackAllowed,
+                            alignment: .top,
+                            preferredAspectRatio: fallbackAspectRatio
+                        )
+                        .allowsHitTesting(false)
                     }
                     if let live = client.currentFrame {
                         stageImageLayer(live)

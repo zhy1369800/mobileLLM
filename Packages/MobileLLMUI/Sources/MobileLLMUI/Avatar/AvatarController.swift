@@ -88,6 +88,10 @@ public final class AvatarController {
         store.portraitURL(for: activeProfile)
     }
 
+    public var activeIdleVideoURL: URL? {
+        store.idleVideoURL(for: activeProfile)
+    }
+
     public var activeExpressionLabel: String? {
         guard let currentExpression else { return nil }
         let elapsed = ProcessInfo.processInfo.systemUptime - currentExpression.issuedAt
