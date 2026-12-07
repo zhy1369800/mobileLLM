@@ -103,29 +103,38 @@ struct VoiceAvatarStageView: View {
                     engineFallbackBadge
                 }
                 Spacer()
-                if showControls {
+                ZStack(alignment: .topTrailing) {
                     floatingControlRail
-                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
-                } else if let onToggleControls {
-                    Button {
-                        onToggleControls()
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .frame(width: 28, height: 28)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.8))
+                        .opacity(showControls ? 1 : 0)
+                        .scaleEffect(showControls ? 1 : 0.94, anchor: .topTrailing)
+                        .allowsHitTesting(showControls)
+                        .accessibilityHidden(!showControls)
+
+                    if let onToggleControls {
+                        Button {
+                            onToggleControls()
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(width: 28, height: 28)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.8))
+                                .frame(width: 48, height: 48, alignment: .center)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(showControls ? 0 : 0.62)
+                        .allowsHitTesting(!showControls)
+                        .accessibilityHidden(showControls)
+                        .accessibilityLabel("Show avatar controls")
                     }
-                    .buttonStyle(.plain)
-                    .opacity(0.62)
-                    .accessibilityLabel("Show avatar controls")
-                    .transition(.opacity)
                 }
             }
             .padding(.horizontal, Theme.Space.lg)
-            .padding(.top, showControls ? (topSafeAreaInset + Theme.Space.sm) : (max(topSafeAreaInset, 12) + 4))
+            .padding(.top, showControls ? (topSafeAreaInset + Theme.Space.sm) : max(topSafeAreaInset, 12))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .zIndex(2)
             .animation(.easeInOut(duration: 0.24), value: showControls)
 
             // Bottom-center character name & live activity capsule (isolated so speech transcripts do not re-render 3D stage)
