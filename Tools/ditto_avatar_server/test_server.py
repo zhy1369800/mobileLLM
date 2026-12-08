@@ -187,11 +187,22 @@ class DittoAvatarServerTests(unittest.TestCase):
             self.assertEqual(sdk.setup_kwargs.get("sampling_timesteps"), 8)
             self.assertEqual(sdk.run_chunks, [(6480, (3, 5, 2))] * 4)
 
-            # 1. Without new rendered frames: 1st call yields initial fallback, 2nd yields empty bytes.
-            first_fallback = await backend.render_next_frame(state, None)
+            # 1. With client portrait_image, render_next_frame skips redundant initial fallback.
+            first_with_client_portrait = await backend.render_next_frame(state, None)
+            self.assertEqual(first_with_client_portrait, b"")
+
+            # Without client portrait_image (default_source mode), 1st call yields fallback, 2nd empty.
+            default_img_path = Path(tmpdir) / "default_source.jpg"
+            Image.new("RGB", (64, 64), (100, 120, 140)).save(default_img_path, format="JPEG")
+            backend.default_source = default_img_path
+            no_client_state = SessionState(portrait_image=None)
+            await backend.prepare_session(no_client_state)
+            first_fallback = await backend.render_next_frame(no_client_state, None)
             self.assertEqual(first_fallback[:2], b"\xff\xd8")
-            second_idle = await backend.render_next_frame(state, None)
+            second_idle = await backend.render_next_frame(no_client_state, None)
             self.assertEqual(second_idle, b"")
+            await backend.close_session(no_client_state)
+            backend.default_source = None
 
             # 2. ingest_pcm with 6480 sine PCM16 samples triggers 1 more run_chunk call.
             t = np.arange(6480, dtype=np.float32) / 16000.0

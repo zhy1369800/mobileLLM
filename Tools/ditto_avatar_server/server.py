@@ -893,7 +893,7 @@ class DittoStreamBackend(AvatarRenderBackend):
         setattr(state, "_ditto_sink", sink)
         setattr(state, "_ditto_audio_buf", np.zeros((0,), dtype=np.float32))
         setattr(state, "_ditto_last_jpeg", fallback_jpeg)
-        setattr(state, "_ditto_sent_initial_fallback", False)
+        setattr(state, "_ditto_sent_initial_fallback", state.portrait_image is not None)
         setattr(state, "_ditto_fed_windows", 0)
         setattr(state, "_ditto_sent_frames", 0)
         setattr(state, "_ditto_skipped_warp_frames", 0)

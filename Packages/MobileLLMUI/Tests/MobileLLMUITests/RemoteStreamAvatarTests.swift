@@ -334,4 +334,78 @@ final class RemoteStreamAvatarTests: XCTestCase {
             .stayDisconnected
         )
     }
+
+    func testShouldDisplayUnframedLiveFrameFiltering() {
+        // Without local portrait or idle video, allow server fallback frame in any state.
+        XCTAssertTrue(
+            RemoteStreamAvatarClient.shouldDisplayUnframedLiveFrame(
+                voiceState: .listening,
+                hasLocalIdleVisual: false,
+                isWithinExpressionPreview: false
+            )
+        )
+
+        // With local idle visual, suppress idle/listening/thinking fallback snapshots unless previewing expression.
+        XCTAssertFalse(
+            RemoteStreamAvatarClient.shouldDisplayUnframedLiveFrame(
+                voiceState: .idle,
+                hasLocalIdleVisual: true,
+                isWithinExpressionPreview: false
+            )
+        )
+        XCTAssertFalse(
+            RemoteStreamAvatarClient.shouldDisplayUnframedLiveFrame(
+                voiceState: .listening,
+                hasLocalIdleVisual: true,
+                isWithinExpressionPreview: false
+            )
+        )
+        XCTAssertFalse(
+            RemoteStreamAvatarClient.shouldDisplayUnframedLiveFrame(
+                voiceState: .thinking,
+                hasLocalIdleVisual: true,
+                isWithinExpressionPreview: false
+            )
+        )
+        XCTAssertTrue(
+            RemoteStreamAvatarClient.shouldDisplayUnframedLiveFrame(
+                voiceState: .listening,
+                hasLocalIdleVisual: true,
+                isWithinExpressionPreview: true
+            )
+        )
+        XCTAssertTrue(
+            RemoteStreamAvatarClient.shouldDisplayUnframedLiveFrame(
+                voiceState: .speaking,
+                hasLocalIdleVisual: true,
+                isWithinExpressionPreview: false
+            )
+        )
+    }
+
+    func testClipFrameStorePopTailFramesExtractsTrailingClosingFramesAndRemovesBucket() throws {
+        let store = RemoteClipFrameStore()
+        XCTAssertTrue(store.registerIfNeeded(clipID: "clip_tail"))
+        for idx in 0..<6 {
+            store.storeFrame(
+                clipID: "clip_tail",
+                index: idx,
+                fps: 10.0,
+                image: try makeSolidCGImage(red: UInt8(idx * 20))
+            )
+        }
+
+        // Last presented frame was idx 2 -> frames 3, 4, 5 remain; maxCount: 2 yields trailing 2 frames.
+        let tail = store.popTailFrames(clipID: "clip_tail", after: 2, maxCount: 2)
+        XCTAssertEqual(tail.count, 2)
+        // Bucket is removed after popTailFrames.
+        XCTAssertNil(store.frame(for: "clip_tail", elapsedSeconds: 0.0))
+        XCTAssertTrue(store.popTailFrames(clipID: "clip_tail", after: nil).isEmpty)
+
+        // Cancelled clip yields empty tail frames.
+        XCTAssertTrue(store.registerIfNeeded(clipID: "clip_cancelled_tail"))
+        store.storeFrame(clipID: "clip_cancelled_tail", index: 0, fps: 10.0, image: try makeSolidCGImage(red: 50))
+        store.markComplete(clipID: "clip_cancelled_tail", totalFrames: 1, fps: 10.0, cancelled: true)
+        XCTAssertTrue(store.popTailFrames(clipID: "clip_cancelled_tail", after: nil).isEmpty)
+    }
 }

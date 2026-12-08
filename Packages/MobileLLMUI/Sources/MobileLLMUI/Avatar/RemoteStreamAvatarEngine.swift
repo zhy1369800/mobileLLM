@@ -672,6 +672,36 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
         }
     }
 
+    /// Pops and returns up to `maxCount` trailing frames after `frameIndex` (sorted ascending)
+    /// so playback completion can smoothly animate the server's closing-mouth tail frames.
+    public func popTailFrames(clipID: String, after frameIndex: Int?, maxCount: Int = 3) -> [CGImage] {
+        guard maxCount > 0 else {
+            remove(clipID: clipID)
+            return []
+        }
+        var waitersToResume: [CheckedContinuation<Bool, Never>] = []
+        var removedBucket: Bucket?
+        lock.lock()
+        removedBucket = buckets.removeValue(forKey: clipID)
+        if let removedBucket {
+            waitersToResume = Array(removedBucket.waiters.values)
+        }
+        clipOrder.removeAll { $0 == clipID }
+        lock.unlock()
+
+        for waiter in waitersToResume {
+            waiter.resume(returning: false)
+        }
+
+        guard let bucket = removedBucket, !bucket.isCancelled else {
+            return []
+        }
+        let cutoff = frameIndex ?? -1
+        let sortedKeys = bucket.frames.keys.filter { $0 > cutoff }.sorted()
+        guard !sortedKeys.isEmpty else { return [] }
+        return sortedKeys.suffix(maxCount).compactMap { bucket.frames[$0] }
+    }
+
     public func clearAll() {
         var waitersToResume: [CheckedContinuation<Bool, Never>] = []
         lock.lock()
@@ -692,6 +722,14 @@ private final class PresentedClipStateBox: @unchecked Sendable {
     private let lock = NSLock()
     private var clipID: String?
     private var frameIndex: Int?
+    private var token: UInt64 = 0
+
+    var currentToken: UInt64 {
+        lock.lock()
+        let current = token
+        lock.unlock()
+        return current
+    }
 
     func updateIfChanged(clipID: String, frameIndex: Int) -> Bool {
         lock.lock()
@@ -701,6 +739,7 @@ private final class PresentedClipStateBox: @unchecked Sendable {
         }
         self.clipID = clipID
         self.frameIndex = frameIndex
+        self.token &+= 1
         return true
     }
 
@@ -713,10 +752,22 @@ private final class PresentedClipStateBox: @unchecked Sendable {
         lock.unlock()
     }
 
+    func takeStateIfMatches(clipID: String) -> (frameIndex: Int?, token: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = token
+        guard self.clipID == clipID else { return (nil, current) }
+        let idx = self.frameIndex
+        self.clipID = nil
+        self.frameIndex = nil
+        return (idx, current)
+    }
+
     func reset() {
         lock.lock()
         clipID = nil
         frameIndex = nil
+        token &+= 1
         lock.unlock()
     }
 }
@@ -855,9 +906,24 @@ public final class RemoteStreamAvatarClient {
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var idleResetTask: Task<Void, Never>?
+    @ObservationIgnored private var clipTailTask: Task<Void, Never>?
+    @ObservationIgnored private var isPlayingClosingTailFrames: Bool = false
+    @ObservationIgnored private var liveFrameGeneration: UInt64 = 0
     @ObservationIgnored private var connectionGeneration: UInt64 = 0
     @ObservationIgnored private var reconnectAttempt: Int = 0
     @ObservationIgnored private var reconnectExhausted: Bool = false
+    @ObservationIgnored private var expressionPreviewDeadline: TimeInterval = 0
+
+    nonisolated static func shouldDisplayUnframedLiveFrame(
+        voiceState: VoiceChatState?,
+        hasLocalIdleVisual: Bool,
+        isWithinExpressionPreview: Bool
+    ) -> Bool {
+        if !hasLocalIdleVisual { return true }
+        if voiceState == .speaking { return true }
+        if isWithinExpressionPreview { return true }
+        return false
+    }
 
     enum SyncConnectionAction: Equatable {
         case connectNewEndpoint
@@ -929,6 +995,9 @@ public final class RemoteStreamAvatarClient {
         if let json = Self.encodeJSONString(.interrupt()) {
             transport.sendText(json)
         }
+        Task { @MainActor [weak self] in
+            self?.cancelClosingTailPlayback()
+        }
     }
 
     /// Uploads a prefetched TTS audio clip to the remote renderer ahead of playback.
@@ -976,10 +1045,14 @@ public final class RemoteStreamAvatarClient {
         }
     }
 
-    /// Releases cached frames once clip playback completes or is interrupted.
+    /// Releases cached frames once clip playback completes, animating any trailing closing-mouth frames
+    /// and fading back to the idle loop if the next sentence does not arrive promptly.
     public nonisolated func finishClip(clipID: String) {
-        clipStore.remove(clipID: clipID)
-        presentedClipStateBox.clearIfMatches(clipID: clipID)
+        let state = presentedClipStateBox.takeStateIfMatches(clipID: clipID)
+        let tailFrames = clipStore.popTailFrames(clipID: clipID, after: state.frameIndex, maxCount: 3)
+        Task { @MainActor [weak self] in
+            self?.handleClipFinished(tailFrames: tailFrames, expectedToken: state.token)
+        }
     }
 
     public func syncContext(
@@ -1121,8 +1194,12 @@ public final class RemoteStreamAvatarClient {
     }
 
     private func displayLiveFrame(_ image: CGImage) {
+        liveFrameGeneration &+= 1
         idleResetTask?.cancel()
         idleResetTask = nil
+        clipTailTask?.cancel()
+        clipTailTask = nil
+        isPlayingClosingTailFrames = false
         currentFrame = image
         if liveFrameOpacity < 1.0 {
             withAnimation(.easeOut(duration: 0.14)) {
@@ -1132,14 +1209,81 @@ public final class RemoteStreamAvatarClient {
     }
 
     private func clearLiveFrameImmediately() {
+        liveFrameGeneration &+= 1
         idleResetTask?.cancel()
         idleResetTask = nil
+        clipTailTask?.cancel()
+        clipTailTask = nil
+        isPlayingClosingTailFrames = false
         liveFrameOpacity = 0.0
         currentFrame = nil
     }
 
-    private func scheduleIdlePortraitReset(delayMilliseconds: Int = 120) {
+    private func cancelClosingTailPlayback() {
+        clipTailTask?.cancel()
+        clipTailTask = nil
+        isPlayingClosingTailFrames = false
+    }
+
+    private func handleClipFinished(tailFrames: [CGImage], expectedToken: UInt64) {
+        guard presentedClipStateBox.currentToken == expectedToken else { return }
         idleResetTask?.cancel()
+        idleResetTask = nil
+        clipTailTask?.cancel()
+        clipTailTask = nil
+        isPlayingClosingTailFrames = !tailFrames.isEmpty
+
+        let expectedGen = liveFrameGeneration
+        clipTailTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isPlayingClosingTailFrames = false
+                if self.liveFrameGeneration == expectedGen {
+                    self.clipTailTask = nil
+                }
+            }
+
+            if !tailFrames.isEmpty {
+                for frame in tailFrames {
+                    guard !Task.isCancelled,
+                          self.liveFrameGeneration == expectedGen,
+                          self.presentedClipStateBox.currentToken == expectedToken else { return }
+                    self.currentFrame = frame
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+                self.isPlayingClosingTailFrames = false
+            }
+
+            guard !Task.isCancelled,
+                  self.liveFrameGeneration == expectedGen,
+                  self.presentedClipStateBox.currentToken == expectedToken else { return }
+
+            if self.lastSentVoiceState == .speaking {
+                let tailElapsedMs = tailFrames.count * 80
+                let remainingPauseMs = max(0, 220 - tailElapsedMs)
+                if remainingPauseMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(remainingPauseMs))
+                }
+                guard !Task.isCancelled,
+                      self.liveFrameGeneration == expectedGen,
+                      self.presentedClipStateBox.currentToken == expectedToken else { return }
+            }
+
+            guard self.fallbackPortrait != nil || self.hasIdleVideoLayer else { return }
+            withAnimation(.easeInOut(duration: 0.28)) {
+                self.liveFrameOpacity = 0.0
+            }
+        }
+    }
+
+    private func scheduleIdlePortraitReset(delayMilliseconds: Int = 120) {
+        if isPlayingClosingTailFrames && delayMilliseconds > 0 {
+            return
+        }
+        idleResetTask?.cancel()
+        clipTailTask?.cancel()
+        clipTailTask = nil
+        isPlayingClosingTailFrames = false
         idleResetTask = Task { @MainActor [weak self] in
             if delayMilliseconds > 0 {
                 try? await Task.sleep(for: .milliseconds(delayMilliseconds))
@@ -1147,7 +1291,7 @@ public final class RemoteStreamAvatarClient {
             guard !Task.isCancelled, let self else { return }
             guard self.lastSentVoiceState != .speaking,
                   (self.fallbackPortrait != nil || self.hasIdleVideoLayer) else { return }
-            withAnimation(.easeInOut(duration: 0.42)) {
+            withAnimation(.easeInOut(duration: 0.28)) {
                 self.liveFrameOpacity = 0.0
             }
         }
@@ -1157,6 +1301,11 @@ public final class RemoteStreamAvatarClient {
         guard activeTask != nil, let expression else { return }
         if lastSentExpressionIssuedAt != expression.issuedAt {
             lastSentExpressionIssuedAt = expression.issuedAt
+            if expression.expression == .neutral {
+                expressionPreviewDeadline = 0
+            } else {
+                expressionPreviewDeadline = ProcessInfo.processInfo.systemUptime + max(expression.duration, 2.5) + 1.5
+            }
             sendMessage(.expression(expression))
         }
     }
@@ -1166,6 +1315,10 @@ public final class RemoteStreamAvatarClient {
         pendingSyncContext = nil
         idleResetTask?.cancel()
         idleResetTask = nil
+        clipTailTask?.cancel()
+        clipTailTask = nil
+        isPlayingClosingTailFrames = false
+        expressionPreviewDeadline = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectAttempt = 0
@@ -1260,7 +1413,11 @@ public final class RemoteStreamAvatarClient {
                                 image: decoded
                             )
                         }
-                    } else if let decoded = await Self.decodeCGImage(from: frameBytes) {
+                    } else if Self.shouldDisplayUnframedLiveFrame(
+                        voiceState: lastSentVoiceState,
+                        hasLocalIdleVisual: fallbackPortrait != nil || hasIdleVideoLayer,
+                        isWithinExpressionPreview: ProcessInfo.processInfo.systemUptime <= expressionPreviewDeadline
+                    ), let decoded = await Self.decodeCGImage(from: frameBytes) {
                         guard connectionGeneration == generation else { return }
                         displayLiveFrame(decoded)
                     }
@@ -1317,6 +1474,7 @@ public final class RemoteStreamAvatarClient {
                 )
             }
         case "idle_reset":
+            expressionPreviewDeadline = 0
             if lastSentVoiceState != .speaking {
                 scheduleIdlePortraitReset(delayMilliseconds: 0)
             }
