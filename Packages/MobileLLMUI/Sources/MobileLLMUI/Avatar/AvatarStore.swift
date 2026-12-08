@@ -96,7 +96,7 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
         case .unsupportedVideoFormat(let ext):
             return "不支持的视频格式「.\(ext)」，请导入 .mp4、.mov 或 .m4v 文件。"
         case .unsupportedImageFormat(let ext):
-            return "不支持的图片格式「.\(ext)」，请导入 .jpg、.jpeg、.png 或 .webp 文件。"
+            return "不支持的图片格式「.\(ext)」，请导入 .jpg、.jpeg、.png、.webp、.heic 或 .heif 文件。"
         case .fileTooLarge(let limitMB):
             return "所选文件超出体积限制（上限 \(limitMB) MB）。"
         case .profileNotFound:
@@ -114,7 +114,7 @@ public enum AvatarStoreError: LocalizedError, Sendable, Equatable {
 public final class AvatarStore {
     public nonisolated static let supportedModelExtensions: Set<String> = ["usdz", "scn", "usd"]
     public nonisolated static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "m4v"]
-    public nonisolated static let supportedImageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]
+    public nonisolated static let supportedImageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif"]
     public nonisolated static let maxModelBytes: Int64 = 100 * 1024 * 1024
     public nonisolated static let maxVideoBytes: Int64 = 50 * 1024 * 1024
     public nonisolated static let maxImageBytes: Int64 = 15 * 1024 * 1024

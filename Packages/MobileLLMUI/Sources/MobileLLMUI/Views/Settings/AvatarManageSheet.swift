@@ -68,6 +68,8 @@ struct AvatarManageSheet: View {
     private static let imageContentTypes: [UTType] = [
         .jpeg,
         .png,
+        .heic,
+        .heif,
         UTType(filenameExtension: "webp") ?? .image,
     ]
 

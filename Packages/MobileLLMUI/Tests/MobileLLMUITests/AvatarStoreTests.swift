@@ -172,6 +172,15 @@ final class AvatarStoreTests: XCTestCase {
         let afterRemoval = try XCTUnwrap(reloaded.profile(id: created.id))
         XCTAssertFalse(afterRemoval.hasPortraitImage)
         XCTAssertNil(reloaded.portraitURL(for: afterRemoval))
+
+        let heicPortrait = tempRoot.appending(component: "ai-girl.heic")
+        let heifPortrait = tempRoot.appending(component: "ai-girl.heif")
+        try Data("heic-stub".utf8).write(to: heicPortrait)
+        try Data("heif-stub".utf8).write(to: heifPortrait)
+        try reloaded.attachPortraitImage(profileID: created.id, sourceURL: heicPortrait)
+        XCTAssertEqual(reloaded.portraitURL(for: try XCTUnwrap(reloaded.profile(id: created.id)))?.pathExtension, "heic")
+        try reloaded.attachPortraitImage(profileID: created.id, sourceURL: heifPortrait)
+        XCTAssertEqual(reloaded.portraitURL(for: try XCTUnwrap(reloaded.profile(id: created.id)))?.pathExtension, "heif")
     }
 
     func testIdleVideoImportReloadReplacementRemovalAndLegacyDecode() throws {
