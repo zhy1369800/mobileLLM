@@ -1530,7 +1530,7 @@ public final class RemoteStreamAvatarClient {
     private nonisolated static func loadAndEncodePortrait(at url: URL) async -> (image: CGImage?, base64: String?) {
         await Task.detached(priority: .userInitiated) {
             guard let rawData = try? Data(contentsOf: url),
-                  let cgImage = decodeCGImageSync(from: rawData)
+                  let cgImage = decodeOrientedPortraitSync(from: rawData)
             else {
                 return (nil, nil)
             }
@@ -1539,6 +1539,20 @@ public final class RemoteStreamAvatarClient {
             }
             return (cgImage, rawData.base64EncodedString())
         }.value
+    }
+
+    nonisolated static func decodeOrientedPortraitSync(from data: Data, maxPixelSize: Int = 1536) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(256, maxPixelSize),
+        ]
+        if let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return oriented
+        }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
     private nonisolated static func decodeCGImage(from data: Data) async -> CGImage? {

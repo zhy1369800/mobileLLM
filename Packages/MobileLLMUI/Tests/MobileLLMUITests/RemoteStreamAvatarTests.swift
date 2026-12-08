@@ -2,6 +2,8 @@
 
 import AVFoundation
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import LLMCore
 @testable import MobileLLMUI
@@ -407,5 +409,32 @@ final class RemoteStreamAvatarTests: XCTestCase {
         store.storeFrame(clipID: "clip_cancelled_tail", index: 0, fps: 10.0, image: try makeSolidCGImage(red: 50))
         store.markComplete(clipID: "clip_cancelled_tail", totalFrames: 1, fps: 10.0, cancelled: true)
         XCTAssertTrue(store.popTailFrames(clipID: "clip_cancelled_tail", after: nil).isEmpty)
+    }
+
+    func testDecodeOrientedPortraitAppliesEXIFOrientation() throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: 40,
+                height: 20,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        )
+        let rawImage = try XCTUnwrap(ctx.makeImage())
+        let data = NSMutableData()
+        let dest = try XCTUnwrap(
+            CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
+        )
+        let props: [CFString: Any] = [kCGImagePropertyOrientation: 6]
+        CGImageDestinationAddImage(dest, rawImage, props as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let decoded = try XCTUnwrap(RemoteStreamAvatarClient.decodeOrientedPortraitSync(from: data as Data))
+        XCTAssertEqual(decoded.width, 20)
+        XCTAssertEqual(decoded.height, 40)
     }
 }
