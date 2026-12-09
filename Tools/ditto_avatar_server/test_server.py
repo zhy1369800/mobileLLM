@@ -813,6 +813,80 @@ class DittoAvatarServerTests(unittest.TestCase):
             ):
                 asyncio.run(_exercise())
 
+    def test_ditto_render_clip_finishes_on_quiet_timeout_when_short_frames(self) -> None:
+        class _ShortClipFakeSDK:
+            last_instance = None
+
+            def __init__(self, cfg_pkl: str, data_root: str) -> None:
+                self.audio2motion_queue: queue.Queue = queue.Queue()
+                self.motion_stitch_queue: queue.Queue = queue.Queue()
+                self.warp_f3d_queue: queue.Queue = queue.Queue()
+                self.decode_f3d_queue: queue.Queue = queue.Queue()
+                self.worker_exception = None
+                self.chunk_counter = 0
+                _ShortClipFakeSDK.last_instance = self
+
+            def setup(self, source_path: str, output_path: str, **kwargs) -> None:
+                pass
+
+            def run_chunk(self, audio_chunk: np.ndarray, chunksize: tuple[int, int, int] = (3, 5, 2)) -> None:
+                self.chunk_counter += 1
+                # Only emit 4 frames total instead of expected_total_sink_frames (~8 frames).
+                if self.chunk_counter == 2:
+                    for _ in range(4):
+                        self.writer(np.full((64, 64, 3), 100, dtype=np.uint8), fmt="rgb")
+
+            def close(self) -> None:
+                pass
+
+        backend = DittoStreamBackend.__new__(DittoStreamBackend)
+        backend.ditto_repo = Path(".")
+        backend.cfg_pkl = Path("cfg.pkl")
+        backend.data_root = Path("data")
+        backend.default_source = None
+        backend.sampling_timesteps = 5
+        backend.overlap_v2 = 70
+        backend.render_stride = 2
+        backend.jpeg_max_size = 448
+        backend.jpeg_quality = 68
+        backend.lip_sync_lead_ms = 0
+        backend.lip_sync_lead_frames = 0
+        backend._sdk_cls = _ShortClipFakeSDK
+
+        state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
+        wav_bytes = self._make_wav_bytes(duration_sec=0.4, sample_rate=16000)
+
+        async def _exercise() -> None:
+            await backend.prepare_session(state)
+            sdk = _ShortClipFakeSDK.last_instance
+            assert sdk is not None
+            sdk.chunk_counter = 0
+            emitted: list[bytes] = []
+
+            async def _on_frame(idx: int, fps: float, jpeg_bytes: bytes) -> None:
+                emitted.append(jpeg_bytes)
+
+            t0 = time.monotonic()
+            total, _ = await backend.render_clip(
+                state=state,
+                clip_id="clip_short_quiet_exit",
+                audio_bytes=wav_bytes,
+                audio_format="wav",
+                is_cancelled=lambda: False,
+                on_frame=_on_frame,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(total, 4)
+            self.assertEqual(len(emitted), 4)
+            self.assertLess(elapsed, 2.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": tmpdir}),
+                mock.patch.object(DittoStreamBackend, "CLIP_RENDER_QUIET_TIMEOUT", 0.08),
+            ):
+                asyncio.run(_exercise())
+
     def test_ditto_expression_rapid_retrigger_does_not_drop_and_finishes_quietly(self) -> None:
         class _FakeConditionHandler:
             def __init__(self) -> None:
@@ -921,6 +995,80 @@ class DittoAvatarServerTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"TMPDIR": tmpdir}),
                 mock.patch.object(DittoStreamBackend, "EXPRESSION_PREVIEW_HOLD_SECONDS", 0.01),
                 mock.patch.object(DittoStreamBackend, "EXPRESSION_PREVIEW_QUIET_TIMEOUT", 0.05),
+            ):
+                asyncio.run(_exercise())
+
+    def test_ditto_render_clip_finishes_on_quiet_timeout_when_short_frames(self) -> None:
+        class _ShortClipFakeSDK:
+            last_instance = None
+
+            def __init__(self, cfg_pkl: str, data_root: str) -> None:
+                self.audio2motion_queue: queue.Queue = queue.Queue()
+                self.motion_stitch_queue: queue.Queue = queue.Queue()
+                self.warp_f3d_queue: queue.Queue = queue.Queue()
+                self.decode_f3d_queue: queue.Queue = queue.Queue()
+                self.worker_exception = None
+                self.chunk_counter = 0
+                _ShortClipFakeSDK.last_instance = self
+
+            def setup(self, source_path: str, output_path: str, **kwargs) -> None:
+                pass
+
+            def run_chunk(self, audio_chunk: np.ndarray, chunksize: tuple[int, int, int] = (3, 5, 2)) -> None:
+                self.chunk_counter += 1
+                # Only emit 4 frames total instead of expected_total_sink_frames (~8 frames).
+                if self.chunk_counter == 2:
+                    for _ in range(4):
+                        self.writer(np.full((64, 64, 3), 100, dtype=np.uint8), fmt="rgb")
+
+            def close(self) -> None:
+                pass
+
+        backend = DittoStreamBackend.__new__(DittoStreamBackend)
+        backend.ditto_repo = Path(".")
+        backend.cfg_pkl = Path("cfg.pkl")
+        backend.data_root = Path("data")
+        backend.default_source = None
+        backend.sampling_timesteps = 5
+        backend.overlap_v2 = 70
+        backend.render_stride = 2
+        backend.jpeg_max_size = 448
+        backend.jpeg_quality = 68
+        backend.lip_sync_lead_ms = 0
+        backend.lip_sync_lead_frames = 0
+        backend._sdk_cls = _ShortClipFakeSDK
+
+        state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
+        wav_bytes = self._make_wav_bytes(duration_sec=0.4, sample_rate=16000)
+
+        async def _exercise() -> None:
+            await backend.prepare_session(state)
+            sdk = _ShortClipFakeSDK.last_instance
+            assert sdk is not None
+            sdk.chunk_counter = 0
+            emitted: list[bytes] = []
+
+            async def _on_frame(idx: int, fps: float, jpeg_bytes: bytes) -> None:
+                emitted.append(jpeg_bytes)
+
+            t0 = time.monotonic()
+            total, _ = await backend.render_clip(
+                state=state,
+                clip_id="clip_short_quiet_exit",
+                audio_bytes=wav_bytes,
+                audio_format="wav",
+                is_cancelled=lambda: False,
+                on_frame=_on_frame,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(total, 4)
+            self.assertEqual(len(emitted), 4)
+            self.assertLess(elapsed, 2.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": tmpdir}),
+                mock.patch.object(DittoStreamBackend, "CLIP_RENDER_QUIET_TIMEOUT", 0.08),
             ):
                 asyncio.run(_exercise())
 

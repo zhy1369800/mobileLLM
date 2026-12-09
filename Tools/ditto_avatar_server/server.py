@@ -428,6 +428,7 @@ class DittoStreamBackend(AvatarRenderBackend):
     MAX_DOWNSTREAM_FRAMES = 3                  # Cap decode/putback/writer queues during playback
     STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
     CLIP_CLOSE_MOUTH_PAD_SAMPLES = 3200        # Append 0.20s silence so mouth closes smoothly at clip end
+    CLIP_RENDER_QUIET_TIMEOUT = 1.2
     EXPRESSION_PREVIEW_HOLD_SECONDS = 1.2
     EXPRESSION_PREVIEW_QUIET_TIMEOUT = 0.35
     DEFAULT_TAIL_AMBIENT_NOISE_STD = 0.001
@@ -1142,6 +1143,7 @@ class DittoStreamBackend(AvatarRenderBackend):
 
             t0 = time.monotonic()
             deadline = t0 + max(15.0, float(raw_frames) * 0.45)
+            last_frame_at = t0
             feed_task = asyncio.create_task(asyncio.to_thread(_feed_batches))
             received = 0
             sent_frames = 0
@@ -1157,8 +1159,15 @@ class DittoStreamBackend(AvatarRenderBackend):
                         break
                     jpeg_bytes = sink.pop_exact_next()
                     if jpeg_bytes is None:
+                        if (
+                            feed_task.done()
+                            and received > 0
+                            and (time.monotonic() - last_frame_at) >= self.CLIP_RENDER_QUIET_TIMEOUT
+                        ):
+                            break
                         await asyncio.sleep(0.005)
                         continue
+                    last_frame_at = time.monotonic()
                     if received < expected_emit_frames:
                         await on_frame(sent_frames, out_fps, jpeg_bytes)
                         sent_frames += 1

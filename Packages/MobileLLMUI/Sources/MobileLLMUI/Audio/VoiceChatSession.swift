@@ -1936,6 +1936,8 @@ private final class EnginePlaybackController: VoiceAudioOutputSink, @unchecked S
             if ready {
                 hooks.presentFrame(clipID, 0.0)
                 activeClipSync = (clipID, hooks)
+            } else {
+                hooks.finishClip(clipID)
             }
         }
 

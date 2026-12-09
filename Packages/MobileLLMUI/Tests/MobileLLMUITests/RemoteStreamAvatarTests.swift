@@ -268,8 +268,8 @@ final class RemoteStreamAvatarTests: XCTestCase {
         }
         try? await Task.sleep(for: .milliseconds(20))
 
-        // At 10 fps, 1.2s prebuffer requires ceil(10 * 1.2) = 12 frames including index 0 (without clip_end).
-        for idx in 0..<12 {
+        // At 10 fps, 0.8s prebuffer requires ceil(10 * 0.8) = 8 frames including index 0 (without clip_end).
+        for idx in 0..<8 {
             store.storeFrame(
                 clipID: "clip_long",
                 index: idx,
@@ -282,7 +282,7 @@ final class RemoteStreamAvatarTests: XCTestCase {
         XCTAssertTrue(readyWithoutEnd)
 
         // Subsequent frames arriving during playback remain selectable in real time.
-        for idx in 12..<15 {
+        for idx in 8..<15 {
             store.storeFrame(
                 clipID: "clip_long",
                 index: idx,
@@ -436,5 +436,50 @@ final class RemoteStreamAvatarTests: XCTestCase {
         let decoded = try XCTUnwrap(RemoteStreamAvatarClient.decodeOrientedPortraitSync(from: data as Data))
         XCTAssertEqual(decoded.width, 20)
         XCTAssertEqual(decoded.height, 40)
+    }
+
+    func testCompactWAVForUploadDownsamples48kStereoTo16kMonoAndPassesThroughMP3() throws {
+        // Construct a 1-second 48kHz stereo Int16 PCM WAV (~192KB + 44 bytes header).
+        let sourceSampleRate = 48_000
+        let channels = 2
+        let frameCount = sourceSampleRate
+        let pcmByteCount = frameCount * channels * 2
+        var wav48k = Data(capacity: 44 + pcmByteCount)
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav48k.append(contentsOf: $0) }
+        }
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav48k.append(contentsOf: $0) }
+        }
+        wav48k.append(contentsOf: "RIFF".utf8)
+        appendU32(UInt32(36 + pcmByteCount))
+        wav48k.append(contentsOf: "WAVE".utf8)
+        wav48k.append(contentsOf: "fmt ".utf8)
+        appendU32(16)
+        appendU16(1)
+        appendU16(UInt16(channels))
+        appendU32(UInt32(sourceSampleRate))
+        appendU32(UInt32(sourceSampleRate * channels * 2))
+        appendU16(UInt16(channels * 2))
+        appendU16(16)
+        wav48k.append(contentsOf: "data".utf8)
+        appendU32(UInt32(pcmByteCount))
+        for i in 0..<frameCount {
+            let sample = Int16((sin(Double(i) * 0.05) * 16_000.0).rounded())
+            appendU16(UInt16(bitPattern: sample))
+            appendU16(UInt16(bitPattern: sample))
+        }
+
+        let compacted = RemoteAvatarAudioEncoder.compactWAVForUploadIfNeeded(wav48k, format: "wav")
+        // 1 second of 16kHz mono Int16 PCM = 32,000 bytes + 44 byte header = 32,044 bytes (1/6 of 48kHz stereo).
+        XCTAssertEqual(compacted.count, 44 + 16_000 * 2)
+        // Re-running on already 16kHz mono WAV returns exact same Data untouched.
+        XCTAssertEqual(RemoteAvatarAudioEncoder.compactWAVForUploadIfNeeded(compacted, format: "wav"), compacted)
+
+        // Non-WAV payload passes through untouched.
+        let fakeMP3 = Data([0xFF, 0xFB, 0x90, 0x64, 0x01, 0x02])
+        XCTAssertEqual(RemoteAvatarAudioEncoder.compactWAVForUploadIfNeeded(fakeMP3, format: "mp3"), fakeMP3)
     }
 }

@@ -202,18 +202,27 @@ public final class StreamingSpeechCoordinator {
         return externalOutputSink?.prefersClipSyncedEncodedPlayback == true ? 10 : 0
     }
 
+    private var isRemoteClipSyncActive: Bool {
+        isVoiceCallActive && externalOutputSink?.prefersClipSyncedEncodedPlayback == true
+    }
+
     private func makeSegmenter(for kind: DrainEngineKind?) -> SentenceSegmenter {
         let shortBreakMin = shortBreakMinLength(for: kind)
+        let remoteClipLongClauseCap = 30
         guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
+            let threshold = isRemoteClipSyncActive
+                ? min(defaultLongClauseThreshold, remoteClipLongClauseCap)
+                : defaultLongClauseThreshold
             return SentenceSegmenter(
-                longClauseThreshold: defaultLongClauseThreshold,
+                longClauseThreshold: threshold,
                 firstClauseThreshold: nil,
                 minShortBreakLength: shortBreakMin
             )
         }
         let limits = steppedBatchLimits(for: kind)
+        let baseThreshold = max(12, limits[1] - 2)
         return SentenceSegmenter(
-            longClauseThreshold: max(12, limits[1] - 2),
+            longClauseThreshold: isRemoteClipSyncActive ? min(baseThreshold, remoteClipLongClauseCap) : baseThreshold,
             firstClauseThreshold: limits[0],
             minShortBreakLength: shortBreakMin
         )
@@ -221,14 +230,20 @@ public final class StreamingSpeechCoordinator {
 
     private func applySegmenterThresholds(for kind: DrainEngineKind?) {
         let shortBreakMin = shortBreakMinLength(for: kind)
+        let remoteClipLongClauseCap = 30
         guard let kind, kind == .localMLX || kind == .cloudOpenAI else {
-            segmenter.longClauseThreshold = defaultLongClauseThreshold
+            segmenter.longClauseThreshold = isRemoteClipSyncActive
+                ? min(defaultLongClauseThreshold, remoteClipLongClauseCap)
+                : defaultLongClauseThreshold
             segmenter.firstClauseThreshold = nil
             segmenter.minShortBreakLength = shortBreakMin
             return
         }
         let limits = steppedBatchLimits(for: kind)
-        segmenter.longClauseThreshold = max(12, limits[1] - 2)
+        let baseThreshold = max(12, limits[1] - 2)
+        segmenter.longClauseThreshold = isRemoteClipSyncActive
+            ? min(baseThreshold, remoteClipLongClauseCap)
+            : baseThreshold
         segmenter.firstClauseThreshold = limits[0]
         segmenter.minShortBreakLength = shortBreakMin
     }
@@ -677,15 +692,25 @@ public final class StreamingSpeechCoordinator {
         kind: DrainEngineKind,
         batchNumber: Int
     ) -> Int {
+        let resolved: Int
         if kind == .localMLX || kind == .cloudOpenAI {
             let limits = steppedBatchLimits(for: kind)
             let index = min(max(batchNumber - 1, 0), 4)
             let configured = limits[index]
-            return isVoiceCallActive ? min(configured, voiceCallBatchCharacterLimit) : configured
+            resolved = isVoiceCallActive ? min(configured, voiceCallBatchCharacterLimit) : configured
+        } else {
+            let base = engine.preferredBatchCharacterLimit
+            guard base > 0 else {
+                return isRemoteClipSyncActive ? ((batchNumber == 1) ? 18 : 32) : 0
+            }
+            resolved = isVoiceCallActive ? min(base, voiceCallBatchCharacterLimit) : base
         }
-        let base = engine.preferredBatchCharacterLimit
-        guard base > 0 else { return 0 }
-        return isVoiceCallActive ? min(base, voiceCallBatchCharacterLimit) : base
+
+        if isRemoteClipSyncActive {
+            let remoteClipCap = (batchNumber == 1) ? 18 : 32
+            return resolved > 0 ? min(resolved, remoteClipCap) : remoteClipCap
+        }
+        return resolved
     }
 
     private func dequeueNextBatch(maxCharacters: Int, splitOnScriptChange: Bool = false) -> String {

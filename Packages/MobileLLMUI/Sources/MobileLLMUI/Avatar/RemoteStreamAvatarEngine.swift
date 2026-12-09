@@ -106,6 +106,157 @@ public enum RemoteAvatarAudioEncoder: Sendable {
             data.append(bytes.bindMemory(to: UInt8.self))
         }
     }
+
+    @inline(__always)
+    private static func appendUInt16LE(_ value: UInt16, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { bytes in
+            data.append(bytes.bindMemory(to: UInt8.self))
+        }
+    }
+
+    @inline(__always)
+    private static func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { bytes in
+            data.append(bytes.bindMemory(to: UInt8.self))
+        }
+    }
+
+    @inline(__always)
+    private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
+        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    @inline(__always)
+    private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    /// Downsamples oversized WAV payloads (e.g. 24kHz-48kHz stereo/mono local TTS WAV) to
+    /// 16 kHz mono 16-bit PCM WAV before uploading over mobile tunnels to Ditto.
+    /// Passes through non-WAV formats (such as MP3) and already-compact 16 kHz mono WAV untouched.
+    public static func compactWAVForUploadIfNeeded(_ data: Data, format: String) -> Data {
+        guard format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "wav",
+              data.count >= 44 else {
+            return data
+        }
+        let base = data.startIndex
+        guard String(data: data[base..<(base + 4)], encoding: .ascii) == "RIFF",
+              String(data: data[(base + 8)..<(base + 12)], encoding: .ascii) == "WAVE" else {
+            return data
+        }
+
+        var audioFormat: UInt16 = 0
+        var channels: Int = 0
+        var sampleRate: Int = 0
+        var bitsPerSample: Int = 0
+        var hasFmt = false
+        var pcmRange: Range<Data.Index>?
+
+        var offset = base + 12
+        let end = data.endIndex
+        while offset + 8 <= end {
+            let chunkID = String(data: data[offset..<(offset + 4)], encoding: .ascii)
+            let chunkSize = Int(readUInt32LE(data, offset: offset + 4))
+            let chunkDataStart = offset + 8
+            guard chunkSize >= 0, chunkDataStart <= end, chunkSize <= end - chunkDataStart else {
+                break
+            }
+            let chunkDataEnd = chunkDataStart + chunkSize
+
+            if chunkID == "fmt ", chunkSize >= 16 {
+                audioFormat = readUInt16LE(data, offset: chunkDataStart)
+                channels = Int(readUInt16LE(data, offset: chunkDataStart + 2))
+                sampleRate = Int(readUInt32LE(data, offset: chunkDataStart + 4))
+                bitsPerSample = Int(readUInt16LE(data, offset: chunkDataStart + 14))
+                hasFmt = true
+            } else if chunkID == "data" {
+                pcmRange = chunkDataStart..<chunkDataEnd
+            }
+
+            if hasFmt, pcmRange != nil {
+                break
+            }
+            offset = chunkDataEnd + (chunkSize & 1)
+        }
+
+        guard hasFmt,
+              let pcmRange,
+              !pcmRange.isEmpty,
+              channels > 0,
+              sampleRate > 0 else {
+            return data
+        }
+
+        if audioFormat == 1, bitsPerSample == 16, channels == 1, sampleRate <= Int(targetSampleRate) {
+            return data
+        }
+
+        let monoSamples: [Float]
+        let invChannels = 1.0 / Float(channels)
+        if audioFormat == 1, bitsPerSample == 16 {
+            let bytesPerFrame = channels * 2
+            let frameCount = pcmRange.count / bytesPerFrame
+            guard frameCount > 0 else { return data }
+            var samples = [Float]()
+            samples.reserveCapacity(frameCount)
+            for frame in 0..<frameCount {
+                let frameStart = pcmRange.lowerBound + frame * bytesPerFrame
+                var sum: Float = 0
+                for ch in 0..<channels {
+                    let raw = Int16(bitPattern: readUInt16LE(data, offset: frameStart + ch * 2))
+                    sum += Float(raw) / 32_768.0
+                }
+                samples.append(sum * invChannels)
+            }
+            monoSamples = samples
+        } else if audioFormat == 3, bitsPerSample == 32 {
+            let bytesPerFrame = channels * 4
+            let frameCount = pcmRange.count / bytesPerFrame
+            guard frameCount > 0 else { return data }
+            var samples = [Float]()
+            samples.reserveCapacity(frameCount)
+            for frame in 0..<frameCount {
+                let frameStart = pcmRange.lowerBound + frame * bytesPerFrame
+                var sum: Float = 0
+                for ch in 0..<channels {
+                    let bits = readUInt32LE(data, offset: frameStart + ch * 4)
+                    let val = Float(bitPattern: bits)
+                    sum += val.isFinite ? val : 0
+                }
+                samples.append(sum * invChannels)
+            }
+            monoSamples = samples
+        } else {
+            return data
+        }
+
+        let pcm16k = encodeMonoFloat32ToPCM16k(samples: monoSamples, sampleRate: Double(sampleRate))
+        guard !pcm16k.isEmpty, pcm16k.count <= Int(UInt32.max) - 36 else {
+            return data
+        }
+
+        var wav = Data(capacity: 44 + pcm16k.count)
+        wav.append(contentsOf: "RIFF".utf8)
+        appendUInt32LE(UInt32(36 + pcm16k.count), to: &wav)
+        wav.append(contentsOf: "WAVE".utf8)
+        wav.append(contentsOf: "fmt ".utf8)
+        appendUInt32LE(16, to: &wav)
+        appendUInt16LE(1, to: &wav)
+        appendUInt16LE(1, to: &wav)
+        appendUInt32LE(UInt32(targetSampleRate), to: &wav)
+        appendUInt32LE(UInt32(targetSampleRate) * 2, to: &wav)
+        appendUInt16LE(2, to: &wav)
+        appendUInt16LE(16, to: &wav)
+        wav.append(contentsOf: "data".utf8)
+        appendUInt32LE(UInt32(pcm16k.count), to: &wav)
+        wav.append(pcm16k)
+        return wav
+    }
 }
 
 // MARK: - Wire Protocol & Health Check
@@ -501,7 +652,7 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
         if bucket.isCancelled { return false }
         if bucket.isComplete { return !bucket.frames.isEmpty }
         let effectiveFPS = bucket.fps > 0 ? bucket.fps : 12.5
-        let prebufferCount = max(6, Int(ceil(effectiveFPS * 1.2)))
+        let prebufferCount = max(5, Int(ceil(effectiveFPS * 0.8)))
         return bucket.frames[0] != nil && bucket.frames.count >= prebufferCount
     }
 
@@ -1004,10 +1155,11 @@ public final class RemoteStreamAvatarClient {
     public nonisolated func prewarmClip(clipID: String, audioData: Data, format: String) {
         guard transport.isConnectedAndReady, !audioData.isEmpty else { return }
         guard clipStore.registerIfNeeded(clipID: clipID) else { return }
+        let uploadPayload = RemoteAvatarAudioEncoder.compactWAVForUploadIfNeeded(audioData, format: format)
         let packet = RemoteAvatarProtocol.encodeClipAudioPacket(
             clipID: clipID,
             format: format,
-            audioData: audioData
+            audioData: uploadPayload
         )
         if !transport.sendClipPacket(packet) {
             clipStore.remove(clipID: clipID)
