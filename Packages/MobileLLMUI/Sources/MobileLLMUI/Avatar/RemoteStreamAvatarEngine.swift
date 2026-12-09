@@ -708,22 +708,16 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
     }
 
     public func waitUntilReady(clipID: String, timeoutSeconds: Double = 10.0) async -> Bool {
-        lock.lock()
-        if let bucket = buckets[clipID] {
-            if bucket.isCancelled {
-                lock.unlock()
-                return false
-            }
-            if Self.isBucketReadyToPlay(bucket) {
-                lock.unlock()
-                return true
-            }
-            if bucket.isComplete {
-                lock.unlock()
-                return false
-            }
+        let immediateResult: Bool? = lock.withLock {
+            guard let bucket = buckets[clipID] else { return nil }
+            if bucket.isCancelled { return false }
+            if Self.isBucketReadyToPlay(bucket) { return true }
+            if bucket.isComplete { return false }
+            return nil
         }
-        lock.unlock()
+        if let immediateResult {
+            return immediateResult
+        }
 
         let waiterID = UUID()
         let clampedTimeout = max(0.2, timeoutSeconds)
@@ -831,7 +825,7 @@ public final class RemoteClipFrameStore: @unchecked Sendable {
             return []
         }
         var waitersToResume: [CheckedContinuation<Bool, Never>] = []
-        var removedBucket: Bucket?
+        var removedBucket: ClipBucket?
         lock.lock()
         removedBucket = buckets.removeValue(forKey: clipID)
         if let removedBucket {
