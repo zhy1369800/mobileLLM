@@ -716,21 +716,16 @@ class DittoAvatarServerTests(unittest.TestCase):
                 _on_preview,
                 on_idle_reset=_on_idle_reset,
             )
-            self.assertEqual(len(preview_frames), 14)
+            self.assertEqual(len(preview_frames), 10)
             self.assertEqual(idle_reset_count, 1)
             self.assertTrue(all(frame[:2] == b"\xff\xd8" for frame in preview_frames))
-            self.assertEqual(preview_frames[-1], getattr(state, "_ditto_last_jpeg", b""))
-            blended = DittoStreamBackend._blend_jpeg_transition(preview_frames[9], preview_frames[-1], steps=4, quality=68)
-            self.assertEqual(len(blended), 4)
-            self.assertTrue(all(frame[:2] == b"\xff\xd8" for frame in blended))
-            self.assertEqual(blended[-1], preview_frames[-1])
             self.assertGreater(float(sdk.condition_handler.emo_seq[0, 3]), 0.9)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 0]), 0.05, places=4)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 1]), 0.85, places=4)
             self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_roll"]), 5.0, places=4)
             self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 3.5, places=4)
 
-            # 3. Switching back to neutral restores defaults, emits fallback JPEG, and triggers idle_reset.
+            # 3. Switching back to neutral restores defaults and triggers idle_reset without redundant fallback JPEG.
             state.expression = "neutral"
             neutral_frames: list[bytes] = []
             neutral_reset_count = 0
@@ -748,7 +743,7 @@ class DittoAvatarServerTests(unittest.TestCase):
                 _on_neutral,
                 on_idle_reset=_on_neutral_reset,
             )
-            self.assertEqual(len(neutral_frames), 1)
+            self.assertEqual(len(neutral_frames), 0)
             self.assertEqual(neutral_reset_count, 1)
             self.assertGreater(float(sdk.condition_handler.emo_seq[0, 4]), 0.9)
             self.assertAlmostEqual(float(sdk.condition_handler.eye_open_seq[0, 0]), 0.85, places=4)
@@ -777,12 +772,12 @@ class DittoAvatarServerTests(unittest.TestCase):
             )
             self.assertEqual(speaking_previews, [])
             self.assertEqual(speaking_reset_count, 0)
-            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), -3.0, places=4)
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), -1.5, places=4)
 
             state.expression = "surprised"
             await backend.on_expression_change(state, lambda: False, _on_speaking_preview)
             self.assertEqual(speaking_previews, [])
-            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 7.0, places=4)
+            self.assertAlmostEqual(float(sdk.motion_stitch.overall_ctrl_info["delta_pitch"]), 5.0, places=4)
             self.assertGreater(float(sdk.condition_handler.emo_seq[0, 6]), 0.9)
 
             state.expression = "smile"
@@ -814,7 +809,118 @@ class DittoAvatarServerTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {"TMPDIR": tmpdir}),
                 mock.patch.object(DittoStreamBackend, "EXPRESSION_PREVIEW_HOLD_SECONDS", 0.01),
-                mock.patch.object(DittoStreamBackend, "EXPRESSION_RESET_BLEND_INTERVAL", 0.005),
+                mock.patch.object(DittoStreamBackend, "EXPRESSION_PREVIEW_QUIET_TIMEOUT", 0.05),
+            ):
+                asyncio.run(_exercise())
+
+    def test_ditto_expression_rapid_retrigger_does_not_drop_and_finishes_quietly(self) -> None:
+        class _FakeConditionHandler:
+            def __init__(self) -> None:
+                self.seq_frames = 80
+                base_emo = DittoStreamBackend._softmax_emo([4]).reshape(1, 8)
+                self.emo_lst = base_emo.copy()
+                self.num_emo = 1
+                self.emo_seq = np.repeat(base_emo, 80, axis=0)
+                self.eye_open_lst = np.array([[0.85, 0.85]], dtype=np.float32)
+                self.eye_open_seq = np.repeat(self.eye_open_lst, 80, axis=0)
+
+        class _FakeMotionStitch:
+            def __init__(self, ctrl: dict[str, Any]) -> None:
+                self.overall_ctrl_info = ctrl
+
+        class _PartialOutputFakeSDK:
+            last_instance = None
+
+            def __init__(self, cfg_pkl: str, data_root: str) -> None:
+                self.audio2motion_queue: queue.Queue = queue.Queue()
+                self.motion_stitch_queue: queue.Queue = queue.Queue()
+                self.warp_f3d_queue: queue.Queue = queue.Queue()
+                self.decode_f3d_queue: queue.Queue = queue.Queue()
+                self.worker_exception = None
+                self.chunk_counter = 0
+                self.condition_handler = _FakeConditionHandler()
+                self.overall_ctrl_info: dict[str, Any] = {}
+                self.motion_stitch = _FakeMotionStitch(self.overall_ctrl_info)
+                _PartialOutputFakeSDK.last_instance = self
+
+            def setup(self, source_path: str, output_path: str, **kwargs) -> None:
+                pass
+
+            def run_chunk(self, audio_chunk: np.ndarray, chunksize: tuple[int, int, int] = (3, 5, 2)) -> None:
+                self.chunk_counter += 1
+                # Simulate fewer frames emitted than expected_total_sink_frames (6 frames instead of 10).
+                if self.chunk_counter % 2 == 0 and self.chunk_counter <= 2:
+                    for _ in range(6):
+                        self.writer(np.full((64, 64, 3), 120, dtype=np.uint8), fmt="rgb")
+
+            def close(self) -> None:
+                pass
+
+        backend = DittoStreamBackend.__new__(DittoStreamBackend)
+        backend.ditto_repo = Path(".")
+        backend.cfg_pkl = Path("cfg.pkl")
+        backend.data_root = Path("data")
+        backend.default_source = None
+        backend.sampling_timesteps = 5
+        backend.overlap_v2 = 70
+        backend.render_stride = 2
+        backend.jpeg_max_size = 448
+        backend.jpeg_quality = 68
+        backend.lip_sync_lead_ms = 0
+        backend.lip_sync_lead_frames = 0
+        backend._sdk_cls = _PartialOutputFakeSDK
+
+        state = SessionState(portrait_image=Image.new("RGB", (64, 64), (100, 120, 140)))
+
+        async def _exercise() -> None:
+            await backend.prepare_session(state)
+            sdk = _PartialOutputFakeSDK.last_instance
+            assert sdk is not None
+            sdk.chunk_counter = 0
+            clip_lock: asyncio.Lock = getattr(state, "_ditto_clip_lock")
+
+            state.voice_state = "listening"
+            state.expression = "smile"
+            state.expression_intensity = 1.0
+            state.expression_until = time.monotonic() + 5.0
+
+            # Occupy clip_lock briefly so rapid retrigger must wait instead of silently dropping.
+            await clip_lock.acquire()
+
+            async def _release_lock_soon() -> None:
+                await asyncio.sleep(0.05)
+                clip_lock.release()
+
+            release_task = asyncio.create_task(_release_lock_soon())
+            retrigger_frames: list[bytes] = []
+            retrigger_resets = 0
+
+            async def _on_frame(frame: bytes) -> None:
+                retrigger_frames.append(frame)
+
+            async def _on_reset() -> None:
+                nonlocal retrigger_resets
+                retrigger_resets += 1
+
+            t_start = time.monotonic()
+            await backend.on_expression_change(
+                state,
+                lambda: False,
+                _on_frame,
+                on_idle_reset=_on_reset,
+            )
+            elapsed = time.monotonic() - t_start
+            await release_task
+
+            self.assertEqual(len(retrigger_frames), 6)
+            self.assertEqual(retrigger_resets, 1)
+            self.assertLess(elapsed, 2.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": tmpdir}),
+                mock.patch.object(DittoStreamBackend, "EXPRESSION_PREVIEW_HOLD_SECONDS", 0.01),
+                mock.patch.object(DittoStreamBackend, "EXPRESSION_PREVIEW_QUIET_TIMEOUT", 0.05),
             ):
                 asyncio.run(_exercise())
 

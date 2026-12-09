@@ -429,8 +429,7 @@ class DittoStreamBackend(AvatarRenderBackend):
     STOP_TAIL_WARP_FRAMES = 2                  # Keep only ~2 tail frames when speech ends
     CLIP_CLOSE_MOUTH_PAD_SAMPLES = 3200        # Append 0.20s silence so mouth closes smoothly at clip end
     EXPRESSION_PREVIEW_HOLD_SECONDS = 1.2
-    EXPRESSION_RESET_BLEND_STEPS = 4
-    EXPRESSION_RESET_BLEND_INTERVAL = 0.045
+    EXPRESSION_PREVIEW_QUIET_TIMEOUT = 0.35
     DEFAULT_TAIL_AMBIENT_NOISE_STD = 0.001
 
     @staticmethod
@@ -452,9 +451,9 @@ class DittoStreamBackend(AvatarRenderBackend):
         "wink": {"emo": [3], "delta_pitch": 1.5, "delta_yaw": -3.0, "delta_roll": 5.0, "wink_left": True},
         "pout": {"emo": [5, 7], "delta_pitch": -2.5, "delta_roll": -5.0},
         "puff_cheeks": {"emo": [0, 7], "delta_pitch": -2.0, "delta_yaw": 4.0},
-        "shy": {"emo": [3, 2], "delta_pitch": -5.0, "delta_yaw": 6.5, "delta_roll": -3.5},
-        "surprised": {"emo": [6], "delta_pitch": 5.0, "eye_open_scale": 1.15},
-        "thinking": {"emo": [4, 7], "delta_pitch": 3.5, "delta_yaw": -4.0, "delta_roll": 6.5},
+        "shy": {"emo": [3, 2], "delta_pitch": -3.5, "delta_yaw": 4.5, "delta_roll": -2.5},
+        "surprised": {"emo": [6], "delta_pitch": 3.0, "eye_open_scale": 1.15},
+        "thinking": {"emo": [4, 7], "delta_pitch": 2.5, "delta_yaw": -3.0, "delta_roll": 4.5},
     }
 
     @staticmethod
@@ -474,35 +473,6 @@ class DittoStreamBackend(AvatarRenderBackend):
         target_vec = cls._softmax_emo(indices)
         blended = (1.0 - alpha) * neutral_vec + alpha * target_vec
         return blended.reshape(1, 8).astype(np.float32)
-
-    @staticmethod
-    def _blend_jpeg_transition(
-        src_jpeg: bytes,
-        dst_jpeg: bytes,
-        steps: int = 4,
-        quality: int = 68,
-    ) -> list[bytes]:
-        if not dst_jpeg:
-            return []
-        if not src_jpeg or steps <= 1:
-            return [dst_jpeg]
-        try:
-            with Image.open(io.BytesIO(src_jpeg)) as src_im, Image.open(io.BytesIO(dst_jpeg)) as dst_im:
-                src_rgb = src_im.convert("RGB")
-                dst_rgb = dst_im.convert("RGB")
-                if src_rgb.size != dst_rgb.size:
-                    src_rgb = src_rgb.resize(dst_rgb.size, Image.Resampling.BILINEAR)
-                frames: list[bytes] = []
-                for step in range(1, steps):
-                    alpha = float(step) / float(steps)
-                    mixed = Image.blend(src_rgb, dst_rgb, alpha)
-                    buf = io.BytesIO()
-                    mixed.save(buf, format="JPEG", quality=quality, optimize=False)
-                    frames.append(buf.getvalue())
-                frames.append(dst_jpeg)
-                return frames
-        except Exception:
-            return [dst_jpeg]
 
     @staticmethod
     def _snapshot_expression_defaults(sdk: Any) -> dict[str, Any]:
@@ -1241,20 +1211,20 @@ class DittoStreamBackend(AvatarRenderBackend):
             clip_lock = asyncio.Lock()
             setattr(state, "_ditto_clip_lock", clip_lock)
 
-        if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
+        if is_cancelled() or state.voice_state == "speaking":
             return
 
         if active_expr == "neutral":
-            fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
-            if fallback_jpeg and not is_cancelled():
-                await on_preview_frame(fallback_jpeg)
+            if state.portrait_image is None:
+                fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
+                if fallback_jpeg and not is_cancelled():
+                    await on_preview_frame(fallback_jpeg)
             if on_idle_reset is not None and not is_cancelled():
                 await on_idle_reset()
             return
 
         out_fps = 25.0 / float(self.render_stride)
-        completed_preview = False
-        last_preview_jpeg = b""
+        buffered_frames: list[bytes] = []
         async with clip_lock:
             if is_cancelled() or state.voice_state == "speaking":
                 return
@@ -1267,9 +1237,10 @@ class DittoStreamBackend(AvatarRenderBackend):
 
             active_expr = self._sync_expression_to_sdk(state, sdk)
             if active_expr == "neutral":
-                fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
-                if fallback_jpeg and not is_cancelled():
-                    await on_preview_frame(fallback_jpeg)
+                if state.portrait_image is None:
+                    fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
+                    if fallback_jpeg and not is_cancelled():
+                        await on_preview_frame(fallback_jpeg)
                 if on_idle_reset is not None and not is_cancelled():
                     await on_idle_reset()
                 return
@@ -1304,11 +1275,9 @@ class DittoStreamBackend(AvatarRenderBackend):
 
             t0 = time.monotonic()
             deadline = t0 + 8.0
+            last_frame_at = t0
             feed_task = asyncio.create_task(asyncio.to_thread(_feed_preview_batches))
             received = 0
-            sent_frames = 0
-            last_emit_at = 0.0
-            pace_cap = min(0.06, 1.0 / max(1.0, out_fps))
             try:
                 while received < expected_total_sink_frames and time.monotonic() < deadline:
                     self._raise_if_worker_failed(sdk)
@@ -1317,26 +1286,20 @@ class DittoStreamBackend(AvatarRenderBackend):
                         await feed_task
                         self._trim_sdk_queues(sdk, flush_all=True)
                         sink.clear()
+                        buffered_frames.clear()
                         break
                     jpeg_bytes = sink.pop_exact_next()
                     if jpeg_bytes is None:
+                        if (
+                            feed_task.done()
+                            and received > 0
+                            and (time.monotonic() - last_frame_at) >= self.EXPRESSION_PREVIEW_QUIET_TIMEOUT
+                        ):
+                            break
                         await asyncio.sleep(0.005)
                         continue
-                    now_emit = time.monotonic()
-                    if last_emit_at > 0.0:
-                        wait_s = pace_cap - (now_emit - last_emit_at)
-                        if wait_s > 0.002:
-                            await asyncio.sleep(wait_s)
-                            if is_cancelled():
-                                setattr(state, "_ditto_needs_quiet_drain", True)
-                                await feed_task
-                                self._trim_sdk_queues(sdk, flush_all=True)
-                                sink.clear()
-                                break
-                    last_emit_at = time.monotonic()
-                    await on_preview_frame(jpeg_bytes)
-                    last_preview_jpeg = jpeg_bytes
-                    sent_frames += 1
+                    buffered_frames.append(jpeg_bytes)
+                    last_frame_at = time.monotonic()
                     received += 1
                 await feed_task
             except BaseException:
@@ -1351,44 +1314,42 @@ class DittoStreamBackend(AvatarRenderBackend):
                 self._trim_sdk_queues(sdk, flush_all=True)
                 sink.clear()
 
-            completed_preview = (not is_cancelled()) and sent_frames > 0
             logger.info(
                 "[Ditto] expression preview expr=%s frames=%d/%d elapsed=%.2fs",
                 active_expr,
-                sent_frames,
+                len(buffered_frames),
                 expected_total_sink_frames,
                 time.monotonic() - t0,
             )
 
-        if completed_preview:
-            fallback_jpeg = getattr(state, "_ditto_last_jpeg", b"")
-            if fallback_jpeg:
-                hold_s = max(0.0, min(float(self.EXPRESSION_PREVIEW_HOLD_SECONDS), state.expression_until - time.monotonic()))
-                hold_deadline = time.monotonic() + hold_s
-                while time.monotonic() < hold_deadline:
-                    if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
-                        return
-                    await asyncio.sleep(min(0.05, max(0.005, hold_deadline - time.monotonic())))
-                if not is_cancelled() and state.voice_state != "speaking" and not clip_lock.locked():
-                    transition_frames = self._blend_jpeg_transition(
-                        last_preview_jpeg,
-                        fallback_jpeg,
-                        steps=self.EXPRESSION_RESET_BLEND_STEPS,
-                        quality=self.jpeg_quality,
-                    )
-                    for idx, frame_jpeg in enumerate(transition_frames):
+        if buffered_frames and not is_cancelled() and state.voice_state != "speaking":
+            frame_interval = min(0.14, 1.0 / max(1.0, out_fps))
+            last_emit_at = 0.0
+            for frame_jpeg in buffered_frames:
+                if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
+                    return
+                if last_emit_at > 0.0:
+                    wait_s = frame_interval - (time.monotonic() - last_emit_at)
+                    if wait_s > 0.002:
+                        await asyncio.sleep(wait_s)
                         if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
                             return
-                        await on_preview_frame(frame_jpeg)
-                        if idx + 1 < len(transition_frames):
-                            await asyncio.sleep(self.EXPRESSION_RESET_BLEND_INTERVAL)
-                    if (
-                        on_idle_reset is not None
-                        and not is_cancelled()
-                        and state.voice_state != "speaking"
-                        and not clip_lock.locked()
-                    ):
-                        await on_idle_reset()
+                last_emit_at = time.monotonic()
+                await on_preview_frame(frame_jpeg)
+
+            hold_s = max(0.0, min(float(self.EXPRESSION_PREVIEW_HOLD_SECONDS), state.expression_until - time.monotonic()))
+            hold_deadline = time.monotonic() + hold_s
+            while time.monotonic() < hold_deadline:
+                if is_cancelled() or state.voice_state == "speaking" or clip_lock.locked():
+                    return
+                await asyncio.sleep(min(0.05, max(0.005, hold_deadline - time.monotonic())))
+            if (
+                on_idle_reset is not None
+                and not is_cancelled()
+                and state.voice_state != "speaking"
+                and not clip_lock.locked()
+            ):
+                await on_idle_reset()
 
 
 def effective_render_interval(state: SessionState, now: float) -> float:
@@ -1686,8 +1647,9 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                         state.expression_until = time.monotonic() + max(0.2, duration)
                         state.expression_seq += 1
                         my_expr_seq = state.expression_seq
-                        if expr_preview_task is not None and not expr_preview_task.done():
-                            expr_preview_task.cancel()
+                        prev_expr_task = expr_preview_task
+                        if prev_expr_task is not None and not prev_expr_task.done():
+                            prev_expr_task.cancel()
                         logger.info(
                             "[AvatarWS] expression=%s intensity=%.2f duration=%.1fs",
                             state.expression,
@@ -1695,38 +1657,38 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                             duration,
                         )
 
-                        async def _run_expression_preview(seq: int) -> None:
-                            if not prepared:
+                        async def _run_expression_preview(
+                            seq: int,
+                            previous_task: Optional[asyncio.Task[None]],
+                        ) -> None:
+                            if previous_task is not None and not previous_task.done():
+                                with contextlib.suppress(BaseException):
+                                    await previous_task
+                            if not prepared or closed_event.is_set() or state.expression_seq != seq:
                                 return
                             try:
-                                async def _send_preview(frame_bytes: bytes) -> None:
-                                    if (
+                                def _preview_cancelled() -> bool:
+                                    return (
                                         closed_event.is_set()
                                         or state.expression_seq != seq
                                         or state.voice_state == "speaking"
+                                        or active_clip_count > 0
                                         or not clip_queue.empty()
-                                    ):
+                                    )
+
+                                async def _send_preview(frame_bytes: bytes) -> None:
+                                    if _preview_cancelled():
                                         return
                                     await safe_send_bytes(frame_bytes)
 
                                 async def _send_idle_reset() -> None:
-                                    if (
-                                        closed_event.is_set()
-                                        or state.expression_seq != seq
-                                        or state.voice_state == "speaking"
-                                        or not clip_queue.empty()
-                                    ):
+                                    if _preview_cancelled():
                                         return
                                     await safe_send_text(json.dumps({"type": "idle_reset"}))
 
                                 await backend.on_expression_change(
                                     state=state,
-                                    is_cancelled=lambda: (
-                                        closed_event.is_set()
-                                        or state.expression_seq != seq
-                                        or state.voice_state == "speaking"
-                                        or not clip_queue.empty()
-                                    ),
+                                    is_cancelled=_preview_cancelled,
                                     on_preview_frame=_send_preview,
                                     on_idle_reset=_send_idle_reset,
                                 )
@@ -1735,7 +1697,9 @@ def create_app(backend: AvatarRenderBackend, api_token: str = "") -> FastAPI:
                             except Exception as exc:
                                 logger.warning("[AvatarWS] expression preview error: %s", exc)
 
-                        expr_preview_task = asyncio.create_task(_run_expression_preview(my_expr_seq))
+                        expr_preview_task = asyncio.create_task(
+                            _run_expression_preview(my_expr_seq, prev_expr_task)
+                        )
                     elif msg_type == "interrupt":
                         state.expression_seq += 1
                         if expr_preview_task is not None and not expr_preview_task.done():
