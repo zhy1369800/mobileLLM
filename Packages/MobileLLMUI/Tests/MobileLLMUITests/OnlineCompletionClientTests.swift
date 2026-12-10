@@ -132,6 +132,24 @@ final class OnlineCompletionClientTests: XCTestCase {
                 apiKey: "k",
                 query: "latest swift"
             )
+            XCTFail("expected badStatusWithDetail(400, ...)")
+        } catch let OnlineCompletionError.badStatusWithDetail(code, detail) {
+            XCTAssertEqual(code, 400)
+            XCTAssertTrue(detail.contains("Unsupported tool"), detail)
+            XCTAssertTrue(detail.contains("Native web search"), detail)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        XCTAssertEqual(StubProtocol.paths, ["/v1/responses"])
+
+        StubProtocol.reset()
+        StubProtocol.respond = { _ in (400, #"{"error":{"message":"invalid model"}}"#) }
+        do {
+            _ = try await makeClient().webSearch(
+                service: service(supportsNativeWebSearch: true),
+                apiKey: "k",
+                query: "latest swift"
+            )
             XCTFail("expected badStatus(400)")
         } catch {
             XCTAssertEqual(error as? OnlineCompletionError, .badStatus(400))

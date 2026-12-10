@@ -420,7 +420,8 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     throw AgentModelProviderFailure(
                         try Self.httpFailure(
                             status: http?.statusCode ?? -1,
-                            body: String(data: data, encoding: .utf8)
+                            body: String(data: data, encoding: .utf8),
+                            injectedNativeWebSearch: configuration.injectNativeWebSearch && !Self.isStructured(request)
                         )
                     )
                 }
@@ -1960,7 +1961,11 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         )
     }
 
-    static func httpFailure(status: Int, body: String? = nil) throws -> AgentFailure {
+    static func httpFailure(
+        status: Int,
+        body: String? = nil,
+        injectedNativeWebSearch: Bool = false
+    ) throws -> AgentFailure {
         var message: String
         if status == 401 || status == 403 {
             message = "The online model service rejected the API key (HTTP \(status)). "
@@ -1978,6 +1983,12 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             let excerpt = cleaned.count > 200 ? String(cleaned.prefix(200)) + "…" : cleaned
             if !excerpt.isEmpty {
                 message += " \(excerpt)"
+            }
+            if status == 400, injectedNativeWebSearch,
+               body.localizedCaseInsensitiveContains("web_search")
+                || body.localizedCaseInsensitiveContains("tool")
+            {
+                message += " This service may not accept native web_search tool declarations; try turning off Native web search in Settings → Online models."
             }
         }
         return try AgentFailure(

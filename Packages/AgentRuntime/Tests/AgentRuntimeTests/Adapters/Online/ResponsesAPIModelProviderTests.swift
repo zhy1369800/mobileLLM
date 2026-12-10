@@ -2518,12 +2518,20 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
             authorized: authorized,
             eventSink: RecordingModelEventSink()
         )
-        guard case .failed = result.outcome else {
+        guard case .failed(let failure) = result.outcome else {
             return XCTFail("Expected HTTP 400 failure, got \(result.outcome)")
         }
         XCTAssertEqual(attempts, 1, "HTTP 400 for native web_search must not retry")
+        XCTAssertTrue(failure.safeMessage.contains("Native web search"), failure.safeMessage)
         XCTAssertEqual(capturedTools.count, 1)
         XCTAssertEqual(capturedTools.first?["type"] as? String, "web_search")
+
+        let unrelated = try ResponsesAPIModelProvider.httpFailure(
+            status: 400,
+            body: "invalid context length",
+            injectedNativeWebSearch: true
+        )
+        XCTAssertFalse(unrelated.safeMessage.contains("Native web search"), unrelated.safeMessage)
     }
 
     func testNativeWebSearchOmittedForStructuredOutputRequests() throws {

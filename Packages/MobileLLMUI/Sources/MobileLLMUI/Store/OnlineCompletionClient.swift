@@ -190,10 +190,12 @@ public struct OnlineCompletionClient: Sendable {
 
         var current = Self.preferredInitialDialect(for: base, cache: dialects)
         var lastStatus: Int?
+        var lastData: Data?
         for attempt in 0..<2 {
             let (data, response) = try await session.data(for: try makeRequest(current))
             if let http = response as? HTTPURLResponse {
                 lastStatus = http.statusCode
+                lastData = data
                 if (200...299).contains(http.statusCode) {
                     if let text = Self.extractText(data, dialect: current) {
                         dialects[base.key] = current
@@ -211,7 +213,18 @@ public struct OnlineCompletionClient: Sendable {
             }
             break
         }
-        if let lastStatus { throw OnlineCompletionError.badStatus(lastStatus) }
+        if let lastStatus {
+            if lastStatus == 400, includeNativeWebSearch,
+               let lastData, let body = String(data: lastData, encoding: .utf8),
+               body.localizedCaseInsensitiveContains("web_search")
+                || body.localizedCaseInsensitiveContains("tool")
+            {
+                let hint = "This service may not accept native web_search tool declarations; try turning off Native web search in Settings → Online models."
+                let detail = Self.extractErrorSummary(from: body).map { "\($0) \(hint)" } ?? hint
+                throw OnlineCompletionError.badStatusWithDetail(400, detail)
+            }
+            throw OnlineCompletionError.badStatus(lastStatus)
+        }
         throw OnlineCompletionError.unusableResponse
     }
 
