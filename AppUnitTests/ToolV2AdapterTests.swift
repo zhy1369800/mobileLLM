@@ -1391,10 +1391,26 @@ final class ToolV2AdapterTests: XCTestCase {
             defaults: defaults,
             settings: settings
         )
+        try container.openAICredentials.saveAPIKey("sk-native", serviceID: "svc-native")
+        try container.openAICredentials.saveAPIKey("sk-standard", serviceID: "svc-standard")
         let calculator = try AgentToolLogicalID(providerID: "builtin", name: "calculator")
         let webSearch = try AgentToolLogicalID(providerID: "builtin", name: "web_search")
         let policy = try ConversationToolPolicy(
             masterEnabled: true,
+            allowedToolIDs: [calculator, webSearch],
+            pinnedToolIDs: [calculator, webSearch],
+            selectionPolicyVersion: 1,
+            materializedFromGlobalTemplate: false
+        )
+        let withoutSearchPolicy = try ConversationToolPolicy(
+            masterEnabled: true,
+            allowedToolIDs: [calculator],
+            pinnedToolIDs: [calculator],
+            selectionPolicyVersion: 1,
+            materializedFromGlobalTemplate: false
+        )
+        let disabledToolsPolicy = try ConversationToolPolicy(
+            masterEnabled: false,
             allowedToolIDs: [calculator, webSearch],
             pinnedToolIDs: [calculator, webSearch],
             selectionPolicyVersion: 1,
@@ -1406,13 +1422,43 @@ final class ToolV2AdapterTests: XCTestCase {
             messages: [Message(role: .user, answer: "latest ai models")],
             toolPolicy: policy
         )
+        let nativeWithoutSearchConvo = Conversation(
+            modelID: OnlineModelIdentity.conversationModelID("svc-native", model: "deepseek-chat"),
+            variantID: OnlineModelIdentity.variantID,
+            messages: [Message(role: .user, answer: "latest ai models")],
+            toolPolicy: withoutSearchPolicy
+        )
+        let nativeDisabledToolsConvo = Conversation(
+            modelID: OnlineModelIdentity.conversationModelID("svc-native", model: "deepseek-chat"),
+            variantID: OnlineModelIdentity.variantID,
+            messages: [Message(role: .user, answer: "latest ai models")],
+            toolPolicy: disabledToolsPolicy
+        )
         let standardConvo = Conversation(
             modelID: OnlineModelIdentity.conversationModelID("svc-standard", model: "gpt-4o-mini"),
             variantID: OnlineModelIdentity.variantID,
             messages: [Message(role: .user, answer: "latest ai models")],
             toolPolicy: policy
         )
-        container.chat.conversations = [nativeConvo, standardConvo]
+        container.chat.conversations = [
+            nativeConvo,
+            nativeWithoutSearchConvo,
+            nativeDisabledToolsConvo,
+            standardConvo,
+        ]
+
+        func onlineConfig(model: String, configurationID: String?) throws -> ResponsesAPIConfiguration {
+            let id = try XCTUnwrap(configurationID)
+            let selection = try AgentModelSelection(
+                providerID: AgentModelProviderID(AppFrozenInputBuilder.onlineProviderID),
+                modelID: AgentModelID(model),
+                variantID: AgentModelVariantID(
+                    AppFrozenInputBuilder.onlineVariantID(configurationID: id)
+                ),
+                capabilityVersion: SemanticVersion("1.0.0")!
+            )
+            return try XCTUnwrap(config.configuration(for: selection))
+        }
 
         let nativeSnapshot = try XCTUnwrap(makeAgentSnapshot(
             container: container,
@@ -1429,6 +1475,29 @@ final class ToolV2AdapterTests: XCTestCase {
         XCTAssertEqual(nativeSnapshot.toolPolicy?.pinnedToolIDs, [calculator])
         XCTAssertTrue(nativeSnapshot.webSearchDestinations.isEmpty)
         XCTAssertNil(nativeSnapshot.webSearchOnlineServiceID)
+        XCTAssertTrue(try onlineConfig(model: "deepseek-chat", configurationID: nativeSnapshot.onlineConfigurationID).injectNativeWebSearch)
+
+        let nativeWithoutSearchSnapshot = try XCTUnwrap(makeAgentSnapshot(
+            container: container,
+            conversationID: nativeWithoutSearchConvo.id,
+            userTurnID: nativeWithoutSearchConvo.messages[0].id,
+            text: "latest ai models",
+            imageRefs: [],
+            downloadBase: directory,
+            onlineConfigBox: config
+        ))
+        XCTAssertFalse(try onlineConfig(model: "deepseek-chat", configurationID: nativeWithoutSearchSnapshot.onlineConfigurationID).injectNativeWebSearch)
+
+        let nativeDisabledToolsSnapshot = try XCTUnwrap(makeAgentSnapshot(
+            container: container,
+            conversationID: nativeDisabledToolsConvo.id,
+            userTurnID: nativeDisabledToolsConvo.messages[0].id,
+            text: "latest ai models",
+            imageRefs: [],
+            downloadBase: directory,
+            onlineConfigBox: config
+        ))
+        XCTAssertFalse(try onlineConfig(model: "deepseek-chat", configurationID: nativeDisabledToolsSnapshot.onlineConfigurationID).injectNativeWebSearch)
 
         let standardSnapshot = try XCTUnwrap(makeAgentSnapshot(
             container: container,
@@ -1443,6 +1512,7 @@ final class ToolV2AdapterTests: XCTestCase {
         XCTAssertEqual(standardSnapshot.toolPolicy?.allowedToolIDs, [calculator, webSearch])
         XCTAssertFalse(standardSnapshot.webSearchDestinations.isEmpty)
         XCTAssertEqual(standardSnapshot.webSearchOnlineServiceID, "svc-standard")
+        XCTAssertFalse(try onlineConfig(model: "gpt-4o-mini", configurationID: standardSnapshot.onlineConfigurationID).injectNativeWebSearch)
     }
 
     @MainActor

@@ -22,6 +22,8 @@ public struct ResponsesAPIConfiguration: Sendable, Equatable {
     public let disableAutoRetry: Bool
     /// True when this online model accepts image attachments (multimodal vision input).
     public let supportsVision: Bool
+    /// True when `{"type": "web_search"}` should be injected into the wire `tools` array.
+    public let injectNativeWebSearch: Bool
 
     public static let defaultServiceID = "responses-api-key"
 
@@ -32,7 +34,8 @@ public struct ResponsesAPIConfiguration: Sendable, Equatable {
         reasoningEffort: ReasoningEffort? = nil,
         maximumOutputTokens: UInt64? = nil,
         disableAutoRetry: Bool = false,
-        supportsVision: Bool = false
+        supportsVision: Bool = false,
+        injectNativeWebSearch: Bool = false
     ) {
         self.serviceID = serviceID
         self.baseURL = baseURL
@@ -41,6 +44,7 @@ public struct ResponsesAPIConfiguration: Sendable, Equatable {
         self.maximumOutputTokens = maximumOutputTokens
         self.disableAutoRetry = disableAutoRetry
         self.supportsVision = supportsVision
+        self.injectNativeWebSearch = injectNativeWebSearch
     }
 }
 
@@ -295,6 +299,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
                     omitReasoning: omitReasoning,
+                    includeNativeWebSearch: configuration.injectNativeWebSearch,
                     stream: true
                 )
             case .deepSeekChatCompletions:
@@ -308,6 +313,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                     maxOutputTokensOverride: maxOutputTokensOverride,
                     reasoningEffort: configuration.reasoningEffort,
                     omitReasoning: omitReasoning,
+                    includeNativeWebSearch: configuration.injectNativeWebSearch,
                     stream: true
                 )
             }
@@ -1264,6 +1270,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
         omitReasoning: Bool = false,
+        includeNativeWebSearch: Bool = false,
         stream: Bool = false
     ) throws -> Data {
         let parameters = request.generationParameters
@@ -1309,7 +1316,13 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         } else if parameters.thinkingMode == .enabled, let effectiveEffort {
             fields["reasoning_effort"] = .string(effectiveEffort == .low ? "low" : "high")
         }
-        let tools = chatCompletionsToolsPayload(request.advertisedTools)
+        let filteredDescriptors = includeNativeWebSearch
+            ? request.advertisedTools.filter { $0.id.logicalID.name != "web_search" }
+            : request.advertisedTools
+        var tools = chatCompletionsToolsPayload(filteredDescriptors)
+        if includeNativeWebSearch {
+            tools.append(.object(["type": .string("web_search")]))
+        }
         // Omitting tools while replaying native tool history can make DeepSeek leak its internal
         // DSML envelope into content. An explicit empty catalog and choice preserve our boundary.
         fields["tools"] = .array(tools)
@@ -1511,6 +1524,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         maxOutputTokensOverride: UInt64? = nil,
         reasoningEffort: ReasoningEffort? = nil,
         omitReasoning: Bool = false,
+        includeNativeWebSearch: Bool = false,
         stream: Bool = false
     ) throws -> Data {
         let parameters = request.generationParameters
@@ -1577,7 +1591,13 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 fields["reasoning"] = .object(["effort": .string(effectiveEffort.rawValue)])
             }
         }
-        let tools = try toolsPayload(request.advertisedTools)
+        let filteredDescriptors = includeNativeWebSearch
+            ? request.advertisedTools.filter { $0.id.logicalID.name != "web_search" }
+            : request.advertisedTools
+        var tools = try toolsPayload(filteredDescriptors)
+        if includeNativeWebSearch {
+            tools.append(.object(["type": .string("web_search")]))
+        }
         // Some compatible gateways reject an empty array; omitting it is equivalent for every client
         // that supports the Responses API shape.
         if !tools.isEmpty {

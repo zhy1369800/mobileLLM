@@ -874,6 +874,7 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
         let maximumOutputTokens: Int?
         let disableAutoRetry: Bool
         let supportsVision: Bool
+        let injectNativeWebSearch: Bool
     }
 
     private let lock = NSLock()
@@ -888,6 +889,7 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
         maximumOutputTokens: Int? = nil,
         disableAutoRetry: Bool = false,
         supportsVision: Bool = false,
+        injectNativeWebSearch: Bool = false,
         credentials: any OpenAICredentialStoring
     ) {
         self.credentials = credentials
@@ -898,7 +900,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
                 modelID: modelID,
                 maximumOutputTokens: maximumOutputTokens,
                 disableAutoRetry: disableAutoRetry,
-                supportsVision: supportsVision
+                supportsVision: supportsVision,
+                injectNativeWebSearch: injectNativeWebSearch
             )
         }
     }
@@ -912,7 +915,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
         reasoningEffort: ReasoningEffort? = nil,
         maximumOutputTokens: Int? = nil,
         disableAutoRetry: Bool = false,
-        supportsVision: Bool = false
+        supportsVision: Bool = false,
+        injectNativeWebSearch: Bool = false
     ) -> String {
         let configurationID = StableDigest.fingerprint(
             domain: "mobilellm.responses-configuration.v1",
@@ -924,6 +928,7 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
                 Data(String(maximumOutputTokens ?? 0).utf8),
                 Data([disableAutoRetry ? 1 : 0]),
                 Data([supportsVision ? 1 : 0]),
+                Data([injectNativeWebSearch ? 1 : 0]),
             ]
         ).rawValue
         let entry = Entry(
@@ -932,7 +937,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
             reasoningEffort: reasoningEffort,
             maximumOutputTokens: maximumOutputTokens,
             disableAutoRetry: disableAutoRetry,
-            supportsVision: supportsVision
+            supportsVision: supportsVision,
+            injectNativeWebSearch: injectNativeWebSearch
         )
         lock.withLock {
             if entries[configurationID] == nil { insertionOrder.append(configurationID) }
@@ -962,7 +968,8 @@ public final class OpenAIOnlineConfigurationBox: @unchecked Sendable {
                 maximumOutputTokens: entry.maximumOutputTokens
                     .flatMap { $0 > 0 ? UInt64($0) : nil },
                 disableAutoRetry: entry.disableAutoRetry,
-                supportsVision: entry.supportsVision
+                supportsVision: entry.supportsVision,
+                injectNativeWebSearch: entry.injectNativeWebSearch
             )
         }
     }

@@ -503,14 +503,18 @@ struct MobileLLMApp: App {
         // recovery fails closed instead of redirecting data. Reasoning effort has three finite values.
         for service in container.settings.onlineServices {
             for effort in ReasoningEffort.allCases {
-                onlineConfigBox.update(
-                    serviceID: service.id,
-                    baseURL: service.baseURL,
-                    modelID: service.modelID,
-                    reasoningEffort: effort,
-                    maximumOutputTokens: service.maximumOutputTokens,
-                    disableAutoRetry: service.disableAutoRetry
-                )
+                for injectNativeWebSearch in (service.supportsNativeWebSearch ? [false, true] : [false]) {
+                    onlineConfigBox.update(
+                        serviceID: service.id,
+                        baseURL: service.baseURL,
+                        modelID: service.modelID,
+                        reasoningEffort: effort,
+                        maximumOutputTokens: service.maximumOutputTokens,
+                        disableAutoRetry: service.disableAutoRetry,
+                        supportsVision: service.supportsVision,
+                        injectNativeWebSearch: injectNativeWebSearch
+                    )
+                }
             }
         }
         // Attach the durable agent runtime (spec §6 / §20): SQLite journal, artifact store, local
@@ -1198,20 +1202,6 @@ func makeAgentSnapshot(
     let onlineService = onlineParts.flatMap { parts in
         container.settings.onlineServices.first { $0.id == parts.serviceID }
     }
-    let onlineConfigurationID: String?
-    if let onlineParts, let onlineService {
-        onlineConfigurationID = onlineConfigBox.update(
-            serviceID: onlineParts.serviceID,
-            baseURL: onlineService.baseURL,
-            modelID: onlineParts.model,
-            reasoningEffort: conversation.reasoningEffort ?? .medium,
-            maximumOutputTokens: onlineService.maximumOutputTokens,
-            disableAutoRetry: onlineService.disableAutoRetry,
-            supportsVision: onlineService.supportsVision
-        )
-    } else {
-        onlineConfigurationID = nil
-    }
 
     let onlineModelID = onlineParts?.model
     // Online runs need no local weights, so a device with zero installed models can still send. The
@@ -1263,7 +1253,7 @@ func makeAgentSnapshot(
         maxTokens = container.settings.maxTokens
     }
     let toolsEnabled = conversation.toolPolicy?.masterEnabled ?? container.settings.toolsEnabled
-    let suppressClientWebSearch = onlineService?.supportsNativeWebSearch == true
+    let suppressClientWebSearch = (onlineParts != nil) && (onlineService?.supportsNativeWebSearch == true)
     let onlineDirectVision = (onlineParts != nil) && (onlineService?.supportsVision == true)
     let visionService = container.settings.visionOnlineService
     var localToolNames: [String]
@@ -1274,6 +1264,24 @@ func makeAgentSnapshot(
             .sorted()
     } else {
         localToolNames = container.settings.builtInToolConfig.enabled.map(\.rawValue).sorted()
+    }
+    let injectNativeWebSearch = suppressClientWebSearch
+        && toolsEnabled
+        && localToolNames.contains("web_search")
+    let onlineConfigurationID: String?
+    if let onlineParts, let onlineService {
+        onlineConfigurationID = onlineConfigBox.update(
+            serviceID: onlineParts.serviceID,
+            baseURL: onlineService.baseURL,
+            modelID: onlineParts.model,
+            reasoningEffort: conversation.reasoningEffort ?? .medium,
+            maximumOutputTokens: onlineService.maximumOutputTokens,
+            disableAutoRetry: onlineService.disableAutoRetry,
+            supportsVision: onlineService.supportsVision,
+            injectNativeWebSearch: injectNativeWebSearch
+        )
+    } else {
+        onlineConfigurationID = nil
     }
     let visionToolUsesCloudModel = !onlineDirectVision
         && container.settings.isVisionToolEnabled

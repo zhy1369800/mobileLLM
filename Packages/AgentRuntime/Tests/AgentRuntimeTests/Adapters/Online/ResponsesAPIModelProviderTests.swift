@@ -2332,4 +2332,162 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
         XCTAssertEqual(chatParts[2]["type"] as? String, "file")
     }
 
+    func testNativeWebSearchToolPayloadInjectionForBothDialects() throws {
+        let webSearchTool = try ModelFixture.tool(name: "web_search")
+        let calculatorTool = try ModelFixture.tool(name: "calculator")
+        let emptyFixture = try ModelFixture(
+            location: .remote,
+            advertisedTools: [],
+            providerID: ResponsesAPIModelProvider.providerID,
+            modelID: "gpt-4o"
+        )
+        let mixedFixture = try ModelFixture(
+            location: .remote,
+            advertisedTools: [webSearchTool, calculatorTool],
+            providerID: ResponsesAPIModelProvider.providerID,
+            modelID: "gpt-4o"
+        )
+
+        let responsesEmpty = try ResponsesAPIModelProvider.requestBody(
+            request: emptyFixture.request,
+            baseURL: "https://api.openai.com/v1",
+            includeNativeWebSearch: true
+        )
+        let responsesEmptyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: responsesEmpty) as? [String: Any])
+        let responsesEmptyTools = try XCTUnwrap(responsesEmptyJSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(responsesEmptyTools.count, 1)
+        XCTAssertEqual(responsesEmptyTools[0]["type"] as? String, "web_search")
+        XCTAssertNil(responsesEmptyTools[0]["name"])
+
+        let responsesMixed = try ResponsesAPIModelProvider.requestBody(
+            request: mixedFixture.request,
+            baseURL: "https://api.openai.com/v1",
+            includeNativeWebSearch: true
+        )
+        let responsesMixedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: responsesMixed) as? [String: Any])
+        let responsesMixedTools = try XCTUnwrap(responsesMixedJSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(responsesMixedTools.count, 2)
+        XCTAssertEqual(responsesMixedTools[0]["type"] as? String, "function")
+        XCTAssertEqual(responsesMixedTools[0]["name"] as? String, "calculator")
+        XCTAssertEqual(responsesMixedTools[1]["type"] as? String, "web_search")
+
+        let chatEmpty = try ResponsesAPIModelProvider.chatCompletionsRequestBody(
+            request: emptyFixture.request,
+            includeNativeWebSearch: true
+        )
+        let chatEmptyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: chatEmpty) as? [String: Any])
+        let chatEmptyTools = try XCTUnwrap(chatEmptyJSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(chatEmptyTools.count, 1)
+        XCTAssertEqual(chatEmptyTools[0]["type"] as? String, "web_search")
+        XCTAssertEqual(chatEmptyJSON["tool_choice"] as? String, "auto")
+
+        let chatMixed = try ResponsesAPIModelProvider.chatCompletionsRequestBody(
+            request: mixedFixture.request,
+            includeNativeWebSearch: true
+        )
+        let chatMixedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: chatMixed) as? [String: Any])
+        let chatMixedTools = try XCTUnwrap(chatMixedJSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(chatMixedTools.count, 2)
+        XCTAssertEqual(chatMixedTools[0]["type"] as? String, "function")
+        let fn = try XCTUnwrap(chatMixedTools[0]["function"] as? [String: Any])
+        XCTAssertEqual(fn["name"] as? String, "calculator")
+        XCTAssertEqual(chatMixedTools[1]["type"] as? String, "web_search")
+        XCTAssertEqual(chatMixedJSON["tool_choice"] as? String, "auto")
+    }
+
+    func testNativeWebSearchDoesNotRetryOnHTTP400() async throws {
+        nonisolated(unsafe) var attempts = 0
+        nonisolated(unsafe) var capturedTools: [[String: Any]] = []
+        MockResponsesURLProtocol.handler = { request in
+            attempts += 1
+            let bodyText = MockResponsesURLProtocol.requestBodyString(request)
+            if let data = bodyText.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let tools = json["tools"] as? [[String: Any]] {
+                capturedTools = tools
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 400,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(#"{"error":{"message":"Unsupported tool type web_search"}}"#.utf8))
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockResponsesURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer {
+            MockResponsesURLProtocol.handler = nil
+            MockResponsesURLProtocol.capturedRequest = nil
+            MockResponsesURLProtocol.requestCount = 0
+        }
+
+        let provider = try ResponsesAPIModelProvider(
+            configurationProvider: {
+                ResponsesAPIConfiguration(
+                    baseURL: "https://gateway.example/v1",
+                    apiKey: "sk-test",
+                    disableAutoRetry: false,
+                    injectNativeWebSearch: true
+                )
+            },
+            session: session
+        )
+        let fixture = try ModelFixture(
+            location: .remote,
+            thinkingMode: .disabled,
+            providerID: ResponsesAPIModelProvider.providerID,
+            remoteDestination: "openai.responses:responses-api-key:fixture-model"
+        )
+        let cloudPolicy = try AgentModelPolicy(
+            localOnly: false,
+            allowedSelections: [fixture.request.selection],
+            strategy: .pinned,
+            requiredCapabilities: AgentModelCapabilitySet([])
+        )
+        let cloudContext = try ModelPreparationContext(
+            conversationID: fixture.context.conversationID,
+            modelPolicy: cloudPolicy,
+            capabilityGrant: fixture.context.capabilityGrant,
+            authorizationPayload: fixture.context.authorizationPayload,
+            maximumRequestBytes: fixture.context.maximumRequestBytes,
+            maximumResponseBytes: fixture.context.maximumResponseBytes,
+            timeoutMilliseconds: fixture.context.timeoutMilliseconds
+        )
+        let prepared = try await AgentModelRequestPreparer().prepare(
+            provider: provider,
+            request: fixture.request,
+            context: cloudContext
+        )
+        let policy = TestApprovalPolicyEngine()
+        let authorization = try await policy.bindLocalPolicy(
+            prepared: prepared.preparedRequest.externalOperation,
+            approvalID: ApprovalID(rawValue: ModelFixture.uuid(6)),
+            trustedRunAuthority: fixture.authority,
+            at: AgentTimestamp(rawValue: 1_000)
+        )
+        let authorized = AuthorizedAgentModelAttempt(
+            preparedAttempt: prepared,
+            request: try AuthorizedModelRequest(
+                request: fixture.request,
+                authorization: authorization,
+                clock: FixedAuthorizationClock(),
+                policyValidator: policy,
+                attemptLedger: TestAttemptLedger()
+            )
+        )
+        let result = try await AgentModelExecutor().execute(
+            provider: provider,
+            authorized: authorized,
+            eventSink: RecordingModelEventSink()
+        )
+        guard case .failed = result.outcome else {
+            return XCTFail("Expected HTTP 400 failure, got \(result.outcome)")
+        }
+        XCTAssertEqual(attempts, 1, "HTTP 400 for native web_search must not retry")
+        XCTAssertEqual(capturedTools.count, 1)
+        XCTAssertEqual(capturedTools.first?["type"] as? String, "web_search")
+    }
+
 }

@@ -138,6 +138,7 @@ public struct OnlineCompletionClient: Sendable {
         messages: [Message],
         temperature: Double = 0.2,
         maxOutputTokens: Int = 512,
+        includeNativeWebSearch: Bool = false,
         timeout: TimeInterval = 30
     ) async throws -> String {
         guard let base = Self.requestBase(for: service),
@@ -175,11 +176,14 @@ public struct OnlineCompletionClient: Sendable {
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
             request.timeoutInterval = timeout
-            let body: [String: Any] = dialect == .responses
+            var body: [String: Any] = dialect == .responses
                 ? ["model": model, "input": payload, "temperature": temperature,
                    "max_output_tokens": maxOutputTokens]
                 : ["model": model, "messages": chatPayload, "temperature": temperature,
                    "max_tokens": maxOutputTokens]
+            if includeNativeWebSearch {
+                body["tools"] = [["type": "web_search"]]
+            }
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             return request
         }
@@ -233,6 +237,7 @@ public struct OnlineCompletionClient: Sendable {
             messages: messages,
             temperature: 0.2,
             maxOutputTokens: 1024,
+            includeNativeWebSearch: service.supportsNativeWebSearch,
             timeout: timeout
         )
     }
@@ -654,10 +659,14 @@ public struct OnlineCompletionClient: Sendable {
         if dialect == .responses {
             // Responses API: simplified top-level "output_text", or structured output[].content[].text.
             if let text = json["output_text"] as? String { return text }
-            guard let output = json["output"] as? [[String: Any]],
-                  let message = output.first(where: { ($0["type"] as? String) == "message" }),
-                  let content = message["content"] as? [[String: Any]] else { return nil }
-            return content.compactMap { $0["text"] as? String }.joined()
+            guard let output = json["output"] as? [[String: Any]] else { return nil }
+            let messages = output.filter { ($0["type"] as? String) == "message" }
+            guard !messages.isEmpty else { return nil }
+            return messages
+                .compactMap { $0["content"] as? [[String: Any]] }
+                .flatMap { $0 }
+                .compactMap { $0["text"] as? String }
+                .joined()
         }
         guard let choices = json["choices"] as? [[String: Any]],
               let first = choices.first,
