@@ -1316,11 +1316,12 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         } else if parameters.thinkingMode == .enabled, let effectiveEffort {
             fields["reasoning_effort"] = .string(effectiveEffort == .low ? "low" : "high")
         }
-        let filteredDescriptors = includeNativeWebSearch
+        let effectiveNativeWebSearch = includeNativeWebSearch && !Self.isStructured(request)
+        let filteredDescriptors = effectiveNativeWebSearch
             ? request.advertisedTools.filter { $0.id.logicalID.name != "web_search" }
             : request.advertisedTools
         var tools = chatCompletionsToolsPayload(filteredDescriptors)
-        if includeNativeWebSearch {
+        if effectiveNativeWebSearch {
             tools.append(.object(["type": .string("web_search")]))
         }
         // Omitting tools while replaying native tool history can make DeepSeek leak its internal
@@ -1591,11 +1592,12 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
                 fields["reasoning"] = .object(["effort": .string(effectiveEffort.rawValue)])
             }
         }
-        let filteredDescriptors = includeNativeWebSearch
+        let effectiveNativeWebSearch = includeNativeWebSearch && !Self.isStructured(request)
+        let filteredDescriptors = effectiveNativeWebSearch
             ? request.advertisedTools.filter { $0.id.logicalID.name != "web_search" }
             : request.advertisedTools
         var tools = try toolsPayload(filteredDescriptors)
-        if includeNativeWebSearch {
+        if effectiveNativeWebSearch {
             tools.append(.object(["type": .string("web_search")]))
         }
         // Some compatible gateways reject an empty array; omitting it is equivalent for every client

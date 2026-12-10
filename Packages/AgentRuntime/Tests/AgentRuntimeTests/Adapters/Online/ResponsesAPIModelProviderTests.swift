@@ -2490,4 +2490,32 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
         XCTAssertEqual(capturedTools.first?["type"] as? String, "web_search")
     }
 
+    func testNativeWebSearchOmittedForStructuredOutputRequests() throws {
+        let schema = try ModelFixture.tool(name: "calculator").inputSchema
+        let fixture = try ModelFixture(
+            location: .remote,
+            advertisedTools: [],
+            providerID: ResponsesAPIModelProvider.providerID,
+            modelID: "gpt-4o",
+            outputRequirement: .structured(schema)
+        )
+
+        let responsesBody = try ResponsesAPIModelProvider.requestBody(
+            request: fixture.request,
+            baseURL: "https://api.openai.com/v1",
+            includeNativeWebSearch: true
+        )
+        let responsesJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: responsesBody) as? [String: Any])
+        XCTAssertNil(responsesJSON["tools"])
+
+        let chatBody = try ResponsesAPIModelProvider.chatCompletionsRequestBody(
+            request: fixture.request,
+            includeNativeWebSearch: true
+        )
+        let chatJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: chatBody) as? [String: Any])
+        let chatTools = try XCTUnwrap(chatJSON["tools"] as? [[String: Any]])
+        XCTAssertTrue(chatTools.isEmpty)
+        XCTAssertEqual(chatJSON["tool_choice"] as? String, "none")
+    }
+
 }
