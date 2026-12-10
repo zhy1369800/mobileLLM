@@ -1318,7 +1318,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         }
         let effectiveNativeWebSearch = includeNativeWebSearch && !Self.isStructured(request)
         let filteredDescriptors = effectiveNativeWebSearch
-            ? request.advertisedTools.filter { $0.id.logicalID.name != "web_search" }
+            ? request.advertisedTools.filter { !($0.id.logicalID.providerID == "builtin" && $0.id.logicalID.name == "web_search") }
             : request.advertisedTools
         var tools = chatCompletionsToolsPayload(filteredDescriptors)
         if effectiveNativeWebSearch {
@@ -1594,7 +1594,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
         }
         let effectiveNativeWebSearch = includeNativeWebSearch && !Self.isStructured(request)
         let filteredDescriptors = effectiveNativeWebSearch
-            ? request.advertisedTools.filter { $0.id.logicalID.name != "web_search" }
+            ? request.advertisedTools.filter { !($0.id.logicalID.providerID == "builtin" && $0.id.logicalID.name == "web_search") }
             : request.advertisedTools
         var tools = try toolsPayload(filteredDescriptors)
         if effectiveNativeWebSearch {

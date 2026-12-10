@@ -1293,7 +1293,7 @@ struct SettingsView: View {
         let base = "Your chats, prompts, and models stay on this device — no account and no telemetry."
         var additions: [String] = []
         if settings.toolsEnabled {
-            additions.append("Tools allow the model to query external sources (web search, Wikipedia, MCP, system calendars) when explicitly invoked.")
+            additions.append("Tools allow the model to query external sources (web search, Wikipedia, MCP, system calendars) when invoked, including server-side native web search on enabled online services.")
         }
         if !settings.onlineServices.isEmpty {
             additions.append("Online model requests are sent to configured provider endpoints.")

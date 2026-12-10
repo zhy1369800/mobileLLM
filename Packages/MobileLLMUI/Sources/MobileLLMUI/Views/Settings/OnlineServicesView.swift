@@ -177,7 +177,7 @@ private struct OnlineServiceEditorView: View {
                 Toggle(isOn: $supportsNativeWebSearch) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Native web search").font(.subheadline).foregroundStyle(Theme.textPrimary)
-                        Text("This service searches the web server-side. Omits the app's web_search tool for this model to avoid duplicate searches.")
+                        Text(#"This service searches the web server-side. When web search is enabled, sends {"type":"web_search"} to the server and omits the app's local web_search tool."#)
                             .font(.caption).foregroundStyle(Theme.textTertiary)
                     }
                 }

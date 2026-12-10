@@ -2393,6 +2393,42 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
         XCTAssertEqual(fn["name"] as? String, "calculator")
         XCTAssertEqual(chatMixedTools[1]["type"] as? String, "web_search")
         XCTAssertEqual(chatMixedJSON["tool_choice"] as? String, "auto")
+
+        let mcpWebSearch = try MCPToolV2Adapter.descriptor(
+            spec: MCPToolSpec(name: "web_search", description: "MCP search", inputSchemaJSON: "{\"type\":\"object\"}"),
+            serverStableID: UUID(),
+            trustRevision: "test"
+        )
+        let mcpWireName = try XCTUnwrap(ModelToolNames.bindings(for: [mcpWebSearch]).first?.wireName)
+        let mcpFixture = try ModelFixture(
+            location: .remote,
+            advertisedTools: [mcpWebSearch],
+            providerID: ResponsesAPIModelProvider.providerID,
+            modelID: "gpt-4o"
+        )
+        let responsesMCP = try ResponsesAPIModelProvider.requestBody(
+            request: mcpFixture.request,
+            baseURL: "https://api.openai.com/v1",
+            includeNativeWebSearch: true
+        )
+        let responsesMCPJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: responsesMCP) as? [String: Any])
+        let responsesMCPTools = try XCTUnwrap(responsesMCPJSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(responsesMCPTools.count, 2)
+        XCTAssertEqual(responsesMCPTools[0]["type"] as? String, "function")
+        XCTAssertEqual(responsesMCPTools[0]["name"] as? String, mcpWireName)
+        XCTAssertEqual(responsesMCPTools[1]["type"] as? String, "web_search")
+
+        let chatMCP = try ResponsesAPIModelProvider.chatCompletionsRequestBody(
+            request: mcpFixture.request,
+            includeNativeWebSearch: true
+        )
+        let chatMCPJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: chatMCP) as? [String: Any])
+        let chatMCPTools = try XCTUnwrap(chatMCPJSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(chatMCPTools.count, 2)
+        XCTAssertEqual(chatMCPTools[0]["type"] as? String, "function")
+        let mcpFn = try XCTUnwrap(chatMCPTools[0]["function"] as? [String: Any])
+        XCTAssertEqual(mcpFn["name"] as? String, mcpWireName)
+        XCTAssertEqual(chatMCPTools[1]["type"] as? String, "web_search")
     }
 
     func testNativeWebSearchDoesNotRetryOnHTTP400() async throws {
