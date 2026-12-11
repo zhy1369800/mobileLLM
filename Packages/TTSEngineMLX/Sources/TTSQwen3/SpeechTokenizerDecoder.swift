@@ -699,39 +699,46 @@ public class SpeechTokenizerDecoder: Module {
     public func chunkedDecode(codes: MLXArray, chunkSize: Int = 25, leftContext: Int = 10) -> MLXArray {
         let numFrames = codes.dim(2)  // [B, 16, T]
         let samplesPerFrame = 1920    // 24000 / 12.5
+        let compiledFrameCount = chunkSize + leftContext
 
-        if numFrames <= chunkSize + leftContext {
-            // Short enough to decode in one pass
-            return executeDecoder(codes)
+        if numFrames <= compiledFrameCount {
+            // Short enough to decode in one pass; only reuse the compiled graph on exact window matches.
+            return executeDecoder(codes, allowCompiled: numFrames == compiledFrameCount)
         }
 
         var audioChunks: [MLXArray] = []
 
         var offset = 0
         while offset < numFrames {
-            let chunkEnd = min(offset + chunkSize, numFrames)
-            let contextStart = max(offset - leftContext, 0)
-            let actualContext = offset - contextStart
+            let keptChunk: MLXArray? = autoreleasepool {
+                let chunkEnd = min(offset + chunkSize, numFrames)
+                let contextStart = max(offset - leftContext, 0)
+                let actualContext = offset - contextStart
 
-            let chunkCodes = codes[0..., 0..., contextStart..<chunkEnd]  // [B, 16, contextFrames + chunkFrames]
-            let chunkWaveform = executeDecoder(chunkCodes)  // [B, T_samples, 1]
+                let chunkCodes = codes[0..., 0..., contextStart..<chunkEnd]  // [B, 16, contextFrames + chunkFrames]
+                let allowCompiled = chunkCodes.dim(2) == compiledFrameCount
+                let chunkWaveform = executeDecoder(chunkCodes, allowCompiled: allowCompiled)  // [B, T_samples, 1]
 
-            // Each frame expands to exactly 1920 samples. Remove the overlapping
-            // context, bounding the slice to the available output defensively.
-            let trimSamples = min(actualContext * samplesPerFrame, chunkWaveform.dim(1))
-            let totalSamples = chunkWaveform.dim(1)
-            guard trimSamples < totalSamples else {
-                offset = chunkEnd
-                continue
+                // Each frame expands to exactly 1920 samples. Remove the overlapping
+                // context, bounding the slice to the available output defensively.
+                let trimSamples = min(actualContext * samplesPerFrame, chunkWaveform.dim(1))
+                let totalSamples = chunkWaveform.dim(1)
+                guard trimSamples < totalSamples else {
+                    return nil
+                }
+                let kept = chunkWaveform[0..., trimSamples..<totalSamples, 0...]
+
+                // Eval each chunk to free intermediate decoder tensors (480x upsample).
+                // Without this, all chunks' intermediates stay in memory as lazy graph nodes.
+                eval(kept)
+                Memory.clearCache()
+                return kept
             }
-            let kept = chunkWaveform[0..., trimSamples..<totalSamples, 0...]
 
-            // Eval each chunk to free intermediate decoder tensors (480x upsample).
-            // Without this, all chunks' intermediates stay in memory as lazy graph nodes.
-            eval(kept)
-
-            audioChunks.append(kept)
-            offset = chunkEnd
+            if let keptChunk {
+                audioChunks.append(keptChunk)
+            }
+            offset = min(offset + chunkSize, numFrames)
         }
 
         return concatenated(audioChunks, axis: 1)

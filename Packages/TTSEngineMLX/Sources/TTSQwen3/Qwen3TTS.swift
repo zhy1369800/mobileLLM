@@ -197,6 +197,7 @@ public class Qwen3TTSModel {
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
+        defer { Memory.clearCache() }
 
         // Stage 1: Prepare text tokens and codec prefix
         let textTokens = prepareTextTokens(text: text, tokenizer: tokenizer)
@@ -1697,60 +1698,62 @@ public class Qwen3TTSModel {
             1..<safeMaxTokens,
             checkCancellation: checkCancellation
         ) { iterIdx in
-            // Text side: next trailing text embed or tts_pad
-            let textEmbed: MLXArray
-            let trailingLen = trailingTextHidden.dim(1)
-            if trailingIdx < trailingLen {
-                textEmbed = trailingTextHidden[0..., trailingIdx..<(trailingIdx + 1), 0...]
-                trailingIdx += 1
-            } else {
-                textEmbed = ttsPadEmbed
+            try autoreleasepool {
+                // Text side: next trailing text embed or tts_pad
+                let textEmbed: MLXArray
+                let trailingLen = trailingTextHidden.dim(1)
+                if trailingIdx < trailingLen {
+                    textEmbed = trailingTextHidden[0..., trailingIdx..<(trailingIdx + 1), 0...]
+                    trailingIdx += 1
+                } else {
+                    textEmbed = ttsPadEmbed
+                }
+
+                // Codec side: sum all 16 codebook embeddings (codebook 0 + 15 code predictor groups)
+                let codecEmbed = talker.embedCodec(
+                    MLXArray([nextToken]).expandedDimensions(axis: 0))  // [1, 1, D] — codebook 0
+                    + codePredictor.batchEmbedAllGroups(codeTokens)     // [1, 1, D] — groups 1-15
+
+                // Next input = text + codec (element-wise sum)
+                let stepEmbeds = textEmbed + codecEmbed  // [1, 1, D]
+
+                (logits, hiddenStates, newCache) = executeTalkerStep(
+                    embeds: stepEmbeds, offset: step, cache: talkerCache!)
+                talkerCache = newCache
+
+                nextToken = sampleToken(
+                    logits: logits,
+                    config: sampling,
+                    generatedTokens: generatedFirstCodebook,
+                    suppressRange: (2048, 3072),
+                    eosTokenId: CodecTokens.codecEos)
+
+                if nextToken == Int32(CodecTokens.codecEos) { return false }
+
+                generatedFirstCodebook.append(nextToken)
+                generatedAllCodebooks[0].append(nextToken)
+
+                // Code predictor for this timestep
+                let stepHidden = hiddenStates  // [1, 1, D]
+                codeTokens = predictCodebooksForTimestep(
+                    hiddenState: stepHidden,
+                    firstCodebookToken: nextToken,
+                    cpSamplingConfig: cpSamplingConfig)
+                try checkCancellation()
+                for (i, token) in codeTokens.enumerated() {
+                    generatedAllCodebooks[i + 1].append(token)
+                }
+
+                step += 1
+
+                if iterIdx % 50 == 0 {
+                    let estSec = Double(generatedFirstCodebook.count) / 12.5
+                    AudioLog.inference.debug(
+                        "Talker: \(generatedFirstCodebook.count, privacy: .public) tokens (~\(String(format: "%.1f", estSec), privacy: .public)s audio)")
+                }
+
+                return true
             }
-
-            // Codec side: sum all 16 codebook embeddings (codebook 0 + 15 code predictor groups)
-            let codecEmbed = talker.embedCodec(
-                MLXArray([nextToken]).expandedDimensions(axis: 0))  // [1, 1, D] — codebook 0
-                + codePredictor.batchEmbedAllGroups(codeTokens)     // [1, 1, D] — groups 1-15
-
-            // Next input = text + codec (element-wise sum)
-            let stepEmbeds = textEmbed + codecEmbed  // [1, 1, D]
-
-            (logits, hiddenStates, newCache) = executeTalkerStep(
-                embeds: stepEmbeds, offset: step, cache: talkerCache!)
-            talkerCache = newCache
-
-            nextToken = sampleToken(
-                logits: logits,
-                config: sampling,
-                generatedTokens: generatedFirstCodebook,
-                suppressRange: (2048, 3072),
-                eosTokenId: CodecTokens.codecEos)
-
-            if nextToken == Int32(CodecTokens.codecEos) { return false }
-
-            generatedFirstCodebook.append(nextToken)
-            generatedAllCodebooks[0].append(nextToken)
-
-            // Code predictor for this timestep
-            let stepHidden = hiddenStates  // [1, 1, D]
-            codeTokens = predictCodebooksForTimestep(
-                hiddenState: stepHidden,
-                firstCodebookToken: nextToken,
-                cpSamplingConfig: cpSamplingConfig)
-            try checkCancellation()
-            for (i, token) in codeTokens.enumerated() {
-                generatedAllCodebooks[i + 1].append(token)
-            }
-
-            step += 1
-
-            if iterIdx % 50 == 0 {
-                let estSec = Double(generatedFirstCodebook.count) / 12.5
-                AudioLog.inference.debug(
-                    "Talker: \(generatedFirstCodebook.count, privacy: .public) tokens (~\(String(format: "%.1f", estSec), privacy: .public)s audio)")
-            }
-
-            return true
         }
 
         let numFrames = generatedFirstCodebook.count
