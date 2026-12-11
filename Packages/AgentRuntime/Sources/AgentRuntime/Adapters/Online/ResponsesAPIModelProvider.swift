@@ -2,6 +2,7 @@
 
 @_spi(AgentRuntime) import AgentContracts
 import Foundation
+import LLMCore
 
 /// One OpenAI-compatible service configuration, injected by the app at assembly time. The API key
 /// lives in the device Keychain; the app reads it once and hands it here.
@@ -258,9 +259,7 @@ public final class ResponsesAPIModelProvider: AgentModelProvider, @unchecked Sen
             throw AgentModelProviderFailure(try Self.configurationMissingFailure())
         }
         guard let baseURL = URL(string: configuration.baseURL),
-              let scheme = baseURL.scheme?.lowercased(),
-              scheme == "https",
-              baseURL.host?.isEmpty == false
+              OnlineBaseURLPolicy.isValid(baseURL)
         else {
             throw AgentModelProviderFailure(try Self.invalidBaseURLFailure())
         }

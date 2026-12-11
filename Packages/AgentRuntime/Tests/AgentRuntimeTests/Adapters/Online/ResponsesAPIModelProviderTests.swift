@@ -1164,6 +1164,95 @@ final class ResponsesAPIModelProviderTests: XCTestCase {
         XCTAssertEqual(failure.code, "model.online.invalid-base-url")
     }
 
+    func testGenerateAllowsPrivateNetworkHTTPBaseURL() async throws {
+        MockResponsesURLProtocol.requestCount = 0
+        MockResponsesURLProtocol.handler = { request in
+            MockResponsesURLProtocol.requestCount += 1
+            XCTAssertEqual(request.url?.absoluteString, "http://172.20.10.5:11434/v1/responses")
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data("""
+            {"usage":{"input_tokens":1,"output_tokens":2},
+             "output":[{"type":"message","role":"assistant","content":[
+               {"type":"output_text","text":"OK"}
+             ]}]}
+            """.utf8))
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockResponsesURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer {
+            MockResponsesURLProtocol.handler = nil
+            MockResponsesURLProtocol.capturedRequest = nil
+            MockResponsesURLProtocol.requestCount = 0
+        }
+
+        let provider = try ResponsesAPIModelProvider(
+            configurationProvider: {
+                ResponsesAPIConfiguration(baseURL: "http://172.20.10.5:11434/v1", apiKey: "sk-test")
+            },
+            session: session
+        )
+        let fixture = try ModelFixture(
+            location: .remote,
+            providerID: ResponsesAPIModelProvider.providerID,
+            remoteDestination: "openai.responses:responses-api-key:fixture-model"
+        )
+        let cloudPolicy = try AgentModelPolicy(
+            localOnly: false,
+            allowedSelections: [fixture.request.selection],
+            strategy: .pinned,
+            requiredCapabilities: AgentModelCapabilitySet([])
+        )
+        let cloudContext = try ModelPreparationContext(
+            conversationID: fixture.context.conversationID,
+            modelPolicy: cloudPolicy,
+            capabilityGrant: fixture.context.capabilityGrant,
+            authorizationPayload: fixture.context.authorizationPayload,
+            maximumRequestBytes: fixture.context.maximumRequestBytes,
+            maximumResponseBytes: fixture.context.maximumResponseBytes,
+            timeoutMilliseconds: fixture.context.timeoutMilliseconds
+        )
+        let prepared = try await AgentModelRequestPreparer().prepare(
+            provider: provider,
+            request: fixture.request,
+            context: cloudContext
+        )
+        let policy = TestApprovalPolicyEngine()
+        let authorization = try await policy.bindLocalPolicy(
+            prepared: prepared.preparedRequest.externalOperation,
+            approvalID: ApprovalID(rawValue: ModelFixture.uuid(8)),
+            trustedRunAuthority: fixture.authority,
+            at: AgentTimestamp(rawValue: 1_000)
+        )
+        let authorizedRequest = try AuthorizedModelRequest(
+            request: fixture.request,
+            authorization: authorization,
+            clock: FixedAuthorizationClock(),
+            policyValidator: policy,
+            attemptLedger: TestAttemptLedger()
+        )
+        let authorized = AuthorizedAgentModelAttempt(
+            preparedAttempt: prepared,
+            request: authorizedRequest
+        )
+
+        let result = try await AgentModelExecutor().execute(
+            provider: provider,
+            authorized: authorized
+        )
+
+        guard case .completed(let completion) = result.outcome else {
+            return XCTFail("expected completed outcome, got \(result.outcome)")
+        }
+        XCTAssertEqual(completion.text, "OK")
+        XCTAssertEqual(MockResponsesURLProtocol.requestCount, 1)
+    }
+
     func testUnauthorizedHTTPFailureNamesTheAPIKeyFix() throws {
         let unauthorized = try ResponsesAPIModelProvider.httpFailure(status: 401)
         XCTAssertEqual(unauthorized.code, "model.online.http")

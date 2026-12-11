@@ -36,5 +36,12 @@
 	<string>Save images from conversations to your Photo Library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Access your Photo Library to save images.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>mobileLLM connects to local or private-network AI model services you configure.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>
