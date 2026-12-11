@@ -115,17 +115,15 @@ private struct ThinkingChunkRow: View, Equatable {
     let selectable: Bool
 
     var body: some View {
+        let rendered = Text(MarkdownInline.attributed(text))
+            .font(.callout)
+            .foregroundStyle(Theme.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
         if selectable {
-            Text(text)
-                .font(.callout)
-                .foregroundStyle(Theme.textSecondary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            rendered.textSelection(.enabled)
         } else {
-            Text(text)
-                .font(.callout)
-                .foregroundStyle(Theme.textSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            rendered
         }
     }
 }
