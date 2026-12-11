@@ -636,9 +636,11 @@ public class SpeechTokenizerDecoder: Module {
         }
     }
 
-    /// Execute decoder (compiled when available, falls back to uncompiled).
-    public func executeDecoder(_ codes: MLXArray) -> MLXArray {
-        if let compiled = compiledDecoder {
+    /// Execute decoder (compiled when available and `allowCompiled` is true, falls back to uncompiled).
+    /// Streaming callers pass `allowCompiled: false` for irregular edge chunks so `compile(shapeless: false)`
+    /// does not retain a distinct traced graph for every tail length.
+    public func executeDecoder(_ codes: MLXArray, allowCompiled: Bool = true) -> MLXArray {
+        if allowCompiled, let compiled = compiledDecoder {
             return compiled([codes])[0]
         }
         return callAsFunction(codes)

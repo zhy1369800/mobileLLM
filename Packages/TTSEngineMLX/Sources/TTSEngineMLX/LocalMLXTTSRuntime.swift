@@ -549,6 +549,11 @@ public actor LocalMLXTTSRuntime {
         Memory.clearCache()
     }
 
+    /// Reclaims MLX scratch buffers immediately without waiting on actor-serialized inference.
+    nonisolated public func clearInferenceCache() {
+        Memory.clearCache()
+    }
+
     private func ensureCosyVoiceProfile(
         model: CosyVoiceTTSModel,
         variantID: String,

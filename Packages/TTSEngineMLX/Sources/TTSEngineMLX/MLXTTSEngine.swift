@@ -142,7 +142,13 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
             queue: nil
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isSpeaking else { return }
+                guard let self else { return }
+                if self.isSpeaking {
+                    if self.modelResolver()?.model.id == LocalTTSModelCatalog.qwen3TTS06B.id {
+                        self.runtime.clearInferenceCache()
+                    }
+                    return
+                }
                 self.unloadWeights()
             }
         }

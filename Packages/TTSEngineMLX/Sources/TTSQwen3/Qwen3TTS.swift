@@ -460,6 +460,7 @@ public class Qwen3TTSModel {
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
+        defer { Memory.clearCache() }
         var cappedSampling = sampling
         cappedSampling.maxTokens = maxTokenCap(for: [text], tokenizer: tokenizer, sampling: sampling)
         let safeMaxTokens = cappedSampling.maxTokens
@@ -526,6 +527,7 @@ public class Qwen3TTSModel {
         var emittedFinal = false
 
         var nextEmitThreshold = streaming.firstChunkFrames
+        let standardDecodeFrames = streaming.decoderLeftContext + streaming.chunkFrames
 
         // Emit immediately if prefill already produced enough frames (e.g., firstChunkFrames=1)
         if generatedFirstCodebook.count >= nextEmitThreshold {
@@ -535,7 +537,8 @@ public class Qwen3TTSModel {
                 chunkStart: 0,
                 chunkEnd: generatedFirstCodebook.count,
                 decoderLeftContext: streaming.decoderLeftContext,
-                samplesPerFrame: samplesPerFrame)
+                samplesPerFrame: samplesPerFrame,
+                compiledFrameCount: standardDecodeFrames)
             try Task.checkCancellation()
             let audioChunk = AudioChunk(
                 samples: chunk,
@@ -553,93 +556,96 @@ public class Qwen3TTSModel {
             1..<safeMaxTokens,
             checkCancellation: { try Task.checkCancellation() }
         ) { iterIdx in
-            // Text side
-            let textEmbed: MLXArray
-            let trailingLen = trailingTextHidden.dim(1)
-            if trailingIdx < trailingLen {
-                textEmbed = trailingTextHidden[0..., trailingIdx..<(trailingIdx + 1), 0...]
-                trailingIdx += 1
-            } else {
-                textEmbed = ttsPadEmbed
-            }
-
-            // Codec side
-            let codecEmbed = talker.embedCodec(
-                MLXArray([nextToken]).expandedDimensions(axis: 0))
-                + codePredictor.batchEmbedAllGroups(codeTokens)
-
-            let stepEmbeds = textEmbed + codecEmbed
-
-            (logits, hiddenStates, newCache) = executeTalkerStep(
-                embeds: stepEmbeds, offset: step, cache: talkerCache)
-            talkerCache = newCache
-
-            nextToken = sampleToken(
-                logits: logits,
-                config: cappedSampling,
-                generatedTokens: generatedFirstCodebook,
-                suppressRange: (2048, 3072),
-                eosTokenId: CodecTokens.codecEos)
-
-            let isEos = nextToken == Int32(CodecTokens.codecEos)
-
-            if !isEos {
-                generatedFirstCodebook.append(nextToken)
-                generatedAllCodebooks[0].append(nextToken)
-
-                let stepHidden = hiddenStates
-                codeTokens = predictCodebooksForTimestep(
-                    hiddenState: stepHidden,
-                    firstCodebookToken: nextToken,
-                    cpSamplingConfig: cpSamplingConfig)
-                try Task.checkCancellation()
-                for (i, token) in codeTokens.enumerated() {
-                    generatedAllCodebooks[i + 1].append(token)
+            try autoreleasepool {
+                // Text side
+                let textEmbed: MLXArray
+                let trailingLen = trailingTextHidden.dim(1)
+                if trailingIdx < trailingLen {
+                    textEmbed = trailingTextHidden[0..., trailingIdx..<(trailingIdx + 1), 0...]
+                    trailingIdx += 1
+                } else {
+                    textEmbed = ttsPadEmbed
                 }
+
+                // Codec side
+                let codecEmbed = talker.embedCodec(
+                    MLXArray([nextToken]).expandedDimensions(axis: 0))
+                    + codePredictor.batchEmbedAllGroups(codeTokens)
+
+                let stepEmbeds = textEmbed + codecEmbed
+
+                (logits, hiddenStates, newCache) = executeTalkerStep(
+                    embeds: stepEmbeds, offset: step, cache: talkerCache)
+                talkerCache = newCache
+
+                nextToken = sampleToken(
+                    logits: logits,
+                    config: cappedSampling,
+                    generatedTokens: generatedFirstCodebook,
+                    suppressRange: (2048, 3072),
+                    eosTokenId: CodecTokens.codecEos)
+
+                let isEos = nextToken == Int32(CodecTokens.codecEos)
+
+                if !isEos {
+                    generatedFirstCodebook.append(nextToken)
+                    generatedAllCodebooks[0].append(nextToken)
+
+                    let stepHidden = hiddenStates
+                    codeTokens = predictCodebooksForTimestep(
+                        hiddenState: stepHidden,
+                        firstCodebookToken: nextToken,
+                        cpSamplingConfig: cpSamplingConfig)
+                    try Task.checkCancellation()
+                    for (i, token) in codeTokens.enumerated() {
+                        generatedAllCodebooks[i + 1].append(token)
+                    }
+                }
+
+                step += 1
+                let totalFrames = generatedFirstCodebook.count
+
+                // Emit chunk when we have enough frames or on EOS/max
+                let shouldEmit = isEos || totalFrames >= nextEmitThreshold || iterIdx == safeMaxTokens - 1
+                if shouldEmit && totalFrames > emittedFrames {
+                    let chunkFrameStart = emittedFrames
+                    let chunkFrameEnd = totalFrames
+
+                    try Task.checkCancellation()
+                    let chunk = decodeAndEmitChunk(
+                        allCodebooks: generatedAllCodebooks,
+                        chunkStart: chunkFrameStart,
+                        chunkEnd: chunkFrameEnd,
+                        decoderLeftContext: streaming.decoderLeftContext,
+                        samplesPerFrame: samplesPerFrame,
+                        compiledFrameCount: standardDecodeFrames)
+                    try Task.checkCancellation()
+
+                    let isFinalChunk = isEos || iterIdx == safeMaxTokens - 1
+                    let audioChunk = AudioChunk(
+                        samples: chunk,
+                        sampleRate: 24000,
+                        frameIndex: chunkFrameStart,
+                        isFinal: isFinalChunk,
+                        elapsedTime: CFAbsoluteTimeGetCurrent() - t0)
+                    onChunk(audioChunk)
+                    if isFinalChunk { emittedFinal = true }
+
+                    emittedFrames = chunkFrameEnd
+                    // After first emit, use regular chunk size
+                    nextEmitThreshold = emittedFrames + streaming.chunkFrames
+                }
+
+                if isEos { return false }
+
+                if iterIdx % 50 == 0 {
+                    let estSec = Double(generatedFirstCodebook.count) / 12.5
+                    AudioLog.inference.debug(
+                        "Streaming: \(generatedFirstCodebook.count, privacy: .public) tokens (~\(String(format: "%.1f", estSec), privacy: .public)s audio)")
+                }
+
+                return true
             }
-
-            step += 1
-            let totalFrames = generatedFirstCodebook.count
-
-            // Emit chunk when we have enough frames or on EOS/max
-            let shouldEmit = isEos || totalFrames >= nextEmitThreshold || iterIdx == safeMaxTokens - 1
-            if shouldEmit && totalFrames > emittedFrames {
-                let chunkFrameStart = emittedFrames
-                let chunkFrameEnd = totalFrames
-
-                try Task.checkCancellation()
-                let chunk = decodeAndEmitChunk(
-                    allCodebooks: generatedAllCodebooks,
-                    chunkStart: chunkFrameStart,
-                    chunkEnd: chunkFrameEnd,
-                    decoderLeftContext: streaming.decoderLeftContext,
-                    samplesPerFrame: samplesPerFrame)
-                try Task.checkCancellation()
-
-                let isFinalChunk = isEos || iterIdx == safeMaxTokens - 1
-                let audioChunk = AudioChunk(
-                    samples: chunk,
-                    sampleRate: 24000,
-                    frameIndex: chunkFrameStart,
-                    isFinal: isFinalChunk,
-                    elapsedTime: CFAbsoluteTimeGetCurrent() - t0)
-                onChunk(audioChunk)
-                if isFinalChunk { emittedFinal = true }
-
-                emittedFrames = chunkFrameEnd
-                // After first emit, use regular chunk size
-                nextEmitThreshold = emittedFrames + streaming.chunkFrames
-            }
-
-            if isEos { return false }
-
-            if iterIdx % 50 == 0 {
-                let estSec = Double(generatedFirstCodebook.count) / 12.5
-                AudioLog.inference.debug(
-                    "Streaming: \(generatedFirstCodebook.count, privacy: .public) tokens (~\(String(format: "%.1f", estSec), privacy: .public)s audio)")
-            }
-
-            return true
         }
 
         let numFrames = generatedFirstCodebook.count
@@ -657,7 +663,8 @@ public class Qwen3TTSModel {
                 chunkStart: emittedFrames,
                 chunkEnd: numFrames,
                 decoderLeftContext: streaming.decoderLeftContext,
-                samplesPerFrame: samplesPerFrame)
+                samplesPerFrame: samplesPerFrame,
+                compiledFrameCount: standardDecodeFrames)
             try Task.checkCancellation()
             let audioChunk = AudioChunk(
                 samples: chunk,
@@ -696,46 +703,52 @@ public class Qwen3TTSModel {
         chunkStart: Int,
         chunkEnd: Int,
         decoderLeftContext: Int,
-        samplesPerFrame: Int
+        samplesPerFrame: Int,
+        compiledFrameCount: Int
     ) -> [Float] {
-        let contextStart = max(chunkStart - decoderLeftContext, 0)
-        let actualContext = chunkStart - contextStart
+        autoreleasepool {
+            let contextStart = max(chunkStart - decoderLeftContext, 0)
 
-        // Build [1, 16, contextFrames + chunkFrames] from accumulated codebooks
-        let numGroups = allCodebooks.count
-        let frameRange = contextStart..<chunkEnd
-        var codebookArrays: [MLXArray] = []
-        for g in 0..<numGroups {
-            let slice = Array(allCodebooks[g][frameRange])
-            codebookArrays.append(MLXArray(slice).expandedDimensions(axis: 0))  // [1, T]
+            // Build [1, 16, contextFrames + chunkFrames] from accumulated codebooks
+            let numGroups = allCodebooks.count
+            let frameRange = contextStart..<chunkEnd
+            var codebookArrays: [MLXArray] = []
+            for g in 0..<numGroups {
+                let slice = Array(allCodebooks[g][frameRange])
+                codebookArrays.append(MLXArray(slice).expandedDimensions(axis: 0))  // [1, T]
+            }
+            var codes = stacked(codebookArrays, axis: 1)  // [1, 16, T]
+
+            // Zero-pad if fewer than 4 frames (codec decoder minimum for ConvNeXt kernel=7)
+            let minDecodeFrames = 4
+            let realFrames = codes.dim(2)
+            let zeroPadFrames = max(minDecodeFrames - realFrames, 0)
+            if zeroPadFrames > 0 {
+                let pad = MLXArray.zeros([1, numGroups, zeroPadFrames]).asType(.int32)
+                codes = concatenated([pad, codes], axis: 2)  // prepend zeros on left
+            }
+
+            // Only reuse the compiled decoder for the fixed streaming window so irregular edge
+            // chunks do not compile and retain one-off Metal graphs in MLX's cache.
+            let allowCompiled = codes.dim(2) == compiledFrameCount
+            let waveform = codecDecoder.executeDecoder(codes, allowCompiled: allowCompiled)  // [1, T_samples, 1]
+
+            // Keep the last `realChunkFrames * samplesPerFrame` samples from the decoder output.
+            // The decoder has a ~2880-sample startup overhead (causal conv warmup), so trimming
+            // from the left by `(zeroPad + context) * samplesPerFrame` can overshoot. Instead,
+            // compute the desired output size and trim from the right side of the waveform.
+            let realChunkFrames = chunkEnd - chunkStart
+            let expectedKept = realChunkFrames * samplesPerFrame
+            let totalSamples = waveform.dim(1)
+            let trimSamples = max(0, totalSamples - expectedKept)
+            let kept = waveform[0..., trimSamples..<totalSamples, 0...]
+
+            let flat = kept.squeezed()
+            eval(flat)
+            let samples = flat.asArray(Float.self)
+            Memory.clearCache()
+            return samples
         }
-        var codes = stacked(codebookArrays, axis: 1)  // [1, 16, T]
-
-        // Zero-pad if fewer than 4 frames (codec decoder minimum for ConvNeXt kernel=7)
-        let minDecodeFrames = 4
-        let realFrames = codes.dim(2)
-        let zeroPadFrames = max(minDecodeFrames - realFrames, 0)
-        if zeroPadFrames > 0 {
-            let pad = MLXArray.zeros([1, numGroups, zeroPadFrames]).asType(.int32)
-            codes = concatenated([pad, codes], axis: 2)  // prepend zeros on left
-        }
-
-        // Decode through codec (uses compiled path when available)
-        let waveform = codecDecoder.executeDecoder(codes)  // [1, T_samples, 1]
-
-        // Keep the last `realChunkFrames * samplesPerFrame` samples from the decoder output.
-        // The decoder has a ~2880-sample startup overhead (causal conv warmup), so trimming
-        // from the left by `(zeroPad + context) * samplesPerFrame` can overshoot. Instead,
-        // compute the desired output size and trim from the right side of the waveform.
-        let realChunkFrames = chunkEnd - chunkStart
-        let expectedKept = realChunkFrames * samplesPerFrame
-        let totalSamples = waveform.dim(1)
-        let trimSamples = max(0, totalSamples - expectedKept)
-        let kept = waveform[0..., trimSamples..<totalSamples, 0...]
-
-        let flat = kept.squeezed()
-        eval(flat)
-        return flat.asArray(Float.self)
     }
 
     // MARK: - Batch Synthesis
