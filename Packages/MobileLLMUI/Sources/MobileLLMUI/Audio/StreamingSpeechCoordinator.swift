@@ -753,6 +753,13 @@ public final class StreamingSpeechCoordinator {
               prefetchEngine.supportsPrefetchPlayback else {
             return
         }
+        // Incremental streaming engines (Qwen3-TTS) already stream low-latency chunks; avoid
+        // overlapping a full non-streaming synthesis in the background so iOS memory stays bounded.
+        if self.externalOutputSink?.prefersClipSyncedEncodedPlayback != true,
+           let streamingEngine = ctx.engine as? any StreamingTTSEngine,
+           streamingEngine.supportsIncrementalStreaming {
+            return
+        }
         let nextBatchNumber = ctx.dequeuedBatchCount + 1
         let effectiveLimit = effectiveBatchCharacterLimit(
             for: prefetchEngine,

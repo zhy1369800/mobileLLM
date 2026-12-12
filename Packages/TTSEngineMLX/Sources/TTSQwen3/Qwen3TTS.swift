@@ -30,7 +30,11 @@ private struct CodePredictorFrameCompileKey: Hashable {
 ///
 /// - Warning: This class is not thread-safe. Create separate instances for concurrent use.
 public class Qwen3TTSModel {
+    #if os(iOS)
+    var mlxCacheLimitLease = MLXCacheLimitCoordinator.shared.acquire(ceiling: 16 * 1024 * 1024)
+    #else
     var mlxCacheLimitLease = MLXCacheLimitCoordinator.shared.acquireDefault()
+    #endif
 
     /// Default HuggingFace model identifier — the 12 Hz 1.7B Base bf16 MLX bundle
     /// (the production model; int4 was decommissioned for TTS). Single SSOT for the
@@ -1865,7 +1869,11 @@ public extension Qwen3TTSModel {
         wiredMemoryPolicy: Qwen3TTSWiredMemoryPolicy = .none,
         progressHandler: ((Double, String) -> Void)? = nil
     ) throws -> Qwen3TTSModel {
+        #if os(iOS)
+        let loadingCacheLimit = MLXCacheLimitCoordinator.shared.acquire(ceiling: 16 * 1024 * 1024)
+        #else
         let loadingCacheLimit = MLXCacheLimitCoordinator.shared.acquireDefault()
+        #endif
         defer { loadingCacheLimit?.release() }
 
         progressHandler?(0.05, "Validating local model bundles...")
