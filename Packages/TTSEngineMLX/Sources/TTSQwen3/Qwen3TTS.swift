@@ -1173,66 +1173,46 @@ public class Qwen3TTSModel {
     public func warmUp() {
         guard let tokenizer = tokenizer else { return }
 
-        // Set up compiled code predictor for kernel fusion
-        setupCompilation()
+        autoreleasepool {
+            // Set up compiled code predictor for kernel fusion
+            setupCompilation()
 
-        // Run a minimal prefill through the talker to compile all Metal shaders.
-        let textTokens = prepareTextTokens(text: "hi", tokenizer: tokenizer)
-        let codecPrefix = buildCodecPrefix(languageId: CodecTokens.languageEnglish)
-        let (prefillEmbeds, trailingTextHidden, ttsPadEmbed) = buildPrefillEmbeddings(
-            textTokens: textTokens, codecPrefixTokens: codecPrefix)
-        eval(prefillEmbeds, trailingTextHidden, ttsPadEmbed)
+            // Run a minimal prefill through the talker to compile all Metal shaders.
+            let textTokens = prepareTextTokens(text: "hi", tokenizer: tokenizer)
+            let codecPrefix = buildCodecPrefix(languageId: CodecTokens.languageEnglish)
+            let (prefillEmbeds, trailingTextHidden, ttsPadEmbed) = buildPrefillEmbeddings(
+                textTokens: textTokens, codecPrefixTokens: codecPrefix)
+            eval(prefillEmbeds, trailingTextHidden, ttsPadEmbed)
 
-        // Talker prefill: compiles all 28-layer attention + MLP shaders
-        let prefillLen = prefillEmbeds.dim(1)
-        let (logits, hiddenStates, talkerWarmupCache) = talker(
-            inputsEmbeds: prefillEmbeds, offset: MLXArray(Int32(0)), cache: nil)
-        eval(logits)
+            // Talker prefill: compiles all 28-layer attention + MLP shaders
+            let prefillLen = prefillEmbeds.dim(1)
+            let (logits, hiddenStates, talkerWarmupCache) = talker(
+                inputsEmbeds: prefillEmbeds, offset: MLXArray(Int32(0)), cache: nil)
+            eval(logits)
 
-        // Pre-compile talker generation step (shapeless=true, traced once here).
-        // Uses the cache from prefill so the compiled graph includes cache concatenation.
-        let warmupCodecEmbed = talker.embedCodec(MLXArray([Int32(0)]).expandedDimensions(axis: 0))
-        let (warmupLogits, _, _) = executeTalkerStep(
-            embeds: warmupCodecEmbed, offset: prefillLen, cache: talkerWarmupCache)
-        eval(warmupLogits)
+            // Pre-compile talker generation step (shapeless=true, traced once here).
+            // Uses the cache from prefill so the compiled graph includes cache concatenation.
+            let warmupCodecEmbed = talker.embedCodec(MLXArray([Int32(0)]).expandedDimensions(axis: 0))
+            let (warmupLogits, _, _) = executeTalkerStep(
+                embeds: warmupCodecEmbed, offset: prefillLen, cache: talkerWarmupCache)
+            eval(warmupLogits)
 
-        // Parallel code predictor: compiles 5-layer shaders + all 15 lm_heads
-        let lastHidden = hiddenStates[0..., (prefillLen - 1)..<prefillLen, 0...]
-        let code0Embed = talker.embedCodec(MLXArray([Int32(0)]).expandedDimensions(axis: 0))
-        let cpInput = concatenated([lastHidden, code0Embed], axis: 1)
-        let allLogits = codePredictor.predictAllGroupsParallel(inputsEmbeds: cpInput)
-        eval(allLogits)
+            // Compile the complete fixed 15-group predictor loop for the default sampling mode
+            // used by single-utterance and streaming playback.
+            let lastHidden = hiddenStates[0..., (prefillLen - 1)..<prefillLen, 0...]
+            let code0Embed = talker.embedCodec(MLXArray([Int32(0)]).expandedDimensions(axis: 0))
+            let cpInput = concatenated([lastHidden, code0Embed], axis: 1)
+            let sampledFrame = executeCompiledCodePredictorFrame(
+                inputsEmbeds: cpInput,
+                sampling: .default)
+            eval(sampledFrame)
 
-        // Pre-compile CP transformer for all 14 cache sizes (groups 1-14).
-        // Each group i has cache seqLen = i+2, which is constant across timesteps.
-        // This traces + compiles 14 graphs during warmup so generation pays zero compile cost.
-        let (_, cpPrefillCache) = codePredictor(
-            inputsEmbeds: cpInput, groupIndex: 0, cache: nil)
-        var cpCache: [(MLXArray, MLXArray)] = cpPrefillCache
-        let numGroups = config.codePredictor.numCodeGroups - 1  // 15
-        for groupIdx in 1..<numGroups {
-            let (cpNormed, newCPCache) = executeCPTransformerStep(
-                hidden: code0Embed, cache: cpCache)
-            cpCache = newCPCache
-            let groupLogits = codePredictor.lmHeads[groupIdx](cpNormed)
-            eval(groupLogits)
+            // Compile codec decoder for the standard streaming window (leftContext=10 + chunk=12 = 22)
+            // so streaming playback hits the pre-compiled graph without retaining an unused 35-frame graph.
+            codecDecoder.setupCompilation()
+            codecDecoder.warmUp(frameCount: 22)
         }
-
-        // Compile the complete fixed 15-group predictor loop for the two common
-        // sampling modes. Other top-k values compile lazily on first use.
-        let sampledFrame = executeCompiledCodePredictorFrame(
-            inputsEmbeds: cpInput,
-            sampling: .default)
-        let greedyFrame = executeCompiledCodePredictorFrame(
-            inputsEmbeds: cpInput,
-            sampling: .greedy)
-        eval(sampledFrame, greedyFrame)
-
-        // Compile codec decoder for kernel fusion (different from shader JIT compilation).
-        // compile() fuses multiple kernel dispatches into fewer optimized kernels per chunk.
-        // Warmup adds ~300ms to load time but saves on every generation.
-        codecDecoder.setupCompilation()
-        codecDecoder.warmUp()
+        Memory.clearCache()
     }
 
     // MARK: - Compiled Generation Steps
@@ -1908,17 +1888,26 @@ public extension Qwen3TTSModel {
         model.setTokenizer(tokenizer)
 
         progressHandler?(0.35, "Loading TTS model weights...")
-        try TTSWeightLoader.loadTalkerAndCodePredictorWeights(
-            talker: model.talker,
-            codePredictor: model.codePredictor,
-            from: modelDirectory,
-            castFloat16ToBFloat16: resolvedConfiguration.talker.bits == 0)
-        try TTSWeightLoader.loadSpeakerEncoderWeights(
-            into: model.speakerEncoder, from: modelDirectory)
+        try autoreleasepool {
+            try TTSWeightLoader.loadTalkerAndCodePredictorWeights(
+                talker: model.talker,
+                codePredictor: model.codePredictor,
+                from: modelDirectory,
+                castFloat16ToBFloat16: resolvedConfiguration.talker.bits == 0)
+            // CustomVoice variants condition on discrete speaker tokens and never invoke speakerEncoder.
+            if model.speakerConfig == nil {
+                try TTSWeightLoader.loadSpeakerEncoderWeights(
+                    into: model.speakerEncoder, from: modelDirectory)
+            }
+        }
+        Memory.clearCache()
 
         progressHandler?(0.7, "Loading speech tokenizer decoder...")
-        try TTSWeightLoader.loadSpeechTokenizerDecoderWeights(
-            into: model.codecDecoder, from: tokenizerDirectory)
+        try autoreleasepool {
+            try TTSWeightLoader.loadSpeechTokenizerDecoderWeights(
+                into: model.codecDecoder, from: tokenizerDirectory)
+        }
+        Memory.clearCache()
 
         progressHandler?(0.9, "Warming up model...")
         model.warmUp()

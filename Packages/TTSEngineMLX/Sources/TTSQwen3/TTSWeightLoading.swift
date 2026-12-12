@@ -50,9 +50,12 @@ public enum TTSWeightLoader {
                 talkerWeights[strippedKey] = value
             }
         }
+        allWeights.removeAll(keepingCapacity: false)
 
         applyTalkerWeights(to: talker, from: talkerWeights)
+        talkerWeights.removeAll(keepingCapacity: false)
         applyCodePredictorWeights(to: codePredictor, from: cpWeights)
+        cpWeights.removeAll(keepingCapacity: false)
     }
 
     // MARK: - Talker

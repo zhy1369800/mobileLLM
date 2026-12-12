@@ -647,12 +647,12 @@ public class SpeechTokenizerDecoder: Module {
     }
 
     /// Warm up the compiled decoder with a dummy forward pass.
-    /// Pre-traces the graph for the common chunk shape [1, 16, 35] and
+    /// Pre-traces the graph for the common chunk shape `[1, 16, frameCount]` and
     /// compiles Metal shaders so subsequent decodes pay zero compilation cost.
-    public func warmUp() {
+    public func warmUp(frameCount: Int = 35) {
         guard compiledDecoder != nil else { return }
 
-        let dummyCodes = MLXArray.zeros([1, 16, 35]).asType(.int32)
+        let dummyCodes = MLXArray.zeros([1, 16, max(1, frameCount)]).asType(.int32)
         let result = executeDecoder(dummyCodes)
         eval(result)
     }
