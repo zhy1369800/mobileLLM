@@ -625,14 +625,18 @@ struct SettingsView: View {
             ?? selectedPreset.map { "\($0.name) (\($0.language))" }
             ?? settings.localMLXVoiceID
         let isCosyVoiceActive = activeModel.id == LocalTTSModelCatalog.cosyVoice305B.id
-        let installedCosyVoiceVariantID: String? = {
+        let supportsVoiceCloning = LocalTTSModelCatalog.supportsVoiceCloning(modelID: activeModel.id)
+        let installedCloningVariantID: String? = {
+            let cloningModels = LocalTTSModelCatalog.all.filter {
+                LocalTTSModelCatalog.supportsVoiceCloning(modelID: $0.id)
+            }
             if let currentID = settings.localMLXModelVariantID,
-               let match = LocalTTSModelCatalog.cosyVoice305B.variants.first(where: {
+               let match = cloningModels.lazy.flatMap(\.variants).first(where: {
                    $0.id == currentID && container.voiceModels.isInstalled($0)
                }) {
                 return match.id
             }
-            return LocalTTSModelCatalog.cosyVoice305B.variants
+            return cloningModels.lazy.flatMap(\.variants)
                 .first { container.voiceModels.isInstalled($0) }?
                 .id
         }()
@@ -674,8 +678,8 @@ struct SettingsView: View {
                 VoiceCloneSheet(
                     voiceClones: container.voiceClones,
                     settings: settings,
-                    isCosyVoiceActive: isCosyVoiceActive,
-                    installedCosyVoiceVariantID: installedCosyVoiceVariantID
+                    supportsVoiceCloning: supportsVoiceCloning,
+                    installedCloningVariantID: installedCloningVariantID
                 )
             }
 
@@ -738,8 +742,8 @@ struct SettingsView: View {
 
             batchLimitsFieldRow(binding: $settings.localMLXBatchLimits)
 
-            if selectedClone != nil && !isCosyVoiceActive {
-                Text("Cloned voices require CosyVoice3 0.5B. Switch back to CosyVoice3 in Models → Voice.")
+            if selectedClone != nil && !supportsVoiceCloning {
+                Text("Cloned voices require CosyVoice3 0.5B or Qwen3-TTS 0.6B Base. Switch in Models → Voice.")
                     .font(.caption).foregroundStyle(Theme.fitAmber)
             }
 

@@ -274,6 +274,28 @@ public class Qwen3TTSModel {
     ///   - language: Language tag (e.g., "english", "chinese")
     ///   - sampling: Sampling configuration
     /// - Returns: Audio samples at 24kHz
+    private func resolveSpeakerEmbedding(
+        referenceAudio: [Float],
+        referenceSampleRate: Int
+    ) -> MLXArray {
+        if let cached = referenceAudioCache.speakerEmbed(for: referenceAudio, sampleRate: referenceSampleRate) {
+            AudioLog.inference.debug(
+                "Speaker embedding: cache hit \(String(describing: cached.shape), privacy: .public)")
+            return cached
+        }
+        let embed: MLXArray = autoreleasepool {
+            let mels = SpeakerMel.compute(audio: referenceAudio, sampleRate: referenceSampleRate)
+            let computed = speakerEncoder(mels)  // [1, 1024]
+            eval(computed)
+            return computed
+        }
+        Memory.clearCache()
+        referenceAudioCache.storeSpeakerEmbed(embed, audio: referenceAudio, sampleRate: referenceSampleRate)
+        AudioLog.inference.debug(
+            "Speaker embedding extracted: \(String(describing: embed.shape), privacy: .public)")
+        return embed
+    }
+
     public func synthesizeWithVoiceClone(
         text: String,
         referenceAudio: [Float],
@@ -281,6 +303,40 @@ public class Qwen3TTSModel {
         language: String = "english",
         sampling: SamplingConfig = .default
     ) -> [Float] {
+        try! synthesizeWithVoiceClone(
+            text: text,
+            referenceAudio: referenceAudio,
+            referenceSampleRate: referenceSampleRate,
+            language: language,
+            sampling: sampling,
+            checkCancellation: {})
+    }
+
+    public func synthesizeWithVoiceCloneCheckingCancellation(
+        text: String,
+        referenceAudio: [Float],
+        referenceSampleRate: Int = 24000,
+        language: String = "english",
+        sampling: SamplingConfig = .default
+    ) throws -> [Float] {
+        try synthesizeWithVoiceClone(
+            text: text,
+            referenceAudio: referenceAudio,
+            referenceSampleRate: referenceSampleRate,
+            language: language,
+            sampling: sampling,
+            checkCancellation: { try Task.checkCancellation() })
+    }
+
+    private func synthesizeWithVoiceClone(
+        text: String,
+        referenceAudio: [Float],
+        referenceSampleRate: Int,
+        language: String,
+        sampling: SamplingConfig,
+        checkCancellation: () throws -> Void
+    ) rethrows -> [Float] {
+        try checkCancellation()
         guard let tokenizer = tokenizer else {
             fatalError("Tokenizer not loaded. Call setTokenizer() first.")
         }
@@ -288,28 +344,19 @@ public class Qwen3TTSModel {
         guard let langId = CodecTokens.languageId(for: language) else {
             AudioLog.inference.warning(
                 "Unknown language '\(language, privacy: .private)', defaulting to English")
-            return synthesizeWithVoiceClone(
+            return try synthesizeWithVoiceClone(
                 text: text, referenceAudio: referenceAudio,
-                referenceSampleRate: referenceSampleRate, language: "english", sampling: sampling)
+                referenceSampleRate: referenceSampleRate, language: "english",
+                sampling: sampling, checkCancellation: checkCancellation)
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
+        defer { Memory.clearCache() }
 
         // Extract speaker embedding from reference audio (cached per reference)
-        let speakerEmbed: MLXArray
-        if let cached = referenceAudioCache.speakerEmbed(for: referenceAudio, sampleRate: referenceSampleRate) {
-            speakerEmbed = cached
-            AudioLog.inference.debug(
-                "Speaker embedding: cache hit \(String(describing: cached.shape), privacy: .public)")
-        } else {
-            let mels = SpeakerMel.compute(audio: referenceAudio, sampleRate: referenceSampleRate)
-            let embed = speakerEncoder(mels)  // [1, 1024]
-            eval(embed)
-            referenceAudioCache.storeSpeakerEmbed(embed, audio: referenceAudio, sampleRate: referenceSampleRate)
-            speakerEmbed = embed
-            AudioLog.inference.debug(
-                "Speaker embedding extracted: \(String(describing: speakerEmbed.shape), privacy: .public)")
-        }
+        let speakerEmbed = resolveSpeakerEmbedding(
+            referenceAudio: referenceAudio, referenceSampleRate: referenceSampleRate)
+        try checkCancellation()
 
         // Stage 1: Prepare text tokens and codec prefix (no speaker token ID — using embedding)
         let textTokens = prepareTextTokens(text: text, tokenizer: tokenizer)
@@ -330,13 +377,15 @@ public class Qwen3TTSModel {
         var cappedSampling = sampling
         cappedSampling.maxTokens = maxTokenCap(for: [text], tokenizer: tokenizer, sampling: sampling)
 
-        let (allCodebooks, numFrames) = generateWithCodePredictor(
+        let (allCodebooks, numFrames) = try generateWithCodePredictor(
             prefillEmbeds: prefillEmbeds,
             trailingTextHidden: trailingTextHidden,
             ttsPadEmbed: ttsPadEmbed,
-            sampling: cappedSampling)
+            sampling: cappedSampling,
+            checkCancellation: checkCancellation)
 
         eval(allCodebooks)
+        try checkCancellation()
         let t2 = CFAbsoluteTimeGetCurrent()
 
         guard numFrames > 0 else {
@@ -349,6 +398,7 @@ public class Qwen3TTSModel {
         AudioLog.inference.debug(
             "Decoding \(numFrames, privacy: .public) frames -> \(outputSamples, privacy: .public) samples (\(String(format: "%.1f", Double(outputSamples) / 24000.0), privacy: .public)s)")
         let waveform = codecDecoder.decode(codes: allCodebooks)
+        try checkCancellation()
         let t3 = CFAbsoluteTimeGetCurrent()
 
         let audioDur = Double(waveform.count) / 24000.0
@@ -434,6 +484,36 @@ public class Qwen3TTSModel {
             sampling: sampling,
             streaming: streaming,
             languageExplicit: languageExplicit,
+            speakerEmbedding: nil,
+            onChunk: onChunk)
+    }
+
+    /// Stream cloned voice synthesis incrementally as audio chunks arrive.
+    public func synthesizeStreamingWithVoiceClone(
+        text: String,
+        referenceAudio: [Float],
+        referenceSampleRate: Int = 24000,
+        language: String = "english",
+        sampling: SamplingConfig = .default,
+        streaming: StreamingConfig = .default,
+        onChunk: (AudioChunk) -> Void
+    ) throws {
+        try Task.checkCancellation()
+        guard CodecTokens.languageId(for: language) != nil else {
+            throw TTSError.unknownLanguage(language)
+        }
+        let speakerEmbed = resolveSpeakerEmbedding(
+            referenceAudio: referenceAudio, referenceSampleRate: referenceSampleRate)
+        try Task.checkCancellation()
+        try runStreamingGeneration(
+            text: text,
+            language: language,
+            speaker: nil,
+            instruct: nil,
+            sampling: sampling,
+            streaming: streaming,
+            languageExplicit: true,
+            speakerEmbedding: speakerEmbed,
             onChunk: onChunk)
     }
 
@@ -447,6 +527,7 @@ public class Qwen3TTSModel {
         sampling: SamplingConfig,
         streaming: StreamingConfig,
         languageExplicit: Bool = false,
+        speakerEmbedding: MLXArray? = nil,
         onChunk: (AudioChunk) -> Void
     ) throws {
         try Task.checkCancellation()
@@ -455,10 +536,14 @@ public class Qwen3TTSModel {
             throw TTSError.tokenizerNotLoaded
         }
 
-        let (speakerTokenId, effectiveLanguage) = resolveSpeaker(speaker, language: language, languageExplicit: languageExplicit)
+        let (speakerTokenId, effectiveLanguage): (Int?, String) = speakerEmbedding == nil
+            ? resolveSpeaker(speaker, language: language, languageExplicit: languageExplicit)
+            : (nil, language)
 
         // Auto-apply default instruct for CustomVoice when none provided
-        let effectiveInstruct = instruct ?? (speakerConfig != nil ? Self.defaultInstruct : nil)
+        let effectiveInstruct = speakerEmbedding == nil
+            ? (instruct ?? (speakerConfig != nil ? Self.defaultInstruct : nil))
+            : nil
 
         guard let langId = CodecTokens.languageId(for: effectiveLanguage) else {
             throw TTSError.unknownLanguage(effectiveLanguage)
@@ -473,10 +558,15 @@ public class Qwen3TTSModel {
 
         // Stage 1: Prepare embeddings (identical to synthesize)
         let textTokens = prepareTextTokens(text: text, tokenizer: tokenizer)
-        let codecPrefixTokens = buildCodecPrefix(languageId: langId, speakerTokenId: speakerTokenId)
+        let codecPrefixTokens = speakerEmbedding == nil
+            ? buildCodecPrefix(languageId: langId, speakerTokenId: speakerTokenId)
+            : buildCodecPrefix(languageId: langId)
         let instructTokens = effectiveInstruct.map { prepareInstructTokens(instruct: $0, tokenizer: tokenizer) }
         let (prefillEmbeds, trailingTextHidden, ttsPadEmbed) = buildPrefillEmbeddings(
-            textTokens: textTokens, codecPrefixTokens: codecPrefixTokens, instructTokens: instructTokens)
+            textTokens: textTokens,
+            codecPrefixTokens: codecPrefixTokens,
+            instructTokens: instructTokens,
+            speakerEmbedding: speakerEmbedding)
         eval(prefillEmbeds, trailingTextHidden, ttsPadEmbed)
         try Task.checkCancellation()
 

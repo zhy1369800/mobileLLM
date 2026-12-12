@@ -289,6 +289,7 @@ public actor LocalMLXTTSRuntime {
 
     private var loaded: LoadedBackend?
     private var cachedCosyVoiceProfile: (key: CloneProfileCacheKey, profile: CosyVoiceVoiceProfile)?
+    private var cachedQwen3ReferenceAudio: (key: CloneProfileCacheKey, samples: [Float], sampleRate: Int)?
 
     /// Balanced mobile streaming preset: 10 frames (~0.80s) first chunk to mask decode/generation overhead
     /// of chunk #2 without audible underrun, followed by 12-frame (~0.96s) chunks with 10-frame left context.
@@ -394,21 +395,37 @@ public actor LocalMLXTTSRuntime {
                     renderedChunks.append(chunkSamples)
                 }
             }
-        case .qwen3(let model, _):
+        case .qwen3(let model, let variantID):
             backendLabel = "Qwen3-TTS"
             sampleRate = model.sampleRate
-            let speaker = LocalMLXTTSMapping.qwen3Speaker(for: request.voiceID)
+            let cloneAudio = try request.cloneReference.flatMap { cloneRef -> (samples: [Float], sampleRate: Int)? in
+                guard model.speakerConfig == nil else { return nil }
+                return try ensureQwen3ReferenceAudio(variantID: variantID, reference: cloneRef)
+            }
+            let speaker: String? = model.speakerConfig != nil ? LocalMLXTTSMapping.qwen3Speaker(for: request.voiceID) : nil
 
             for chunk in chunks {
                 try Task.checkCancellation()
                 let chunkLang = LocalMLXTTSMapping.detectLanguage(for: chunk, voiceID: request.voiceID)
-                let chunkSamples = try model.synthesizeCheckingCancellation(
-                    text: chunk,
-                    language: chunkLang.isEmpty ? language : chunkLang,
-                    speaker: speaker,
-                    instruct: Self.defaultQwen3Instruct,
-                    sampling: Self.defaultQwen3Sampling
-                )
+                let resolvedLang = chunkLang.isEmpty ? language : chunkLang
+                let chunkSamples: [Float]
+                if let cloneAudio {
+                    chunkSamples = try model.synthesizeWithVoiceCloneCheckingCancellation(
+                        text: chunk,
+                        referenceAudio: cloneAudio.samples,
+                        referenceSampleRate: cloneAudio.sampleRate,
+                        language: resolvedLang,
+                        sampling: Self.defaultQwen3Sampling
+                    )
+                } else {
+                    chunkSamples = try model.synthesizeCheckingCancellation(
+                        text: chunk,
+                        language: resolvedLang,
+                        speaker: speaker,
+                        instruct: Self.defaultQwen3Instruct,
+                        sampling: Self.defaultQwen3Sampling
+                    )
+                }
                 if chunks.count > 1 {
                     Memory.clearCache()
                 }
@@ -498,10 +515,14 @@ public actor LocalMLXTTSRuntime {
             onChunk(result.samples, result.sampleRate)
             return (result.samples.count, result.sampleRate)
 
-        case .qwen3(let model, _):
+        case .qwen3(let model, let variantID):
             let synthStart = CFAbsoluteTimeGetCurrent()
             let sampleRate = model.sampleRate
-            let speaker = LocalMLXTTSMapping.qwen3Speaker(for: request.voiceID)
+            let cloneAudio = try request.cloneReference.flatMap { cloneRef -> (samples: [Float], sampleRate: Int)? in
+                guard model.speakerConfig == nil else { return nil }
+                return try ensureQwen3ReferenceAudio(variantID: variantID, reference: cloneRef)
+            }
+            let speaker: String? = model.speakerConfig != nil ? LocalMLXTTSMapping.qwen3Speaker(for: request.voiceID) : nil
             var firstChunkMs: Double?
             var emittedChunks = 0
             var totalSamples = 0
@@ -516,14 +537,8 @@ public actor LocalMLXTTSRuntime {
                     }
                 }
                 let chunkLang = LocalMLXTTSMapping.detectLanguage(for: chunk, voiceID: request.voiceID)
-                try model.synthesizeStreaming(
-                    text: chunk,
-                    language: chunkLang.isEmpty ? language : chunkLang,
-                    speaker: speaker,
-                    instruct: Self.defaultQwen3Instruct,
-                    sampling: Self.defaultQwen3Sampling,
-                    streaming: streamingConfig
-                ) { audioChunk in
+                let resolvedLang = chunkLang.isEmpty ? language : chunkLang
+                let emitChunk: (AudioChunk) -> Void = { audioChunk in
                     guard !audioChunk.samples.isEmpty else { return }
                     if firstChunkMs == nil {
                         firstChunkMs = (CFAbsoluteTimeGetCurrent() - synthStart) * 1000
@@ -531,6 +546,27 @@ public actor LocalMLXTTSRuntime {
                     emittedChunks += 1
                     totalSamples += audioChunk.samples.count
                     onChunk(audioChunk.samples, audioChunk.sampleRate)
+                }
+                if let cloneAudio {
+                    try model.synthesizeStreamingWithVoiceClone(
+                        text: chunk,
+                        referenceAudio: cloneAudio.samples,
+                        referenceSampleRate: cloneAudio.sampleRate,
+                        language: resolvedLang,
+                        sampling: Self.defaultQwen3Sampling,
+                        streaming: streamingConfig,
+                        onChunk: emitChunk
+                    )
+                } else {
+                    try model.synthesizeStreaming(
+                        text: chunk,
+                        language: resolvedLang,
+                        speaker: speaker,
+                        instruct: Self.defaultQwen3Instruct,
+                        sampling: Self.defaultQwen3Sampling,
+                        streaming: streamingConfig,
+                        onChunk: emitChunk
+                    )
                 }
                 if chunks.count > 1 {
                     Memory.clearCache()
@@ -557,6 +593,7 @@ public actor LocalMLXTTSRuntime {
 
     public func unload() {
         cachedCosyVoiceProfile = nil
+        cachedQwen3ReferenceAudio = nil
         guard let loaded else { return }
         loaded.unload()
         self.loaded = nil
@@ -566,6 +603,29 @@ public actor LocalMLXTTSRuntime {
     /// Reclaims MLX scratch buffers immediately without waiting on actor-serialized inference.
     nonisolated public func clearInferenceCache() {
         Memory.clearCache()
+    }
+
+    private func ensureQwen3ReferenceAudio(
+        variantID: String,
+        reference: LocalMLXTTSVoiceCloneReference
+    ) throws -> (samples: [Float], sampleRate: Int) {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: reference.audioURL.path)
+        let modDate = attrs?[.modificationDate] as? Date
+        let key = CloneProfileCacheKey(
+            variantID: variantID,
+            profileID: reference.profileID,
+            audioPath: reference.audioURL.path,
+            fileModificationDate: modDate,
+            referenceTranscript: reference.referenceTranscript,
+            camPlusPlusModelPath: nil
+        )
+        if let cached = cachedQwen3ReferenceAudio, cached.key == key {
+            return (cached.samples, cached.sampleRate)
+        }
+        let decoded = try AudioSampleDecoder.loadMonoFloatSamples(from: reference.audioURL)
+        try Task.checkCancellation()
+        cachedQwen3ReferenceAudio = (key, decoded.samples, decoded.sampleRate)
+        return (decoded.samples, decoded.sampleRate)
     }
 
     private func ensureCosyVoiceProfile(
@@ -654,7 +714,7 @@ public actor LocalMLXTTSRuntime {
         case LocalTTSModelCatalog.cosyVoice305B.id:
             let model = try CosyVoiceTTSModel.fromLocal(directory: directory)
             next = .cosyVoice(model, variantID: variantID)
-        case LocalTTSModelCatalog.qwen3TTS06B.id:
+        case LocalTTSModelCatalog.qwen3TTS06B.id, LocalTTSModelCatalog.qwen3TTS06BBase.id:
             let tokenizerDir = directory.appending(component: "speech_tokenizer")
             let resolvedTokenizerDir = fm.fileExists(atPath: tokenizerDir.path) ? tokenizerDir : directory
             let model = try Qwen3TTSModel.fromLocal(

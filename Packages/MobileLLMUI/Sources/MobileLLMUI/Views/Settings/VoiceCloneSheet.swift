@@ -4,13 +4,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppUI
 
-/// Manage saved zero-shot voice clones and record or import new 3–25s reference clips for CosyVoice3.
+/// Manage saved zero-shot voice clones and record or import new 3–25s reference clips.
 struct VoiceCloneSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var voiceClones: VoiceCloneStore
     @Bindable var settings: AppSettings
-    let isCosyVoiceActive: Bool
-    let installedCosyVoiceVariantID: String?
+    let supportsVoiceCloning: Bool
+    let installedCloningVariantID: String?
 
     @State private var recorder = VoiceSampleRecorder()
     @State private var draftName: String = ""
@@ -59,8 +59,8 @@ struct VoiceCloneSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                    if !isCosyVoiceActive {
-                        Text("Zero-shot voice cloning runs on CosyVoice3 0.5B. Download and select CosyVoice3 in Models → Voice to speak with cloned voices.")
+                    if !supportsVoiceCloning {
+                        Text("Zero-shot voice cloning runs on CosyVoice3 0.5B or Qwen3-TTS 0.6B Base. Download and select one in Models → Voice to speak with cloned voices.")
                             .font(.caption)
                             .foregroundStyle(Theme.fitAmber)
                             .padding(Theme.Space.md)
@@ -462,8 +462,8 @@ struct VoiceCloneSheet: View {
     }
 
     private func activateClonedVoice(_ profileID: String) {
-        if !isCosyVoiceActive, let cosyID = installedCosyVoiceVariantID {
-            settings.localMLXModelVariantID = cosyID
+        if !supportsVoiceCloning, let cloningID = installedCloningVariantID {
+            settings.localMLXModelVariantID = cloningID
         }
         settings.localMLXVoiceID = profileID
         settings.ttsEngineKind = .localMLX

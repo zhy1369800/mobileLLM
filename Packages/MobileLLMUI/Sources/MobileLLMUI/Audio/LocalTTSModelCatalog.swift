@@ -170,7 +170,37 @@ public enum LocalTTSModelCatalog {
         ]
     )
 
-    public static let all: [LocalTTSModel] = [cosyVoice305B, qwen3TTS06B]
+    public static let qwen3TTS06BBase = LocalTTSModel(
+        id: "qwen3-tts-12hz-0.6b-base",
+        displayName: "Qwen3-TTS 0.6B Base",
+        publisher: "Alibaba Qwen · MLX",
+        summary: "Zero-shot voice cloning & speech synthesis from 5–15s reference audio. Runs locally on Apple Silicon via MLX.",
+        license: "Apache-2.0",
+        variants: [
+            LocalTTSModelVariant(
+                id: "qwen3-tts-0.6b-base-4bit",
+                quant: .int4,
+                huggingFaceRepo: "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit",
+                revision: "main",
+                approximateBytes: 1_700_000_000,
+                minimumRecommendedRAMBytes: 6 * 1024 * 1024 * 1024
+            ),
+        ],
+        defaultQuant: .int4,
+        presetVoices: [
+            LocalTTSVoicePreset(id: "default_neutral", name: "Default Neutral", language: "zh / en", detail: "Base voice (select a cloned voice above)")
+        ]
+    )
+
+    public static let all: [LocalTTSModel] = [cosyVoice305B, qwen3TTS06B, qwen3TTS06BBase]
+
+    public static func isQwen3ModelID(_ id: String) -> Bool {
+        id == qwen3TTS06B.id || id == qwen3TTS06BBase.id
+    }
+
+    public static func supportsVoiceCloning(modelID: String) -> Bool {
+        modelID == cosyVoice305B.id || modelID == qwen3TTS06BBase.id
+    }
 
     // Companion CoreML speaker encoder (~14 MB) used for CosyVoice3 zero-shot voice cloning.
     public static let camPlusPlusRepo = "aufklarer/CamPlusPlus-Speaker-CoreML"

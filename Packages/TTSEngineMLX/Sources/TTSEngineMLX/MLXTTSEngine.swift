@@ -63,7 +63,8 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
         #if targetEnvironment(simulator)
         return false
         #else
-        return modelResolver()?.model.id == LocalTTSModelCatalog.qwen3TTS06B.id
+        guard let modelID = modelResolver()?.model.id else { return false }
+        return LocalTTSModelCatalog.isQwen3ModelID(modelID)
         #endif
     }
 
@@ -144,7 +145,8 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.isSpeaking {
-                    if self.modelResolver()?.model.id == LocalTTSModelCatalog.qwen3TTS06B.id {
+                    if let modelID = self.modelResolver()?.model.id,
+                       LocalTTSModelCatalog.isQwen3ModelID(modelID) {
                         self.runtime.clearInferenceCache()
                     }
                     return

@@ -214,7 +214,7 @@ public final class AppContainer {
             }
             settings.localMLXModelVariantID = nextMatch?.variant.id
             if let nextModel = nextMatch?.model {
-                let keepClone = nextModel.id == LocalTTSModelCatalog.cosyVoice305B.id
+                let keepClone = LocalTTSModelCatalog.supportsVoiceCloning(modelID: nextModel.id)
                     && ClonedVoiceProfile.isClonedVoiceID(settings.localMLXVoiceID)
                 if !keepClone,
                    !nextModel.presetVoices.contains(where: { $0.id == settings.localMLXVoiceID }) {
