@@ -298,6 +298,16 @@ public actor LocalMLXTTSRuntime {
         decoderLeftContext: 10
     )
 
+    /// Calmer, less theatrical sampling & style defaults for Qwen3-TTS playback while keeping
+    /// `topK == 50` to reuse the pre-compiled CodePredictor frame graph from `warmUp()`.
+    private static let defaultQwen3Sampling = SamplingConfig(
+        temperature: 0.6,
+        topK: 50,
+        topP: 0.9,
+        repetitionPenalty: 1.05
+    )
+    private static let defaultQwen3Instruct = "Speak calmly and naturally."
+
     public init() {}
 
     public func prewarm(modelID: String, variantID: String, weightsDirectory: URL) throws {
@@ -395,7 +405,9 @@ public actor LocalMLXTTSRuntime {
                 let chunkSamples = try model.synthesizeCheckingCancellation(
                     text: chunk,
                     language: chunkLang.isEmpty ? language : chunkLang,
-                    speaker: speaker
+                    speaker: speaker,
+                    instruct: Self.defaultQwen3Instruct,
+                    sampling: Self.defaultQwen3Sampling
                 )
                 if chunks.count > 1 {
                     Memory.clearCache()
@@ -508,6 +520,8 @@ public actor LocalMLXTTSRuntime {
                     text: chunk,
                     language: chunkLang.isEmpty ? language : chunkLang,
                     speaker: speaker,
+                    instruct: Self.defaultQwen3Instruct,
+                    sampling: Self.defaultQwen3Sampling,
                     streaming: streamingConfig
                 ) { audioChunk in
                     guard !audioChunk.samples.isEmpty else { return }
