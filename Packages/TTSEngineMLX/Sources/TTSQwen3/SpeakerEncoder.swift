@@ -218,8 +218,9 @@ public class SpeakerEncoder: Module {
     /// - Parameter mels: [B, T, 128] mel spectrogram
     /// - Returns: [B, 1024] speaker embedding
     public func callAsFunction(_ mels: MLXArray) -> MLXArray {
+        let alignedMels = mels.dtype == initialConv.weight.dtype ? mels : mels.asType(initialConv.weight.dtype)
         // Initial TDNN (Conv1d + ReLU)
-        let h0 = relu(initialConv(mels))  // [B, T, 512]
+        let h0 = relu(initialConv(alignedMels))  // [B, T, 512]
 
         // 3 SE-Res2Net blocks
         let out1 = block1(h0)

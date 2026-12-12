@@ -1619,7 +1619,9 @@ public class Qwen3TTSModel {
         // Voice cloning: inject speaker embedding between think tokens and pad/bos
         // Python: cat([codec_embed[:,:4,:], speaker_embed.view(1,1,-1), codec_embed[:,4:,:]])
         if let spkEmbed = speakerEmbedding {
-            let spkEmbedReshaped = spkEmbed.reshaped([1, 1, hiddenSize])  // [1, 1, 1024]
+            let spkEmbedReshaped = spkEmbed
+                .reshaped([1, 1, hiddenSize])
+                .asType(codecEmbeds.dtype)  // Match Talker bfloat16 dtype for compiled step compatibility
             let part0 = codecEmbeds[0..., 0..<4, 0...]  // [think, think_bos, lang, think_eos]
             let part1 = codecEmbeds[0..., 4..., 0...]    // [pad, bos]
             codecEmbeds = concatenated([part0, spkEmbedReshaped, part1], axis: 1)  // [1, 7, 1024]
