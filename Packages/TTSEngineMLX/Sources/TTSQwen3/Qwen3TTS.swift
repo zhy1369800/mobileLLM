@@ -738,6 +738,13 @@ public class Qwen3TTSModel {
 
                 if isEos { return false }
 
+                if Self.isStuckInRepetitionLoop(generatedFirstCodebook) {
+                    AudioLog.inference.warning(
+                        "Streaming: detected codebook repetition collapse at \(generatedFirstCodebook.count, privacy: .public) frames, breaking early")
+                    emittedFrames = generatedFirstCodebook.count
+                    return false
+                }
+
                 if iterIdx % 50 == 0 {
                     let estSec = Double(generatedFirstCodebook.count) / 12.5
                     AudioLog.inference.debug(
@@ -1218,6 +1225,24 @@ public class Qwen3TTSModel {
         let maxChars = texts.map { $0.filter { !$0.isWhitespace }.count }.max() ?? 0
         let minFrames = maxChars <= 10 ? 35 : 75
         return min(sampling.maxTokens, max(minFrames, max(maxTextTokens * 10, maxChars * 8)))
+    }
+
+    /// Detects degenerate codebook collapse where the Talker repeats a single acoustic token for
+    /// 10 consecutive frames (~0.80s) or oscillates among at most 2 distinct tokens over 20 frames (~1.60s).
+    internal static func isStuckInRepetitionLoop(_ tokens: [Int32]) -> Bool {
+        if tokens.count >= 10 {
+            let tail10 = tokens.suffix(10)
+            if let first = tail10.first, tail10.allSatisfy({ $0 == first }) {
+                return true
+            }
+        }
+        if tokens.count >= 20 {
+            let uniqueTail20 = Set(tokens.suffix(20))
+            if uniqueTail20.count <= 2 {
+                return true
+            }
+        }
+        return false
     }
 
     /// Predict 15 remaining codebook tokens for B items at a single timestep.
@@ -1834,6 +1859,18 @@ public class Qwen3TTSModel {
                 try checkCancellation()
                 for (i, token) in codeTokens.enumerated() {
                     generatedAllCodebooks[i + 1].append(token)
+                }
+
+                if Self.isStuckInRepetitionLoop(generatedFirstCodebook) {
+                    AudioLog.inference.warning(
+                        "Talker: detected codebook repetition collapse at \(generatedFirstCodebook.count, privacy: .public) frames, breaking early")
+                    if generatedFirstCodebook.count > 10 {
+                        generatedFirstCodebook.removeLast(10)
+                        for idx in generatedAllCodebooks.indices {
+                            generatedAllCodebooks[idx].removeLast(10)
+                        }
+                    }
+                    return false
                 }
 
                 step += 1

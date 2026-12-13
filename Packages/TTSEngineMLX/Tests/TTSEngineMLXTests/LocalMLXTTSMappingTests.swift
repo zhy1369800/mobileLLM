@@ -168,10 +168,13 @@ final class LocalMLXTTSMappingTests: XCTestCase {
     }
 
     func testNormalizedQwen3ChunkReplacesDanglingTrailingPunctuation() {
-        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("4. 性能调优："), "4. 性能调优。")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("4. 性能调优："), "4、性能调优。")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("Step 4:"), "Step 4.")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("第一项；"), "第一项。")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("一气呵成——"), "一气呵成。")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("比如：每周六上午。"), "比如：每周六上午。")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("第一句。5. 打杂跑腿"), "第一句。5、打杂跑腿")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("圆周率是3.14"), "圆周率是3.14")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("升级到v2.1版本"), "升级到 v2.1 版本")
     }
 }

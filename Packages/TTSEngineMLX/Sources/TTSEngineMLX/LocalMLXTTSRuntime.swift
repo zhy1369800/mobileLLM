@@ -212,11 +212,13 @@ public enum LocalMLXTTSMapping {
 
     private static let cjkLetterBoundaryRegex = try? NSRegularExpression(pattern: #"(\p{Han})([A-Za-z0-9])"#)
     private static let letterCJKBoundaryRegex = try? NSRegularExpression(pattern: #"([A-Za-z0-9])(\p{Han})"#)
+    private static let cjkNumberedListRegex = try? NSRegularExpression(pattern: #"(^|[\s。！？!?；;])(\d{1,3})\.\s*(?=\p{Han})"#)
 
     /// Normalizes mixed CJK/ASCII text and dangling trailing punctuation for Qwen3-TTS:
     /// replaces dangling trailing colons/semicolons/dashes with terminal periods so Qwen3 emits EOS
-    /// reliably, expands common superscripts, and separates CJK/ASCII boundaries without altering
-    /// acronyms or pure English prose.
+    /// reliably, converts CJK numbered list markers (`4. `) into `4、` to prevent false EOS collapses,
+    /// expands common superscripts, and separates CJK/ASCII boundaries without altering acronyms or
+    /// pure English prose.
     public static func normalizedQwen3Chunk(_ text: String) -> String {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return text }
@@ -251,6 +253,10 @@ public enum LocalMLXTTSMapping {
             (0x4E00...0x9FFF).contains(scalar.value)
                 || (0x3400...0x4DBF).contains(scalar.value)
                 || (0xF900...0xFAFF).contains(scalar.value)
+        }
+        if hasCJK, let listRegex = cjkNumberedListRegex {
+            let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+            trimmed = listRegex.stringByReplacingMatches(in: trimmed, range: range, withTemplate: "$1$2、")
         }
         let hasASCIILetter = trimmed.contains { $0.isASCII && $0.isLetter }
         let hasSuperscript = trimmed.contains("²") || trimmed.contains("³")
