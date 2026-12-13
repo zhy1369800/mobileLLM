@@ -213,11 +213,39 @@ public enum LocalMLXTTSMapping {
     private static let cjkLetterBoundaryRegex = try? NSRegularExpression(pattern: #"(\p{Han})([A-Za-z0-9])"#)
     private static let letterCJKBoundaryRegex = try? NSRegularExpression(pattern: #"([A-Za-z0-9])(\p{Han})"#)
 
-    /// Normalizes mixed CJK/ASCII text for Qwen3-TTS by expanding common superscripts and
-    /// separating script boundaries with a space without altering acronyms or pure English text.
+    /// Normalizes mixed CJK/ASCII text and dangling trailing punctuation for Qwen3-TTS:
+    /// replaces dangling trailing colons/semicolons/dashes with terminal periods so Qwen3 emits EOS
+    /// reliably, expands common superscripts, and separates CJK/ASCII boundaries without altering
+    /// acronyms or pure English prose.
     public static func normalizedQwen3Chunk(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return text }
+
+        let doubleDashes = ["——", "--"]
+        var stripped = false
+        for dash in doubleDashes where trimmed.hasSuffix(dash) {
+            trimmed.removeLast(dash.count)
+            stripped = true
+            break
+        }
+
+        if !stripped {
+            let danglingChars: Set<Character> = ["：", ":", "；", ";", "、", "—"]
+            if let last = trimmed.last, danglingChars.contains(last) {
+                trimmed.removeLast()
+                stripped = true
+            }
+        }
+
+        if stripped {
+            let cleanStem = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanStem.isEmpty {
+                let useASCII = cleanStem.last?.isASCII ?? false
+                trimmed = cleanStem + (useASCII ? "." : "。")
+            } else {
+                trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
 
         let hasCJK = trimmed.unicodeScalars.contains { scalar in
             (0x4E00...0x9FFF).contains(scalar.value)

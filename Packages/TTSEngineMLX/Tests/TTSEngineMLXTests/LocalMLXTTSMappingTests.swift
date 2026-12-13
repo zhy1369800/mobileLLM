@@ -166,4 +166,12 @@ final class LocalMLXTTSMappingTests: XCTestCase {
             "chinese"
         )
     }
+
+    func testNormalizedQwen3ChunkReplacesDanglingTrailingPunctuation() {
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("4. 性能调优："), "4. 性能调优。")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("Step 4:"), "Step 4.")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("第一项；"), "第一项。")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("一气呵成——"), "一气呵成。")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("比如：每周六上午。"), "比如：每周六上午。")
+    }
 }
