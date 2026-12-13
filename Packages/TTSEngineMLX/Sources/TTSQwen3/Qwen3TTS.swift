@@ -1228,17 +1228,17 @@ public class Qwen3TTSModel {
     }
 
     /// Detects degenerate codebook collapse where the Talker repeats a single acoustic token for
-    /// 10 consecutive frames (~0.80s) or oscillates among at most 2 distinct tokens over 20 frames (~1.60s).
+    /// 25 consecutive frames (~2.0s) or oscillates among at most 2 distinct tokens over 36 frames (~2.9s).
     internal static func isStuckInRepetitionLoop(_ tokens: [Int32]) -> Bool {
-        if tokens.count >= 10 {
-            let tail10 = tokens.suffix(10)
-            if let first = tail10.first, tail10.allSatisfy({ $0 == first }) {
+        if tokens.count >= 25 {
+            let tail25 = tokens.suffix(25)
+            if let first = tail25.first, tail25.allSatisfy({ $0 == first }) {
                 return true
             }
         }
-        if tokens.count >= 20 {
-            let uniqueTail20 = Set(tokens.suffix(20))
-            if uniqueTail20.count <= 2 {
+        if tokens.count >= 36 {
+            let uniqueTail36 = Set(tokens.suffix(36))
+            if uniqueTail36.count <= 2 {
                 return true
             }
         }
@@ -1864,10 +1864,10 @@ public class Qwen3TTSModel {
                 if Self.isStuckInRepetitionLoop(generatedFirstCodebook) {
                     AudioLog.inference.warning(
                         "Talker: detected codebook repetition collapse at \(generatedFirstCodebook.count, privacy: .public) frames, breaking early")
-                    if generatedFirstCodebook.count > 10 {
-                        generatedFirstCodebook.removeLast(10)
+                    if generatedFirstCodebook.count > 25 {
+                        generatedFirstCodebook.removeLast(25)
                         for idx in generatedAllCodebooks.indices {
-                            generatedAllCodebooks[idx].removeLast(10)
+                            generatedAllCodebooks[idx].removeLast(25)
                         }
                     }
                     return false
