@@ -210,6 +210,61 @@ public enum LocalMLXTTSMapping {
         return cleanStem + (useASCII ? "," : "，")
     }
 
+    private static let cjkLetterBoundaryRegex = try? NSRegularExpression(pattern: #"(\p{Han})([A-Za-z0-9])"#)
+    private static let letterCJKBoundaryRegex = try? NSRegularExpression(pattern: #"([A-Za-z0-9])(\p{Han})"#)
+    private static let uppercaseAcronymRegex = try? NSRegularExpression(pattern: #"(?<![A-Za-z])[A-Z]{2,5}(?![A-Za-z])"#)
+
+    /// Normalizes mixed CJK/ASCII text for Qwen3-TTS by separating script boundaries and
+    /// spacing out 2–5 letter all-uppercase acronyms so token timing aligns with spoken syllables.
+    public static func normalizedQwen3Chunk(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return text }
+
+        let hasCJK = trimmed.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || (0xF900...0xFAFF).contains(scalar.value)
+        }
+        let hasASCIILetter = trimmed.contains { $0.isASCII && $0.isLetter }
+        guard hasCJK && hasASCIILetter else { return trimmed }
+
+        var result = trimmed
+        if let regex = cjkLetterBoundaryRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1 $2")
+        }
+        if let regex = letterCJKBoundaryRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1 $2")
+        }
+        if let regex = uppercaseAcronymRegex {
+            let fullRange = NSRange(result.startIndex..<result.endIndex, in: result)
+            let matches = regex.matches(in: result, range: fullRange)
+            for match in matches.reversed() {
+                if let swiftRange = Range(match.range, in: result) {
+                    let spaced = result[swiftRange].map(String.init).joined(separator: " ")
+                    result.replaceSubrange(swiftRange, with: spaced)
+                }
+            }
+        }
+
+        return result
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func resolvedQwen3ChunkLanguage(
+        for chunk: String,
+        defaultLanguage: String,
+        voiceID: String?
+    ) -> String {
+        let chunkLang = detectLanguage(for: chunk, voiceID: voiceID)
+        if defaultLanguage == "chinese" && chunkLang == "english" {
+            return "chinese"
+        }
+        return chunkLang.isEmpty ? defaultLanguage : chunkLang
+    }
+
     /// Joins multiple synthesized PCM chunks with brief zero-crossing fades and silence gaps
     /// so inner-chunk boundaries avoid audible clicks while single-chunk outputs stay untouched.
     public static func stitchAudioChunks(
@@ -406,12 +461,16 @@ public actor LocalMLXTTSRuntime {
 
             for chunk in chunks {
                 try Task.checkCancellation()
-                let chunkLang = LocalMLXTTSMapping.detectLanguage(for: chunk, voiceID: request.voiceID)
-                let resolvedLang = chunkLang.isEmpty ? language : chunkLang
+                let normalizedChunk = LocalMLXTTSMapping.normalizedQwen3Chunk(chunk)
+                let resolvedLang = LocalMLXTTSMapping.resolvedQwen3ChunkLanguage(
+                    for: chunk,
+                    defaultLanguage: language,
+                    voiceID: request.voiceID
+                )
                 let chunkSamples: [Float]
                 if let cloneAudio {
                     chunkSamples = try model.synthesizeWithVoiceCloneCheckingCancellation(
-                        text: chunk,
+                        text: normalizedChunk,
                         referenceAudio: cloneAudio.samples,
                         referenceSampleRate: cloneAudio.sampleRate,
                         language: resolvedLang,
@@ -419,7 +478,7 @@ public actor LocalMLXTTSRuntime {
                     )
                 } else {
                     chunkSamples = try model.synthesizeCheckingCancellation(
-                        text: chunk,
+                        text: normalizedChunk,
                         language: resolvedLang,
                         speaker: speaker,
                         instruct: Self.defaultQwen3Instruct,
@@ -536,8 +595,12 @@ public actor LocalMLXTTSRuntime {
                         totalSamples += silenceCount
                     }
                 }
-                let chunkLang = LocalMLXTTSMapping.detectLanguage(for: chunk, voiceID: request.voiceID)
-                let resolvedLang = chunkLang.isEmpty ? language : chunkLang
+                let normalizedChunk = LocalMLXTTSMapping.normalizedQwen3Chunk(chunk)
+                let resolvedLang = LocalMLXTTSMapping.resolvedQwen3ChunkLanguage(
+                    for: chunk,
+                    defaultLanguage: language,
+                    voiceID: request.voiceID
+                )
                 let emitChunk: (AudioChunk) -> Void = { audioChunk in
                     guard !audioChunk.samples.isEmpty else { return }
                     if firstChunkMs == nil {
@@ -549,7 +612,7 @@ public actor LocalMLXTTSRuntime {
                 }
                 if let cloneAudio {
                     try model.synthesizeStreamingWithVoiceClone(
-                        text: chunk,
+                        text: normalizedChunk,
                         referenceAudio: cloneAudio.samples,
                         referenceSampleRate: cloneAudio.sampleRate,
                         language: resolvedLang,
@@ -559,7 +622,7 @@ public actor LocalMLXTTSRuntime {
                     )
                 } else {
                     try model.synthesizeStreaming(
-                        text: chunk,
+                        text: normalizedChunk,
                         language: resolvedLang,
                         speaker: speaker,
                         instruct: Self.defaultQwen3Instruct,

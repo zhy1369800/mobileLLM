@@ -835,7 +835,9 @@ public class Qwen3TTSModel {
             let realChunkFrames = chunkEnd - chunkStart
             let expectedKept = realChunkFrames * samplesPerFrame
             let totalSamples = waveform.dim(1)
-            let trimSamples = max(0, totalSamples - expectedKept)
+            let trimSamples = (chunkStart == 0 && zeroPadFrames == 0)
+                ? 0
+                : max(0, totalSamples - expectedKept)
             let kept = waveform[0..., trimSamples..<totalSamples, 0...]
 
             let flat = kept.squeezed()
