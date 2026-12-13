@@ -217,7 +217,7 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
         defer {
             if activePlaybackToken == token {
                 if sink == nil {
-                    player.stop(stopEngine: true)
+                    player.stop(stopEngine: false)
                 }
                 isSpeaking = false
                 activePlaybackToken = nil

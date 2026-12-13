@@ -192,7 +192,8 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
             return false
         }
 
-        if !activeEngine.isRunning {
+        let didColdStart = !activeEngine.isRunning
+        if didColdStart {
             do {
                 try activeEngine.start()
             } catch {
@@ -204,6 +205,17 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
 
         if !activeNode.isPlaying {
             activeNode.play()
+        }
+
+        if didColdStart,
+           let leadSilence = Self.makeMonoFloatBuffer(
+               samples: [Float](repeating: 0, count: max(1, sampleRate / 22)),
+               sampleRate: sampleRate
+           ) {
+            pendingBuffers += 1
+            activeNode.scheduleBuffer(leadSilence, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                self?.handleBufferCompleted(generation: expectedGeneration)
+            }
         }
 
         pendingBuffers += 1

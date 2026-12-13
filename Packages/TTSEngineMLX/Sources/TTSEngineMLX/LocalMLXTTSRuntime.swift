@@ -291,10 +291,10 @@ public actor LocalMLXTTSRuntime {
     private var cachedCosyVoiceProfile: (key: CloneProfileCacheKey, profile: CosyVoiceVoiceProfile)?
     private var cachedQwen3ReferenceAudio: (key: CloneProfileCacheKey, samples: [Float], sampleRate: Int)?
 
-    /// Balanced mobile streaming preset: 10 frames (~0.80s) first chunk to mask decode/generation overhead
+    /// Balanced mobile streaming preset: 12 frames (~0.96s) first chunk to mask decode/generation overhead
     /// of chunk #2 without audible underrun, followed by 12-frame (~0.96s) chunks with 10-frame left context.
     public static let defaultQwen3StreamingConfig = StreamingConfig(
-        firstChunkFrames: 10,
+        firstChunkFrames: 12,
         chunkFrames: 12,
         decoderLeftContext: 10
     )
@@ -302,10 +302,10 @@ public actor LocalMLXTTSRuntime {
     /// Calmer, less theatrical sampling & style defaults for Qwen3-TTS playback while keeping
     /// `topK == 50` to reuse the pre-compiled CodePredictor frame graph from `warmUp()`.
     private static let defaultQwen3Sampling = SamplingConfig(
-        temperature: 0.6,
+        temperature: 0.7,
         topK: 50,
         topP: 0.9,
-        repetitionPenalty: 1.05
+        repetitionPenalty: 1.15
     )
     private static let defaultQwen3Instruct = "Speak calmly and naturally."
 
