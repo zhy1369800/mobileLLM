@@ -160,6 +160,7 @@ final class LocalMLXTTSMappingTests: XCTestCase {
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("优化HTTP接口性能"), "优化 HTTP 接口性能")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("使用SwiftUI开发"), "使用 SwiftUI 开发")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("Hello WORLD API"), "Hello WORLD API")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("潜在O(N²)暴力循环"), "潜在 O(N 平方)暴力循环")
         XCTAssertEqual(
             LocalMLXTTSMapping.resolvedQwen3ChunkLanguage(for: "SQL", defaultLanguage: "chinese", voiceID: nil),
             "chinese"

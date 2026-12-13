@@ -333,6 +333,13 @@ final class StreamingSpeechTests: XCTestCase {
         XCTAssertEqual(segmenter.finish(), [])
     }
 
+    func testSegmenterKeepsMarkdownPrefixedNumberedListsAttached() {
+        var segmenter = SentenceSegmenter()
+        let text = "**4. 性能调优：**SQL 慢查询？\n### 2. 架构设计：不要乱跟风。"
+        let out = segmenter.append(text) + segmenter.finish()
+        XCTAssertEqual(out, ["4. 性能调优：SQL 慢查询？", "2. 架构设计：不要乱跟风。"])
+    }
+
     // MARK: - StreamingSpeechCoordinator
 
     func testCoordinatorIgnoresTokensWhenAutoSpeakDisabled() async {

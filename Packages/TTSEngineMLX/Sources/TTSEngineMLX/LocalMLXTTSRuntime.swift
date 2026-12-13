@@ -213,8 +213,8 @@ public enum LocalMLXTTSMapping {
     private static let cjkLetterBoundaryRegex = try? NSRegularExpression(pattern: #"(\p{Han})([A-Za-z0-9])"#)
     private static let letterCJKBoundaryRegex = try? NSRegularExpression(pattern: #"([A-Za-z0-9])(\p{Han})"#)
 
-    /// Normalizes mixed CJK/ASCII text for Qwen3-TTS by separating script boundaries with a
-    /// space so BPE token boundaries stay clean without altering acronyms or pure English text.
+    /// Normalizes mixed CJK/ASCII text for Qwen3-TTS by expanding common superscripts and
+    /// separating script boundaries with a space without altering acronyms or pure English text.
     public static func normalizedQwen3Chunk(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return text }
@@ -225,9 +225,12 @@ public enum LocalMLXTTSMapping {
                 || (0xF900...0xFAFF).contains(scalar.value)
         }
         let hasASCIILetter = trimmed.contains { $0.isASCII && $0.isLetter }
-        guard hasCJK && hasASCIILetter else { return trimmed }
+        let hasSuperscript = trimmed.contains("²") || trimmed.contains("³")
+        guard hasCJK && (hasASCIILetter || hasSuperscript) else { return trimmed }
 
         var result = trimmed
+            .replacingOccurrences(of: "²", with: "平方")
+            .replacingOccurrences(of: "³", with: "立方")
         if let regex = cjkLetterBoundaryRegex {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
             result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1 $2")

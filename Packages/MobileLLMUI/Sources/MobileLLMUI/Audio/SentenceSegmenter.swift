@@ -186,8 +186,10 @@ public struct SentenceSegmenter: Sendable {
             return false
         }
 
-        // Numbered list marker like `1. Item`: keep the number attached to the list item.
-        let prefix = text[segmentStart..<dotIndex].trimmingCharacters(in: .whitespaces)
+        // Numbered list marker like `1. Item`, `**4. Title**`, or `### 2. Heading`:
+        // keep the number attached to the list item instead of emitting an isolated `"4."`.
+        let leadingMarkdownMarkers = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "*_#-+>`"))
+        let prefix = text[segmentStart..<dotIndex].trimmingCharacters(in: leadingMarkdownMarkers)
         if !prefix.isEmpty, prefix.allSatisfy(\.isNumber) {
             return false
         }
