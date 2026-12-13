@@ -212,10 +212,9 @@ public enum LocalMLXTTSMapping {
 
     private static let cjkLetterBoundaryRegex = try? NSRegularExpression(pattern: #"(\p{Han})([A-Za-z0-9])"#)
     private static let letterCJKBoundaryRegex = try? NSRegularExpression(pattern: #"([A-Za-z0-9])(\p{Han})"#)
-    private static let uppercaseAcronymRegex = try? NSRegularExpression(pattern: #"(?<![A-Za-z])[A-Z]{2,5}(?![A-Za-z])"#)
 
-    /// Normalizes mixed CJK/ASCII text for Qwen3-TTS by separating script boundaries and
-    /// spacing out 2–5 letter all-uppercase acronyms so token timing aligns with spoken syllables.
+    /// Normalizes mixed CJK/ASCII text for Qwen3-TTS by separating script boundaries with a
+    /// space so BPE token boundaries stay clean without altering acronyms or pure English text.
     public static func normalizedQwen3Chunk(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return text }
@@ -236,16 +235,6 @@ public enum LocalMLXTTSMapping {
         if let regex = letterCJKBoundaryRegex {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
             result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1 $2")
-        }
-        if let regex = uppercaseAcronymRegex {
-            let fullRange = NSRange(result.startIndex..<result.endIndex, in: result)
-            let matches = regex.matches(in: result, range: fullRange)
-            for match in matches.reversed() {
-                if let swiftRange = Range(match.range, in: result) {
-                    let spaced = result[swiftRange].map(String.init).joined(separator: " ")
-                    result.replaceSubrange(swiftRange, with: spaced)
-                }
-            }
         }
 
         return result

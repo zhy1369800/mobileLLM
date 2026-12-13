@@ -156,8 +156,8 @@ final class LocalMLXTTSMappingTests: XCTestCase {
     }
 
     func testNormalizedQwen3ChunkHandlesMixedAcronymsAndPreservesPureEnglish() {
-        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("SQL慢查询"), "S Q L 慢查询")
-        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("优化HTTP接口性能"), "优化 H T T P 接口性能")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("SQL慢查询"), "SQL 慢查询")
+        XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("优化HTTP接口性能"), "优化 HTTP 接口性能")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("使用SwiftUI开发"), "使用 SwiftUI 开发")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("Hello WORLD API"), "Hello WORLD API")
         XCTAssertEqual(
