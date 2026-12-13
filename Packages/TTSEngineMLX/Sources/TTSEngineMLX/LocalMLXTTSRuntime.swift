@@ -336,11 +336,12 @@ public actor LocalMLXTTSRuntime {
     private var cachedQwen3ReferenceAudio: (key: CloneProfileCacheKey, samples: [Float], sampleRate: Int)?
 
     /// Balanced mobile streaming preset: 12 frames (~0.96s) first chunk to mask decode/generation overhead
-    /// of chunk #2 without audible underrun, followed by 12-frame (~0.96s) chunks with 10-frame left context.
+    /// of chunk #2 without audible underrun, followed by 16-frame (~1.28s) chunks with 6-frame left context
+    /// (keeps the 22-frame compiled decoder window while cutting overlap recomputation by 25%).
     public static let defaultQwen3StreamingConfig = StreamingConfig(
         firstChunkFrames: 12,
-        chunkFrames: 12,
-        decoderLeftContext: 10
+        chunkFrames: 16,
+        decoderLeftContext: 6
     )
 
     /// Calmer, less theatrical sampling & style defaults for Qwen3-TTS playback while keeping
