@@ -24,7 +24,7 @@ final class LocalTTSModelManagerTests: XCTestCase {
     }
 
     func testCatalogPrioritizesCosyVoice3AndIncludesQwen3TTS() {
-        XCTAssertEqual(LocalTTSModelCatalog.all.map(\.id), ["cosyvoice3-0.5b", "qwen3-tts-12hz-0.6b-customvoice"])
+        XCTAssertEqual(LocalTTSModelCatalog.all.map(\.id), ["cosyvoice3-0.5b", "qwen3-tts-12hz-0.6b-customvoice", "qwen3-tts-12hz-0.6b-base"])
         XCTAssertEqual(LocalTTSModelCatalog.defaultModel.id, "cosyvoice3-0.5b")
         XCTAssertEqual(LocalTTSModelCatalog.defaultVariant.id, "cosyvoice3-0.5b-4bit")
         XCTAssertEqual(LocalTTSModelCatalog.defaultVoiceID, "default_zh")
@@ -38,6 +38,11 @@ final class LocalTTSModelManagerTests: XCTestCase {
         let qwen = LocalTTSModelCatalog.qwen3TTS06B
         XCTAssertEqual(qwen.variants.count, 2)
         XCTAssertTrue(qwen.presetVoices.contains { $0.id == "Vivian" })
+
+        let qwenBase = LocalTTSModelCatalog.qwen3TTS06BBase
+        XCTAssertEqual(qwenBase.variants.count, 1)
+        XCTAssertTrue(LocalTTSModelCatalog.supportsVoiceCloning(modelID: qwenBase.id))
+        XCTAssertFalse(LocalTTSModelCatalog.supportsVoiceCloning(modelID: qwen.id))
     }
 
     func testDownloadInstallsVariantAndDeleteNotifiesAndRemovesFiles() async {
