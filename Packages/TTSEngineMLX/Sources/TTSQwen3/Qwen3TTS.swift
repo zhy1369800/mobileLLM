@@ -1193,15 +1193,17 @@ public class Qwen3TTSModel {
     }
 
     /// Text-derived generation cap shared by single, streaming, clone, and batch paths.
-    /// At 12.5 Hz, six codec frames per text token leaves margin for slow speech while
-    /// preventing short prompts from running to the generic safety limit when EOS is weak.
+    /// At 12.5 Hz, multi-character CJK BPE tokens compress ~1.5–3 chars per token, so bounding
+    /// by both `maxTextTokens * 10` and `maxChars * 8` prevents mid-sentence truncation while
+    /// still cutting off runaway EOS-failure loops before the generic safety limit.
     private func maxTokenCap(
         for texts: [String],
         tokenizer: Qwen3Tokenizer,
         sampling: SamplingConfig
     ) -> Int {
         let maxTextTokens = texts.map { tokenizer.encode($0).count }.max() ?? 0
-        return min(sampling.maxTokens, max(75, maxTextTokens * 6))
+        let maxChars = texts.map { $0.filter { !$0.isWhitespace }.count }.max() ?? 0
+        return min(sampling.maxTokens, max(75, max(maxTextTokens * 10, maxChars * 8)))
     }
 
     /// Predict 15 remaining codebook tokens for B items at a single timestep.
