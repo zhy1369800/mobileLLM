@@ -1,9 +1,9 @@
-import Accelerate
 import Foundation
 import MLX
 import MLXNN
 import MLXFast
 import TTSAudioCommon
+import TTSMLXCommon
 
 // MARK: - Squeeze-Excitation Block
 
@@ -247,8 +247,8 @@ public class SpeakerEncoder: Module {
 
 // MARK: - Mel Spectrogram for Speaker Encoder
 
-/// Compute 128-bin mel spectrogram matching Python's mel_spectrogram() used by Qwen3-TTS speaker encoder.
-/// Parameters: n_fft=1024, hop=256, win=1024, fmin=0, fmax=12000, 24kHz
+/// Compute 128-bin Slaney log-mel spectrogram matching Qwen3-TTS's Python `mel_spectrogram()`.
+/// Parameters: n_fft=1024, hop=256, win=1024, fmin=0, fmax=12000, 24kHz, librosa norm='slaney'.
 public enum SpeakerMel {
 
     public static func compute(audio: [Float], sampleRate: Int = 24000) -> MLXArray {
@@ -256,140 +256,26 @@ public enum SpeakerMel {
         if sampleRate != 24000 {
             samples = AudioFileLoader.resample(samples, from: sampleRate, to: 24000)
         }
-
-        let nFFT = 1024
-        let hopLength = 256
-        let winLength = 1024
-        let nMels = 128
-        let fMin: Float = 0
-        let fMax: Float = 12000
-        let sr = 24000
-
-        // Build mel filterbank
-        let filterbank = melFilterbank(
-            nMels: nMels, nFFT: nFFT, sampleRate: sr, fMin: fMin, fMax: fMax)
-
-        // STFT
-        let window = hannWindow(size: winLength)
-        let magnitudes = stftMagnitudes(
-            samples: samples, nFFT: nFFT, hopLength: hopLength, window: window)
-
-        // Apply mel filterbank: [n_frames, n_fft/2+1] x [n_fft/2+1, n_mels] → [n_frames, n_mels]
-        let melSpec = matmul(magnitudes, filterbank)
-
-        // Log mel (clamp for numerical stability)
-        let logMel = log(clip(melSpec, min: 1e-5))
-
-        // Add batch dimension: [1, T, 128]
-        return logMel.expandedDimensions(axis: 0)
-    }
-
-    // MARK: - DSP Helpers
-
-    private static func hannWindow(size: Int) -> [Float] {
-        (0..<size).map { i in
-            0.5 * (1.0 - cos(2.0 * Float.pi * Float(i) / Float(size)))
-        }
-    }
-
-    private static func stftMagnitudes(
-        samples: [Float], nFFT: Int, hopLength: Int, window: [Float]
-    ) -> MLXArray {
-        let numBins = nFFT / 2 + 1
-        let padAmount = nFFT / 2
-        // Reflect pad
-        var padded = [Float](repeating: 0, count: padAmount + samples.count + padAmount)
-        for i in 0..<padAmount {
-            padded[padAmount - 1 - i] = samples[min(i + 1, samples.count - 1)]
-        }
-        for i in 0..<samples.count {
-            padded[padAmount + i] = samples[i]
-        }
-        for i in 0..<padAmount {
-            padded[padAmount + samples.count + i] = samples[max(samples.count - 2 - i, 0)]
+        let minSamples = 513  // reflectPad1D(pad: 512) requires count > 512
+        if samples.count < minSamples {
+            samples.append(contentsOf: repeatElement(Float(0), count: minSamples - samples.count))
         }
 
-        let numFrames = (padded.count - nFFT) / hopLength + 1
-        var magnitudes = [Float](repeating: 0, count: numFrames * numBins)
-
-        let log2n = vDSP_Length(log2(Float(nFFT)))
-        guard let fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else {
-            fatalError("Failed to create FFT setup")
-        }
-        defer { vDSP_destroy_fftsetup(fftSetup) }
-
-        var realPart = [Float](repeating: 0, count: nFFT / 2)
-        var imagPart = [Float](repeating: 0, count: nFFT / 2)
-        var windowed = [Float](repeating: 0, count: nFFT)
-
-        for frame in 0..<numFrames {
-            let start = frame * hopLength
-            // Apply window
-            for i in 0..<nFFT {
-                windowed[i] = padded[start + i] * window[i]
-            }
-
-            // Real FFT using vDSP
-            windowed.withUnsafeMutableBufferPointer { winBuf in
-                realPart.withUnsafeMutableBufferPointer { realBuf in
-                    imagPart.withUnsafeMutableBufferPointer { imagBuf in
-                        var splitComplex = DSPSplitComplex(
-                            realp: realBuf.baseAddress!, imagp: imagBuf.baseAddress!)
-                        winBuf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: nFFT / 2) { complexBuf in
-                            vDSP_ctoz(complexBuf, 2, &splitComplex, 1, vDSP_Length(nFFT / 2))
-                        }
-                        vDSP_fft_zrip(fftSetup, &splitComplex, 1, log2n, FFTDirection(kFFTDirection_Forward))
-
-                        // Extract magnitudes: DC, bins 1..N/2-1, Nyquist
-                        let dc = splitComplex.realp[0] / 2.0
-                        let nyquist = splitComplex.imagp[0] / 2.0
-                        magnitudes[frame * numBins] = abs(dc)
-                        for bin in 1..<(nFFT / 2) {
-                            let r = splitComplex.realp[bin] / 2.0
-                            let im = splitComplex.imagp[bin] / 2.0
-                            magnitudes[frame * numBins + bin] = sqrt(r * r + im * im)
-                        }
-                        magnitudes[frame * numBins + nFFT / 2] = abs(nyquist)
-                    }
-                }
-            }
-        }
-
-        return MLXArray(magnitudes, [numFrames, numBins])
-    }
-
-    private static func melFilterbank(
-        nMels: Int, nFFT: Int, sampleRate: Int, fMin: Float, fMax: Float
-    ) -> MLXArray {
-        let numBins = nFFT / 2 + 1
-
-        func hzToMel(_ hz: Float) -> Float { 2595.0 * log10(1.0 + hz / 700.0) }
-        func melToHz(_ mel: Float) -> Float { 700.0 * (pow(10.0, mel / 2595.0) - 1.0) }
-
-        let melMin = hzToMel(fMin)
-        let melMax = hzToMel(fMax)
-        let melPoints = (0...(nMels + 1)).map { i in
-            melToHz(melMin + Float(i) * (melMax - melMin) / Float(nMels + 1))
-        }
-
-        let fftFreqs = (0..<numBins).map { Float($0) * Float(sampleRate) / Float(nFFT) }
-
-        var filterbank = [Float](repeating: 0, count: numBins * nMels)
-        for m in 0..<nMels {
-            let fLow = melPoints[m]
-            let fCenter = melPoints[m + 1]
-            let fHigh = melPoints[m + 2]
-
-            for k in 0..<numBins {
-                let freq = fftFreqs[k]
-                if freq >= fLow && freq <= fCenter && fCenter > fLow {
-                    filterbank[k * nMels + m] = (freq - fLow) / (fCenter - fLow)
-                } else if freq > fCenter && freq <= fHigh && fHigh > fCenter {
-                    filterbank[k * nMels + m] = (fHigh - freq) / (fHigh - fCenter)
-                }
-            }
-        }
-
-        return MLXArray(filterbank, [numBins, nMels])
+        let config = SlaneyMelConfig(
+            sampleRate: 24000,
+            nFft: 1024,
+            hop: 256,
+            win: 1024,
+            nMels: 128,
+            fmin: 0,
+            fmax: 12000,
+            power: 1.0,
+            logMel: true,
+            logFloor: 1e-5,
+            centerPad: true,
+            periodicHann: true
+        )
+        let logMel = SlaneyMel.melSpec(samples: samples, config: config)  // [T, 128]
+        return logMel.expandedDimensions(axis: 0)  // [1, T, 128]
     }
 }
