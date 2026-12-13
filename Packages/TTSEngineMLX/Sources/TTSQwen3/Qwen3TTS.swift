@@ -623,17 +623,20 @@ public class Qwen3TTSModel {
 
         var nextEmitThreshold = streaming.firstChunkFrames
         let standardDecodeFrames = streaming.decoderLeftContext + streaming.chunkFrames
+        var decodedChunkCount = 0
 
         // Emit immediately if prefill already produced enough frames (e.g., firstChunkFrames=1)
         if generatedFirstCodebook.count >= nextEmitThreshold {
             try Task.checkCancellation()
+            decodedChunkCount += 1
             let chunk = decodeAndEmitChunk(
                 allCodebooks: generatedAllCodebooks,
                 chunkStart: 0,
                 chunkEnd: generatedFirstCodebook.count,
                 decoderLeftContext: streaming.decoderLeftContext,
                 samplesPerFrame: samplesPerFrame,
-                compiledFrameCount: standardDecodeFrames)
+                compiledFrameCount: standardDecodeFrames,
+                clearCache: decodedChunkCount % 3 == 0)
             try Task.checkCancellation()
             let audioChunk = AudioChunk(
                 samples: chunk,
@@ -707,13 +710,15 @@ public class Qwen3TTSModel {
                     let chunkFrameEnd = totalFrames
 
                     try Task.checkCancellation()
+                    decodedChunkCount += 1
                     let chunk = decodeAndEmitChunk(
                         allCodebooks: generatedAllCodebooks,
                         chunkStart: chunkFrameStart,
                         chunkEnd: chunkFrameEnd,
                         decoderLeftContext: streaming.decoderLeftContext,
                         samplesPerFrame: samplesPerFrame,
-                        compiledFrameCount: standardDecodeFrames)
+                        compiledFrameCount: standardDecodeFrames,
+                        clearCache: decodedChunkCount % 3 == 0)
                     try Task.checkCancellation()
 
                     let isFinalChunk = isEos || iterIdx == safeMaxTokens - 1
@@ -753,13 +758,15 @@ public class Qwen3TTSModel {
         // Emit remaining frames if any
         if emittedFrames < numFrames {
             try Task.checkCancellation()
+            decodedChunkCount += 1
             let chunk = decodeAndEmitChunk(
                 allCodebooks: generatedAllCodebooks,
                 chunkStart: emittedFrames,
                 chunkEnd: numFrames,
                 decoderLeftContext: streaming.decoderLeftContext,
                 samplesPerFrame: samplesPerFrame,
-                compiledFrameCount: standardDecodeFrames)
+                compiledFrameCount: standardDecodeFrames,
+                clearCache: decodedChunkCount % 3 == 0)
             try Task.checkCancellation()
             let audioChunk = AudioChunk(
                 samples: chunk,
@@ -799,7 +806,8 @@ public class Qwen3TTSModel {
         chunkEnd: Int,
         decoderLeftContext: Int,
         samplesPerFrame: Int,
-        compiledFrameCount: Int
+        compiledFrameCount: Int,
+        clearCache: Bool = true
     ) -> [Float] {
         autoreleasepool {
             let contextStart = max(chunkStart - decoderLeftContext, 0)
@@ -843,7 +851,9 @@ public class Qwen3TTSModel {
             let flat = kept.squeezed()
             eval(flat)
             let samples = flat.asArray(Float.self)
-            Memory.clearCache()
+            if clearCache {
+                Memory.clearCache()
+            }
             return samples
         }
     }
