@@ -226,13 +226,6 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
         return true
     }
 
-    internal func pendingBufferCount(for expectedGeneration: UInt64) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == expectedGeneration else { return 0 }
-        return pendingBuffers
-    }
-
     /// Suspends until every enqueued chunk for `expectedGeneration` finishes playing, or throws `CancellationError`.
     internal func drain(generation expectedGeneration: UInt64) async throws {
         try Task.checkCancellation()

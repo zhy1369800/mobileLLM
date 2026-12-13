@@ -277,15 +277,6 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
                         onPlaybackStarted()
                     }
                 }
-                if sink == nil && enqueued {
-                    var pauseSteps = 0
-                    while pauseSteps < 6,
-                          !Task.isCancelled,
-                          player.pendingBufferCount(for: streamGen) >= 3 {
-                        Thread.sleep(forTimeInterval: 0.04)
-                        pauseSteps += 1
-                    }
-                }
             }
         }
         activeStreamingTask = synthTask
