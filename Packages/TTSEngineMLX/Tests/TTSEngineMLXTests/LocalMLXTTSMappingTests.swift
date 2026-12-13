@@ -177,4 +177,12 @@ final class LocalMLXTTSMappingTests: XCTestCase {
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("圆周率是3.14"), "圆周率是3.14")
         XCTAssertEqual(LocalMLXTTSMapping.normalizedQwen3Chunk("升级到v2.1版本"), "升级到 v2.1 版本")
     }
+
+    func testAdaptivePrebufferSecondsRespondsToRTFAndCooldown() {
+        XCTAssertEqual(MLXTTSEngine.adaptivePrebufferSeconds(lastRTF: 0, secondsSinceLastEnd: .infinity, rate: 1.0), 0)
+        XCTAssertEqual(MLXTTSEngine.adaptivePrebufferSeconds(lastRTF: 0.85, secondsSinceLastEnd: 0.5, rate: 1.0), 0)
+        XCTAssertEqual(MLXTTSEngine.adaptivePrebufferSeconds(lastRTF: 1.05, secondsSinceLastEnd: 0.5, rate: 1.0), 2.8)
+        XCTAssertEqual(MLXTTSEngine.adaptivePrebufferSeconds(lastRTF: 0.85, secondsSinceLastEnd: 0.5, rate: 1.25), 2.8)
+        XCTAssertEqual(MLXTTSEngine.adaptivePrebufferSeconds(lastRTF: 1.05, secondsSinceLastEnd: 25.0, rate: 1.0), 0)
+    }
 }

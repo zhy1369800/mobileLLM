@@ -15,6 +15,9 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
     private var configuredRate: Float = 1.0
     private var generation: UInt64 = 0
     private var pendingBuffers: Int = 0
+    private var prebufferTargetFrames: Int = 0
+    private var prebufferedFrames: Int = 0
+    private var playbackStarted: Bool = false
     private var playbackFailed = false
     private var drainContinuation: CheckedContinuation<Void, Error>?
 
@@ -28,6 +31,9 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
         timePitch = nil
         drainContinuation = nil
         pendingBuffers = 0
+        prebufferTargetFrames = 0
+        prebufferedFrames = 0
+        playbackStarted = false
         lock.unlock()
 
         node?.stop()
@@ -70,18 +76,24 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
     }
 
     /// Resets any prior playback session, ensures the audio graph is configured for `sampleRate` and `rate`
-    /// without starting the render thread until the first chunk arrives, and returns the generation token
-    /// that callers must pass to `enqueue` and `drain`.
-    internal func prepare(sampleRate: Int, rate: Double) throws -> UInt64 {
+    /// without starting the render thread until the first chunk arrives (or the optional prebuffer fills),
+    /// and returns the generation token that callers must pass to `enqueue` and `drain`.
+    internal func prepare(sampleRate: Int, rate: Double, prebufferSeconds: Double = 0) throws -> UInt64 {
         guard sampleRate > 0 else {
             throw LocalMLXTTSError.audioPlaybackFailed
         }
         let targetRate = Self.clampedRate(rate)
+        let targetPrebufferFrames = prebufferSeconds > 0
+            ? Int((Double(sampleRate) * prebufferSeconds).rounded())
+            : 0
 
         lock.lock()
         generation &+= 1
         let expectedGeneration = generation
         pendingBuffers = 0
+        prebufferTargetFrames = targetPrebufferFrames
+        prebufferedFrames = 0
+        playbackStarted = false
         playbackFailed = false
         configuredRate = targetRate
         let prevCont = drainContinuation
@@ -203,10 +215,6 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
             }
         }
 
-        if !activeNode.isPlaying {
-            activeNode.play()
-        }
-
         if didColdStart,
            let leadSilence = Self.makeMonoFloatBuffer(
                samples: [Float](repeating: 0, count: max(1, sampleRate / 22)),
@@ -221,6 +229,15 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
         pendingBuffers += 1
         activeNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             self?.handleBufferCompleted(generation: expectedGeneration)
+        }
+        if !playbackStarted {
+            prebufferedFrames += Int(buffer.frameLength)
+            if prebufferTargetFrames == 0 || prebufferedFrames >= prebufferTargetFrames {
+                playbackStarted = true
+                activeNode.play()
+            }
+        } else if !activeNode.isPlaying {
+            activeNode.play()
         }
         lock.unlock()
         return true
@@ -241,6 +258,14 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
                     lock.unlock()
                     continuation.resume(throwing: LocalMLXTTSError.audioPlaybackFailed)
                     return
+                }
+                if !playbackStarted && pendingBuffers > 0,
+                   let activeNode = playerNode,
+                   engine?.isRunning == true {
+                    playbackStarted = true
+                    if !activeNode.isPlaying {
+                        activeNode.play()
+                    }
                 }
                 if pendingBuffers == 0 || engine?.isRunning != true {
                     lock.unlock()
@@ -269,6 +294,9 @@ internal final class LocalStreamingPCMPlayer: @unchecked Sendable {
         }
         generation &+= 1
         pendingBuffers = 0
+        prebufferTargetFrames = 0
+        prebufferedFrames = 0
+        playbackStarted = false
         playbackFailed = false
         let activeNode = playerNode
         let activeEngine = stopEngine ? engine : nil

@@ -39,6 +39,8 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
     private var activeContinuation: CheckedContinuation<Void, Error>?
     private var activePlaybackToken: UInt64?
     private var nextPlaybackToken: UInt64 = 0
+    private var lastStreamingRTF: Double = 0
+    private var lastStreamingEndedAt: CFAbsoluteTime = 0
 
     private var prewarmTask: Task<Void, Never>?
     private var idleUnloadTask: Task<Void, Never>?
@@ -166,6 +168,21 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
         }
     }
 
+    /// Returns a 2.8s pre-buffer target when recent consecutive synthesis exceeded real-time
+    /// capacity (`effectiveRTF > 0.95`), resetting automatically after a 20s cooldown.
+    internal static func adaptivePrebufferSeconds(
+        lastRTF: Double,
+        secondsSinceLastEnd: Double,
+        rate: Double
+    ) -> Double {
+        guard lastRTF.isFinite, lastRTF > 0, secondsSinceLastEnd <= 20 else {
+            return 0
+        }
+        let playbackScale = max(Double(LocalStreamingPCMPlayer.clampedRate(rate)), 1.0)
+        let effectiveRTF = lastRTF * playbackScale
+        return effectiveRTF > 0.95 ? 2.8 : 0
+    }
+
     public func availableVoices() -> [TTSVoiceInfo] {
         let model = modelResolver()?.model ?? LocalTTSModelCatalog.defaultModel
         let presets = model.presetVoices.map {
@@ -236,8 +253,20 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
         let streamGen: UInt64
         if sink == nil {
             configureAudioSessionIfNeeded()
+            let elapsedSinceLast = lastStreamingEndedAt > 0
+                ? max(0, CFAbsoluteTimeGetCurrent() - lastStreamingEndedAt)
+                : .infinity
+            let prebufferSeconds = Self.adaptivePrebufferSeconds(
+                lastRTF: lastStreamingRTF,
+                secondsSinceLastEnd: elapsedSinceLast,
+                rate: rate
+            )
             do {
-                streamGen = try player.prepare(sampleRate: 24_000, rate: rate)
+                streamGen = try player.prepare(
+                    sampleRate: 24_000,
+                    rate: rate,
+                    prebufferSeconds: prebufferSeconds
+                )
             } catch let error as CancellationError {
                 throw error
             } catch {
@@ -249,6 +278,7 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
 
         let runtime = self.runtime
         let firstChunkGate = FirstChunkGate()
+        let synthStart = CFAbsoluteTimeGetCurrent()
         let synthTask = Task<(totalSamples: Int, sampleRate: Int), Error> {
             try await runtime.synthesizeStream(request) { samples, sampleRate in
                 guard !samples.isEmpty else { return }
@@ -290,10 +320,19 @@ public final class MLXTTSEngine: PrefetchableTTSEngine, StreamingTTSEngine {
             guard result.totalSamples > 0 else {
                 throw LocalMLXTTSError.emptyAudio
             }
+            let synthElapsed = CFAbsoluteTimeGetCurrent() - synthStart
+            if result.sampleRate > 0 {
+                let audioSec = Double(result.totalSamples) / Double(result.sampleRate)
+                if audioSec >= 0.5 {
+                    lastStreamingRTF = synthElapsed / audioSec
+                    lastStreamingEndedAt = CFAbsoluteTimeGetCurrent()
+                }
+            }
             if let sink {
                 try await sink.drainEnqueuedPlayback()
             } else {
                 try await player.drain(generation: streamGen)
+                lastStreamingEndedAt = CFAbsoluteTimeGetCurrent()
             }
         } onCancel: {
             synthTask.cancel()
