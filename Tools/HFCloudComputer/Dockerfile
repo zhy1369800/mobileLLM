@@ -20,12 +20,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /opt/mobilellm/requirements.txt
 RUN python3 -m pip install --no-cache-dir -r /opt/mobilellm/requirements.txt
 
-COPY guest.py gateway.py /opt/mobilellm/
+COPY guest.py gateway.py apps_manager.py /opt/mobilellm/
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY entrypoint.sh /opt/mobilellm/entrypoint.sh
 
-RUN mkdir -p /workspace/goals /workspace/.gateway \
-    && chmod 0755 /opt/mobilellm/entrypoint.sh /opt/mobilellm/gateway.py /opt/mobilellm/guest.py \
+RUN mkdir -p /workspace/goals /workspace/.gateway /workspace/apps /workspace/apps-storage \
+    && chmod 0755 /opt/mobilellm/entrypoint.sh /opt/mobilellm/gateway.py /opt/mobilellm/guest.py /opt/mobilellm/apps_manager.py \
     && chown -R 1000:1000 /workspace /opt/mobilellm
 
 USER 1000

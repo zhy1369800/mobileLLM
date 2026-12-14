@@ -27,6 +27,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 
+from apps_manager import AppSpaceManager
+
 TERMINAL = {'completed', 'failed', 'cancelled', 'uncertain'}
 ACTIONS = {'write', 'read', 'list', 'exec', 'start', 'process', 'stop', 'browser', 'download', 'export'}
 GUEST_SCRIPT = Path(__file__).resolve().with_name('guest.py')
@@ -583,6 +585,7 @@ PORTAL_HTML = """<!DOCTYPE html>
 
 def create_app(config):
     gateway = Gateway(config)
+    apps = AppSpaceManager(config)
 
     @asynccontextmanager
     async def lifecycle(app):
@@ -593,6 +596,7 @@ def create_app(config):
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        await apps.shutdown()
         for handle in list(gateway.handles.values()):
             if handle.running:
                 try:
@@ -681,6 +685,45 @@ def create_app(config):
     async def workspaces():
         return {'workspaces': [dict(row) for row in gateway.store.db.execute('SELECT * FROM workspaces')]}
 
+    @app.get('/v1/apps')
+    async def list_apps():
+        return {
+            'apps': apps.list_apps(),
+            'storageBackend': apps.storage_backend,
+            'storageDirectory': str(apps.storage_dir),
+        }
+
+    @app.post('/v1/apps/import')
+    async def import_app(request: Request):
+        raw = await request.body()
+        if len(raw) > 300000:
+            raise HTTPException(413, 'Request exceeds limit')
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise HTTPException(400, str(error))
+        return await apps.import_app(body)
+
+    @app.get('/v1/apps/{app_id}')
+    async def get_app(app_id: str):
+        return apps.get_app(app_id)
+
+    @app.post('/v1/apps/{app_id}/launch')
+    async def launch_app(app_id: str):
+        return await apps.launch_app(app_id)
+
+    @app.post('/v1/apps/{app_id}/stop')
+    async def stop_app(app_id: str):
+        return await apps.stop_app(app_id)
+
+    @app.post('/v1/apps/{app_id}/sync')
+    async def sync_app(app_id: str):
+        return await apps.sync_app_data(app_id)
+
+    @app.delete('/v1/apps/{app_id}')
+    async def delete_app(app_id: str):
+        return await apps.delete_app(app_id)
+
     return app
 
 
@@ -696,7 +739,10 @@ def config_from_env():
         'serverID': server_id,
         'stateDirectory': os.environ.get('MOBILELLM_STATE_DIR', '/workspace/.gateway'),
         'workspacesDirectory': os.environ.get('MOBILELLM_WORKSPACES_DIR', '/workspace/goals'),
+        'appsStorageDirectory': os.environ.get('MOBILELLM_APPS_STORAGE_DIR'),
+        'appsRuntimeDirectory': os.environ.get('MOBILELLM_APPS_RUNTIME_DIR', '/workspace/apps'),
         'maxWorkspaces': int(os.environ.get('MOBILELLM_MAX_WORKSPACES', '4')),
+        'maxRunningApps': int(os.environ.get('MOBILELLM_MAX_RUNNING_APPS', '4')),
         'port': int(os.environ.get('MOBILELLM_GATEWAY_PORT', '8000')),
     }
 

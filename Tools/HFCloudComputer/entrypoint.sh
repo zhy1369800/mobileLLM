@@ -3,7 +3,7 @@ set -euo pipefail
 
 export DISPLAY="${DISPLAY:-:99}"
 export HOME="${HOME:-/home/pwuser}"
-mkdir -p /workspace/goals /workspace/.gateway /tmp
+mkdir -p /workspace/goals /workspace/.gateway /workspace/apps /workspace/apps-storage /tmp
 
 if [ -z "${MOBILELLM_API_KEY:-}" ]; then
   echo "WARNING: MOBILELLM_API_KEY is not set; generating an ephemeral key for this session."
