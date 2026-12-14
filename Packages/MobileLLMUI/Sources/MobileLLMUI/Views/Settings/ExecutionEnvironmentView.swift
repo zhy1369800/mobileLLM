@@ -12,6 +12,7 @@ struct ExecutionEnvironmentView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var connecting: Task<Void, Never>?
+    @State private var cloudSurface: CloudComputerEndpoints.Surface?
 
     var body: some View {
         ScrollView {
@@ -98,6 +99,38 @@ struct ExecutionEnvironmentView: View {
                         }
                     }
                     .studioCard()
+
+                    if CloudComputerEndpoints.baseURL(from: connection.endpoint) != nil {
+                        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                            Text("Cloud computer")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+
+                            HStack(spacing: Theme.Space.md) {
+                                Button {
+                                    cloudSurface = .desktop
+                                } label: {
+                                    Label("Open desktop", systemImage: "display")
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("execution.open-desktop")
+
+                                Button {
+                                    cloudSurface = .terminal
+                                } label: {
+                                    Label("Open terminal", systemImage: "terminal")
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("execution.open-terminal")
+                            }
+
+                            Text("Opens in an embedded WebView. Private Hugging Face Space login cookies persist across restarts.")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textTertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .studioCard()
+                    }
                 }
             }
             .padding(Theme.Space.lg)
@@ -111,6 +144,15 @@ struct ExecutionEnvironmentView: View {
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         .onAppear { endpoint = settings.sandboxConnection?.endpoint.absoluteString ?? "" }
         .onDisappear { connecting?.cancel() }
+        .sheet(item: $cloudSurface) { surface in
+            if let connection = settings.sandboxConnection {
+                CloudComputerSheetView(
+                    sandboxEndpoint: connection.endpoint,
+                    initialSurface: surface,
+                    apiKey: try? settings.sandboxAPIKey()
+                )
+            }
+        }
     }
 
     private func connect() {
