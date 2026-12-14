@@ -70,6 +70,19 @@ public enum CloudComputerEndpoints: Sendable {
             return parts.url
         }
     }
+
+    public static func previewURL(previewPath: String, sandboxEndpoint: URL) -> URL? {
+        guard previewPath.hasPrefix("/preview/"),
+              !previewPath.contains(".."),
+              !previewPath.contains("\\"),
+              let base = baseURL(from: sandboxEndpoint),
+              var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        parts.path += previewPath
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url
+    }
 }
 
 struct CloudComputerSheetView: View {
@@ -152,6 +165,96 @@ struct CloudComputerSheetView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                     .accessibilityLabel("Reload")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 900, minHeight: 640)
+        #endif
+    }
+}
+
+struct CloudComputerAppPreviewSheet: View {
+    let appName: String
+    let previewURL: URL
+    let allowedHost: String?
+    let apiKey: String?
+    var onStop: (() async -> Void)? = nil
+
+    @State private var reloadToken = 0
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var stopping = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if isLoading {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(Theme.accent)
+                }
+                if let errorMessage {
+                    HStack(spacing: Theme.Space.sm) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.danger)
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(Theme.danger)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Retry") { reloadToken += 1 }
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, Theme.Space.md)
+                    .padding(.vertical, Theme.Space.sm)
+                    .background(Theme.bg)
+                }
+
+                CloudComputerWebViewRepresentable(
+                    url: previewURL,
+                    allowedHost: allowedHost,
+                    apiKey: apiKey,
+                    reloadToken: reloadToken,
+                    isLoading: $isLoading,
+                    errorMessage: $errorMessage
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Theme.bg)
+            .navigationTitle(appName)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    HStack(spacing: Theme.Space.sm) {
+                        Button {
+                            reloadToken += 1
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .accessibilityLabel("Reload")
+
+                        if let onStop {
+                            Button(role: .destructive) {
+                                stopping = true
+                                Task {
+                                    await onStop()
+                                    stopping = false
+                                    dismiss()
+                                }
+                            } label: {
+                                Image(systemName: "stop.circle")
+                            }
+                            .disabled(stopping)
+                            .accessibilityLabel("Stop app")
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }

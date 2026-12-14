@@ -13,6 +13,7 @@ struct ExecutionEnvironmentView: View {
     @State private var error: String?
     @State private var connecting: Task<Void, Never>?
     @State private var cloudSurface: CloudComputerEndpoints.Surface?
+    @State private var showAppSpace = false
 
     var body: some View {
         ScrollView {
@@ -106,6 +107,14 @@ struct ExecutionEnvironmentView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
 
+                            Button {
+                                showAppSpace = true
+                            } label: {
+                                Label("App space", systemImage: "square.grid.2x2")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("execution.open-app-space")
+
                             HStack(spacing: Theme.Space.md) {
                                 Button {
                                     cloudSurface = .desktop
@@ -150,6 +159,14 @@ struct ExecutionEnvironmentView: View {
                     sandboxEndpoint: connection.endpoint,
                     initialSurface: surface,
                     apiKey: try? settings.sandboxAPIKey()
+                )
+            }
+        }
+        .sheet(isPresented: $showAppSpace) {
+            if let connection = settings.sandboxConnection {
+                CloudComputerAppSpaceView(
+                    connection: connection,
+                    apiKey: (try? settings.sandboxAPIKey()) ?? ""
                 )
             }
         }
